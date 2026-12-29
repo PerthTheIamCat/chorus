@@ -1696,7 +1696,12 @@ impl Session {
                 memory::add(shared.conn(), f.scope, &f.text)?;
             }
         }
-        self.mcp = McpServer::start(&path.to_string_lossy()).ok();
+        // Only where facts go changes. Starting a server on the memory store
+        // instead took every session tool (ask, secrets, orchestra, computer
+        // use) away from agents in any project.
+        if let Some(mcp) = &self.mcp {
+            mcp.set_memory_db(&path.to_string_lossy());
+        }
         self.memory = Some(shared);
         Ok(())
     }
@@ -4787,6 +4792,17 @@ pub fn list_sessions(db: &Path) -> Result<Vec<SessionSummary>> {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+
+    /// The app attaches every session to a project's memory. That must not
+    /// swap the session's own MCP server for one without its tools.
+    #[test]
+    fn attaching_project_memory_keeps_the_sessions_own_mcp_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::create(&dir.path().join("s.db"), dir.path(), "s").unwrap();
+        let before = s.mcp.as_ref().unwrap().url().to_string();
+        s.set_memory_db(&dir.path().join("project/memory.db")).unwrap();
+        assert_eq!(s.mcp.as_ref().unwrap().url(), before);
+    }
 
     #[test]
     fn claude_gets_its_own_mode_names() {

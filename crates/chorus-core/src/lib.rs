@@ -16,6 +16,10 @@ pub mod checkpoint;
 pub mod checkpoint_dag;
 pub mod compaction;
 pub mod composer;
+pub mod app_control;
+pub mod outside;
+#[cfg(target_os = "macos")]
+mod app_control_mac;
 pub mod computer;
 pub mod context;
 pub mod context_report;

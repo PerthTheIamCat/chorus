@@ -225,6 +225,9 @@ extension Engine {
         answerQuestion(nil)
         answerSecret(nil)
         answerVariants(nil)
+        // A computer-use question blocks the tool, not the turn: stopping the
+        // turn leaves nobody else to answer it.
+        if pendingAsk?.kind == "computer" { answerPermission(.deny) }
     }
 
     /// Bring the person back: dock bounce, and a system notification when

@@ -43,6 +43,7 @@ struct RootView: View {
         .tint(Palette.accent)
         .onAppear {
             shell.start()
+            AppControlOverlay.shared.start(engine: engine)
             syncCommands()
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)

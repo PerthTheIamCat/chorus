@@ -25,6 +25,10 @@ use std::sync::Arc;
 pub const ALLOW: &str = "อนุญาต";
 pub const DENY: &str = "ไม่อนุญาต";
 
+/// Chorus's own mouse and app tools as Claude names them. Their gate
+/// (`computer::permit`) decides.
+const OWN_GATED_TOOLS: [&str; 2] = ["mcp__chorus__computer", "mcp__chorus__app"];
+
 pub struct Gate {
     pub judge: Judge,
     /// The turn runs on "ให้ทำเลย": nobody answers its asks.
@@ -41,6 +45,12 @@ impl Gate {
         ask: &PermissionAsk,
         inner: &mut dyn FnMut(&PermissionAsk) -> Permission,
     ) -> Permission {
+        // Claude asks before every MCP call and says nothing about what it will
+        // do. Our own tool has its own gate, which asks "click at …?" per
+        // action, so asking here too is a second, blank question.
+        if OWN_GATED_TOOLS.contains(&ask.tool.as_str()) {
+            return Permission::Allow;
+        }
         let taint = self
             .judge
             .taint_of(ask.prior_tools.iter().map(|(t, k)| (t.as_str(), k.as_str())));
@@ -141,6 +151,16 @@ mod tests {
     }
 
     const WEB: (&str, &str) = ("Fetch https://e.com", "fetch");
+
+    #[test]
+    fn our_computer_tool_is_asked_about_once_by_its_own_gate() {
+        let g = gate(true, None);
+        let mut never = |_: &PermissionAsk| panic!("asked twice");
+        assert_eq!(g.decide(&ask("mcp__chorus__computer", &[WEB]), &mut never), Permission::Allow);
+        // Someone else's computer tool still goes to the person.
+        let mut no = |_: &PermissionAsk| Permission::Deny;
+        assert_eq!(g.decide(&ask("mcp__other__computer", &[]), &mut no), Permission::Deny);
+    }
 
     #[test]
     fn a_clean_turn_is_not_touched() {

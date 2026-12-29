@@ -25,6 +25,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// What a turn may do with the computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,9 @@ struct Gate {
     /// The turn read something from outside the project (`taint.rs`): from
     /// here on "ให้ทำเลย" no longer covers actions — they ask.
     tainted: bool,
+    /// What the person allowed until the turn ends (one app, seeing the whole
+    /// screen), and whether the turn was already tainted when they did.
+    grants: Vec<(String, bool)>,
 }
 
 static GATES: Mutex<Option<HashMap<(String, i64), Gate>>> = Mutex::new(None);
@@ -78,6 +82,7 @@ pub fn begin_turn(conn: &Connection, sess: i64, access: Access) {
         g.access = Some(access);
         g.actions = 0;
         g.tainted = false;
+        g.grants.clear();
     });
 }
 
@@ -101,7 +106,10 @@ impl Drop for TurnGuard {
         if let Some(g) = guard.as_mut().and_then(|m| m.get_mut(&self.key)) {
             g.access = None;
             g.asker = None;
+            g.grants.clear();
         }
+        drop(guard);
+        crate::app_control::end_turn(&self.key);
     }
 }
 
@@ -197,6 +205,8 @@ pub enum Action {
         code: u16,
         mods: u64,
         repeat: u32,
+        /// As the agent wrote it (`cmd+s`), for the person who is asked.
+        combo: String,
     },
     Wait {
         seconds: f64,
@@ -251,15 +261,15 @@ impl Action {
                 };
                 format!("พิมพ์ข้อความ: \"{shown}{more}\"")
             }
-            Action::Key { repeat, .. } if *repeat > 1 => format!("กดปุ่มลัด {repeat} ครั้ง"),
-            Action::Key { .. } => "กดปุ่ม/ปุ่มลัด".into(),
+            Action::Key { repeat, combo, .. } if *repeat > 1 => format!("กด {combo} {repeat} ครั้ง"),
+            Action::Key { combo, .. } => format!("กด {combo}"),
             Action::Wait { seconds } => format!("รอ {seconds:.1} วินาที"),
             Action::Open { target } => format!("เปิด {target}"),
         }
     }
 }
 
-fn coord(v: Option<&Value>) -> Result<Option<(f64, f64)>, String> {
+pub(crate) fn coord(v: Option<&Value>) -> Result<Option<(f64, f64)>, String> {
     let Some(v) = v.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -356,14 +366,14 @@ pub fn parse(args: &Value) -> Result<Action, String> {
             }
         }
         "key" => {
-            let (code, mods) =
-                parse_key(text().ok_or("key needs text, e.g. \"Return\" or \"cmd+s\"")?)?;
+            let combo = text().ok_or("key needs text, e.g. \"Return\" or \"cmd+s\"")?.trim();
+            let (code, mods) = parse_key(combo)?;
             let repeat = args
                 .get("repeat")
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .clamp(1, 100) as u32;
-            Action::Key { code, mods, repeat }
+            Action::Key { code, mods, repeat, combo: combo.to_string() }
         }
         "wait" => Action::Wait {
             seconds: args
@@ -580,6 +590,35 @@ pub trait Desktop {
     fn permitted(&self, action: &Action) -> Result<(), String>;
 }
 
+/// One mouse, one keyboard, one person answering: calls run one at a time.
+/// Agents send several in parallel (Codex: click, type, click, screenshot),
+/// each on its own connection. Holds when the screen was last acted on.
+static DESK: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The turn at the desk; held for one call, the person's answer included.
+pub(crate) struct Desk(std::sync::MutexGuard<'static, Option<Instant>>);
+
+pub(crate) fn desk() -> Desk {
+    Desk(DESK.lock().unwrap_or_else(|p| p.into_inner()))
+}
+
+impl Desk {
+    pub(crate) fn acted(&mut self) {
+        *self.0 = Some(Instant::now());
+    }
+
+    /// Wait until what the last action changed has been drawn.
+    pub(crate) fn settle(&self) {
+        if let Some(rest) = self.0.and_then(|at| SETTLE.checked_sub(at.elapsed())) {
+            std::thread::sleep(rest);
+        }
+    }
+}
+
+/// How long an app gets to redraw after an action before a screenshot, so the
+/// picture shows the result and not the moment before it.
+const SETTLE: Duration = Duration::from_millis(500);
+
 /// Run one `computer` call for session `sess`: gate, cap, ask, act. Returns
 /// MCP `content` for `tools/call`.
 pub fn call(
@@ -589,7 +628,37 @@ pub fn call(
     desk: &dyn Desktop,
 ) -> Result<Value, String> {
     let action = parse(args)?;
-    let (access, asker) = with_gate(conn, sess, |g| -> Result<_, String> {
+    // Before the gate: a call that waited past the end of its turn is refused.
+    let mut desk_turn = self::desk();
+    let acting = action.changes_state();
+    if action == Action::Screenshot {
+        permit(conn, sess, false, Some(("screen", "ดูทั้งหน้าจอจนจบเทิร์นนี้ (เห็นทุกหน้าต่างที่เปิดอยู่)")))?;
+    } else {
+        let what = action.describe();
+        permit(conn, sess, acting, acting.then_some(("", what.as_str())))?;
+    }
+    desk.permitted(&action)?;
+    if action == Action::Screenshot {
+        desk_turn.settle();
+    }
+    let result = perform(&action, desk);
+    if acting {
+        desk_turn.acted();
+    }
+    result
+}
+
+/// May this session's turn do this now? Counts one action. `ask` is what the
+/// person must agree to when the turn asks: a key they allow until the turn
+/// ends — or an empty key for "this once" — and the words they read.
+/// `acting` is false for what only looks.
+pub(crate) fn permit(
+    conn: &Connection,
+    sess: i64,
+    acting: bool,
+    ask: Option<(&str, &str)>,
+) -> Result<(), String> {
+    let (access, asker, tainted) = with_gate(conn, sess, |g| -> Result<_, String> {
         if !g.enabled {
             return Err("computer use is turned off in Chorus Settings".into());
         }
@@ -604,38 +673,49 @@ pub fn call(
             ));
         }
         g.actions += 1;
-        // A tainted turn does not get to act freely.
-        let access = if access == Access::Act && g.tainted {
+        // A tainted turn does not get to act freely; looking stays free.
+        let access = if access == Access::Act && g.tainted && acting {
             Access::Ask
         } else {
             access
         };
-        Ok((access, g.asker.clone()))
+        // What was allowed before the turn read something from outside is
+        // asked once more.
+        let granted = ask.is_some_and(|(key, _)| {
+            g.grants.iter().any(|(k, dirty)| k == key && (*dirty || !g.tainted))
+        });
+        let access = if granted && access == Access::Ask { Access::Act } else { access };
+        Ok((access, g.asker.clone(), g.tainted))
     })?;
-    if action.changes_state() {
-        match access {
-            Access::Off => return Err("computer use is off for this turn".into()),
-            Access::Look => {
-                return Err(
-                    "this turn is read-only (plan / read-only mode): the computer \
-                            tool may only take screenshots. Describe the action instead."
-                        .into(),
-                )
+    match access {
+        Access::Off => Err("computer use is off for this turn".into()),
+        Access::Look if acting => Err(
+            "this turn is read-only (plan / read-only mode): you may only look. \
+             Describe the action instead."
+                .into(),
+        ),
+        Access::Ask => {
+            let Some((key, what)) = ask else {
+                return Ok(());
+            };
+            // The gate is not locked here: the person may take minutes.
+            let asker = asker.ok_or("no one to ask for permission in this turn")?;
+            if !asker(what) {
+                return Err("the user declined this action".into());
             }
-            Access::Ask => {
-                // The lock is not held here: the person may take minutes.
-                let ask = asker.ok_or("no one to ask for permission in this turn")?;
-                if !ask(&action.describe()) {
-                    return Err("the user declined this action".into());
+            with_gate(conn, sess, |g| {
+                // The turn may have ended while they decided.
+                if g.access.is_none() {
+                    return Err("the turn is over".into());
                 }
-            }
-            Access::Act => {}
+                if !key.is_empty() {
+                    g.grants.push((key.to_string(), tainted));
+                }
+                Ok(())
+            })
         }
-    } else if access == Access::Off {
-        return Err("computer use is off for this turn".into());
+        _ => Ok(()),
     }
-    desk.permitted(&action)?;
-    perform(&action, desk)
 }
 
 fn text(s: String) -> Value {
@@ -696,7 +776,7 @@ fn perform(action: &Action, desk: &dyn Desktop) -> Result<Value, String> {
             desk.type_text(t)?;
             Ok(text(format!("typed {} characters", t.chars().count())))
         }
-        Action::Key { code, mods, repeat } => {
+        Action::Key { code, mods, repeat, .. } => {
             for _ in 0..*repeat {
                 desk.key(*code, *mods)?;
             }
@@ -711,6 +791,22 @@ fn perform(action: &Action, desk: &dyn Desktop) -> Result<Value, String> {
             Ok(text(format!("opened {target}")))
         }
     }
+}
+
+/// UTF-16 pieces of at most `max` units that never cut a character in half:
+/// an emoji split across two key events types as garbage.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn utf16_chunks(text: &str, max: usize) -> Vec<Vec<u16>> {
+    let mut out: Vec<Vec<u16>> = Vec::new();
+    for c in text.chars() {
+        let mut buf = [0u16; 2];
+        let units = c.encode_utf16(&mut buf);
+        match out.last_mut() {
+            Some(last) if last.len() + units.len() <= max => last.extend_from_slice(units),
+            _ => out.push(units.to_vec()),
+        }
+    }
+    out
 }
 
 /// The `tools/list` entry.
@@ -836,7 +932,7 @@ impl Desktop for Unsupported {
 }
 
 #[cfg(target_os = "macos")]
-mod mac {
+pub(crate) mod mac {
     //! CoreGraphics events for input; the system's own `screencapture` and
     //! `sips` for the screenshot (no image code of ours, no new dependency).
     use super::{Action, Button, Desktop, Geometry, Scroll};
@@ -962,6 +1058,47 @@ mod mac {
         unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() }
     }
 
+    /// `screencapture` with `what` to capture, scaled to `g`'s picture size.
+    pub(crate) fn capture(what: &[&str], g: &Geometry) -> Result<Vec<u8>, String> {
+        let dir = std::env::temp_dir();
+        let raw = dir.join(format!("chorus-shot-{}-raw.jpg", std::process::id()));
+        let out = dir.join(format!("chorus-shot-{}.jpg", std::process::id()));
+        let run = |cmd: &mut Command, what: &str| -> Result<(), String> {
+            let o = cmd.output().map_err(|e| format!("{what}: {e}"))?;
+            if o.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{what} failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ))
+            }
+        };
+        // -x: no shutter sound
+        run(
+            Command::new("/usr/sbin/screencapture")
+                .args(["-x", "-t", "jpg"])
+                .args(what)
+                .arg(&raw),
+            "screencapture",
+        )?;
+        let resized = run(
+            Command::new("/usr/bin/sips")
+                .args(["-s", "format", "jpeg", "-s", "formatOptions", "70", "-z"])
+                .arg(g.shot_h.to_string())
+                .arg(g.shot_w.to_string())
+                .arg(&raw)
+                .arg("--out")
+                .arg(&out),
+            "sips",
+        );
+        let _ = std::fs::remove_file(&raw);
+        resized?;
+        let bytes = std::fs::read(&out).map_err(|e| format!("read screenshot: {e}"));
+        let _ = std::fs::remove_file(&out);
+        bytes
+    }
+
     impl Desktop for Mac {
         fn geometry(&self) -> Result<Geometry, String> {
             let b = unsafe { CGDisplayBounds(CGMainDisplayID()) };
@@ -972,44 +1109,9 @@ mod mac {
         }
 
         fn screenshot(&self, g: &Geometry) -> Result<Vec<u8>, String> {
-            let dir = std::env::temp_dir();
-            let raw = dir.join(format!("chorus-shot-{}-raw.jpg", std::process::id()));
-            let out = dir.join(format!("chorus-shot-{}.jpg", std::process::id()));
-            let run = |cmd: &mut Command, what: &str| -> Result<(), String> {
-                let o = cmd.output().map_err(|e| format!("{what}: {e}"))?;
-                if o.status.success() {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "{what} failed: {}",
-                        String::from_utf8_lossy(&o.stderr).trim()
-                    ))
-                }
-            };
-            // -x: no shutter sound · -m: main display only · -t jpg
-            run(
-                Command::new("/usr/sbin/screencapture")
-                    .args(["-x", "-m", "-t", "jpg"])
-                    .arg(&raw),
-                "screencapture",
-            )?;
-            let resized = run(
-                Command::new("/usr/bin/sips")
-                    .args(["-s", "format", "jpeg", "-s", "formatOptions", "70", "-z"])
-                    .arg(g.shot_h.to_string())
-                    .arg(g.shot_w.to_string())
-                    .arg(&raw)
-                    .arg("--out")
-                    .arg(&out),
-                "sips",
-            );
-            let _ = std::fs::remove_file(&raw);
-            resized?;
-            let bytes = std::fs::read(&out).map_err(|e| format!("read screenshot: {e}"));
-            let _ = std::fs::remove_file(&out);
-            bytes
+            // -m: main display only
+            capture(&["-m"], g)
         }
-
         fn cursor(&self) -> Result<(f64, f64), String> {
             unsafe {
                 let ev = CGEventCreate(std::ptr::null_mut());
@@ -1073,8 +1175,7 @@ mod mac {
         fn type_text(&self, text: &str) -> Result<(), String> {
             // Unicode events, not key codes: Thai and anything else the
             // keyboard layout lacks types as written.
-            let units: Vec<u16> = text.encode_utf16().collect();
-            for chunk in units.chunks(20) {
+            for chunk in super::utf16_chunks(text, 20) {
                 for down in [true, false] {
                     let ev = unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), 0, down) };
                     if !ev.is_null() {
@@ -1213,6 +1314,32 @@ mod tests {
     }
 
     #[test]
+    fn typing_never_splits_a_character() {
+        let text = format!("{}🎉ไทย", "a".repeat(19));
+        let chunks = utf16_chunks(&text, 20);
+        assert!(chunks.iter().all(|c| c.len() <= 20 && String::from_utf16(c).is_ok()));
+        assert_eq!(String::from_utf16(&chunks.concat()).unwrap(), text);
+    }
+
+    #[test]
+    fn the_person_is_told_which_keys() {
+        let key = |v| parse(&v).unwrap().describe();
+        assert_eq!(key(json!({"action":"key","text":"cmd+q"})), "กด cmd+q");
+        assert_eq!(key(json!({"action":"key","text":"Tab","repeat":3})), "กด Tab 3 ครั้ง");
+    }
+
+    #[test]
+    fn a_screenshot_right_after_a_click_waits_for_the_screen() {
+        let (c, d) = (conn(), Fake::default());
+        set_enabled(&c, 77, true);
+        begin_turn(&c, 77, Access::Act);
+        call(&c, 77, &json!({"action":"left_click","coordinate":[1,1]}), &d).unwrap();
+        let t = Instant::now();
+        call(&c, 77, &json!({"action":"screenshot"}), &d).unwrap();
+        assert!(t.elapsed() >= SETTLE - Duration::from_millis(100));
+    }
+
+    #[test]
     fn keys_parse_like_the_anthropic_tool() {
         assert_eq!(parse_key("Return").unwrap(), (36, 0));
         assert_eq!(parse_key("cmd+s").unwrap(), (1, COMMAND));
@@ -1313,9 +1440,10 @@ mod tests {
                 !what.contains("พิมพ์")
             })),
         );
-        // Looking needs no answer.
+        // Seeing the whole screen is asked once a turn.
         call(&c, 121, &json!({"action":"screenshot"}), &fake).unwrap();
-        assert!(asked.lock().unwrap().is_empty());
+        call(&c, 121, &json!({"action":"screenshot"}), &fake).unwrap();
+        assert_eq!(asked.lock().unwrap().drain(..).count(), 1);
         // A click is asked and allowed; typing is asked and refused.
         call(
             &c,

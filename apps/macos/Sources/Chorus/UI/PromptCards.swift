@@ -87,11 +87,13 @@ private struct PermissionCard: View {
     @EnvironmentObject private var engine: Engine
     @EnvironmentObject private var shell: ShellModel
     let ask: Engine.PermissionAsk
+    /// Mouse and keyboard act outside the sandbox, one confirmed step at a time.
+    private var computer: Bool { ask.kind == "computer" }
 
     var body: some View {
-        WaitingCard(title: "\(shell.agentLabel(ask.agent)) ขอ\(ask.tool.isEmpty ? "อนุญาต" : "รันคำสั่ง")",
-                    symbol: "exclamationmark.triangle",
-                    trailing: "Seatbelt เปิด") {
+        WaitingCard(title: "\(shell.agentLabel(ask.agent)) ขอ\(computer ? "ใช้แอปในเครื่อง" : ask.tool.isEmpty ? "อนุญาต" : "รันคำสั่ง")",
+                    symbol: computer ? "cursorarrow.click" : "exclamationmark.triangle",
+                    trailing: computer ? "นอกโปรเจกต์" : "Seatbelt เปิด") {
             Text(ask.detail.isEmpty ? ask.tool : ask.detail)
                 .font(Typo.mono).foregroundStyle(Palette.text)
                 .lineLimit(8).textSelection(.enabled)
@@ -112,9 +114,11 @@ private struct PermissionCard: View {
                 }
                 .buttonStyle(PrimaryButtonStyle())
                 .keyboardShortcut(.defaultAction)
-                Button("อนุญาตตลอด session นี้") { engine.answerPermission(.session) }
-                    .buttonStyle(SecondaryButtonStyle())
-                    .help("ไม่ถามซ้ำกับคำขอเดียวกันจนปิด session คำสั่งใหม่ยังถาม")
+                if !computer {
+                    Button("อนุญาตตลอด session นี้") { engine.answerPermission(.session) }
+                        .buttonStyle(SecondaryButtonStyle())
+                        .help("ไม่ถามซ้ำกับคำขอเดียวกันจนปิด session คำสั่งใหม่ยังถาม")
+                }
                 Spacer()
                 Button { engine.answerPermission(.deny) } label: {
                     HStack(spacing: 6) { Text("ปฏิเสธ"); Text("esc").opacity(0.6) }

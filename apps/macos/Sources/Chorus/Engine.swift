@@ -603,6 +603,9 @@ final class Engine: ObservableObject {
     }
 
     func answerPermission(_ answer: PermissionAnswer) {
+        // Two places show a computer-use question (thread and floating bar): a
+        // second answer would be taken as the reply to the next question.
+        guard pendingAsk != nil else { return }
         permAnswer = answer.rawValue
         pendingAsk = nil
         permGate.signal()

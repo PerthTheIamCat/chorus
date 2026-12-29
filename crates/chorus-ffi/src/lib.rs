@@ -1637,6 +1637,112 @@ pub unsafe extern "C" fn chorus_set_computer_use(e: *mut ChorusEngine, on: c_int
     }
 }
 
+/// Hear each step an agent takes inside an app (the `app` MCP tool), to draw
+/// where it is working: `{"event":"act","agent","app","what","x","y"}` with x, y
+/// in screen points from the top left (absent for menus and keys), then
+/// `{"event":"end"}` when the turn is over. Called on a background thread; the
+/// string is valid only during the call. Null `cb` stops it.
+///
+/// # Safety
+/// `ctx` must stay valid until the callback is replaced or cleared.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_set_app_control_callback(
+    cb: Option<extern "C" fn(*mut std::ffi::c_void, *const c_char)>,
+    ctx: *mut std::ffi::c_void,
+) {
+    let ctx = ctx as usize;
+    chorus_core::app_control::set_observer(cb.map(|cb| -> chorus_core::app_control::Observer {
+        std::sync::Arc::new(move |json: &str| {
+            let Ok(c) = CString::new(json) else { return };
+            cb(ctx as *mut std::ffi::c_void, c.as_ptr());
+        })
+    }));
+}
+
+static OUTSIDE: std::sync::Mutex<Option<chorus_core::outside::Outside>> = std::sync::Mutex::new(None);
+
+/// Let paired agents outside Chorus use apps (`chorus_core::outside`). Call
+/// once at launch. `cb` gets the same JSON as a computer-use permission ask,
+/// plus `"outside":true`, on a background thread: block, return non-zero to
+/// allow. Returns the same JSON as `chorus_outside_json("list")`.
+///
+/// # Safety
+/// `ctx` must stay valid for the life of the process.
+/// The returned string must be freed with `chorus_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_outside_start(cb: PermissionCallback, ctx: *mut std::ffi::c_void) -> *mut c_char {
+    let ctx = ctx as usize;
+    let ask: chorus_core::outside::Ask = std::sync::Arc::new(move |agent: &str, what: &str| {
+        let payload = serde_json::json!({
+            "agent": agent, "tool": "computer", "kind": "computer", "detail": what, "outside": true
+        });
+        let c = CString::new(payload.to_string()).unwrap_or_default();
+        cb(ctx as *mut std::ffi::c_void, c.as_ptr()) != 0
+    });
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let path = chorus_core::outside::default_path().ok_or("no home directory")?;
+        let o = chorus_core::outside::Outside::start(path, chorus_core::outside::port(), ask).map_err(|e| e.to_string())?;
+        *OUTSIDE.lock().unwrap_or_else(|p| p.into_inner()) = Some(o);
+        Ok::<_, String>(())
+    }));
+    match r {
+        Ok(Ok(())) => outside_reply(|_| Ok(serde_json::json!({}))),
+        Ok(Err(e)) => err(e),
+        Err(_) => err("panic in outside_start"),
+    }
+}
+
+/// `op`: `list` | `pair` (`arg` = the agent's name) | `remove` (`arg` = id) |
+/// `stop` (take back every permission outside agents hold). JSON:
+/// `{ok, port, agents:[{id,name}], problem, setup:[{label,text}]}`; `setup`
+/// comes only from `pair` and holds the token — show it once, never store it.
+/// `problem` says why the port is not open.
+///
+/// # Safety
+/// `op` and `arg` must be NUL-terminated UTF-8 (`arg` may be null).
+/// The returned string must be freed with `chorus_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_outside_json(op: *const c_char, arg: *const c_char) -> *mut c_char {
+    let (op, arg) = (borrow(op).unwrap_or_default(), borrow(arg).unwrap_or_default());
+    outside_reply(|o| match op {
+        "list" => Ok(serde_json::json!({})),
+        "pair" => {
+            let (_, token) = o.pair(arg).map_err(|e| e.to_string())?;
+            let setup: Vec<_> = chorus_core::outside::setup(o.port(), &token)
+                .into_iter()
+                .map(|(label, text)| serde_json::json!({ "label": label, "text": text }))
+                .collect();
+            Ok(serde_json::json!({ "setup": setup }))
+        }
+        "remove" => o.remove(arg).map(|_| serde_json::json!({})).map_err(|e| e.to_string()),
+        "stop" => {
+            o.stop_all();
+            Ok(serde_json::json!({}))
+        }
+        _ => Err("unknown op".into()),
+    })
+}
+
+fn outside_reply(
+    f: impl FnOnce(&chorus_core::outside::Outside) -> Result<serde_json::Value, String>,
+) -> *mut c_char {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let guard = OUTSIDE.lock().unwrap_or_else(|p| p.into_inner());
+        let o = guard.as_ref().ok_or("outside agents are not started")?;
+        let mut v = f(o)?;
+        v["ok"] = true.into();
+        v["port"] = o.port().into();
+        v["problem"] = o.listen().err().map(|e| e.to_string()).into();
+        v["agents"] = o.list().iter().map(|p| serde_json::json!({ "id": p.id, "name": p.name })).collect();
+        Ok::<_, String>(v)
+    }));
+    match r {
+        Ok(Ok(v)) => out(v.to_string()),
+        Ok(Err(e)) => err(e),
+        Err(_) => err("panic in outside agents"),
+    }
+}
+
 /// Answers `chorus_ask_user`: given the question as JSON
 /// (`{"agent":"...","question":"...","options":[...],"allow_other":bool}`),
 /// write the answer as NUL-terminated UTF-8 into `answer` (at most `cap`

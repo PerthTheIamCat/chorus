@@ -165,6 +165,8 @@ crates/chorus-core/src/
                 + warm tier: save_rungs/load_session_rungs/uncompacted — L1/L2 เก็บในตาราง `summary`
   external_sessions.rs  หา + นำเข้า session ของ Claude Code/Codex/Gemini CLI จากดิสก์ (ดู 7.23)
   mcp.rs        Streamable-HTTP MCP server (std::net, ไม่มี dep) — tool memory_propose · ทำงานกับ Codex แล้ว (persistent conn + held-open SSE)
+                HTTP/auth ใช้ร่วมกันผ่าน trait `Endpoint` (`serve_conn`)
+  outside.rs    tool `app` ให้ agent นอก Chorus — พอร์ตคงที่ + การจับคู่ (7.27)
 crates/chorus-cli/src/main.rs           bench + run + handoff + memory + compare subcommands
 crates/chorus-cli/src/session.rs        Session engine — run_turn/run_relay/handoff/compare/assemble_context/task_state/compact/events_since
 crates/chorus-acp/src/lib.rs            ACP client (Agent) + mock agent module (--fail สำหรับเทสต์ relay)
@@ -208,6 +210,8 @@ evals/handoff/                          สไปก์ที่ 2 (README + เ
 | rewind | ย้อนแชท = `ledger::fork` ก่อนข้อความนั้น (ไม่ลบ) · ย้อนไฟล์ = sha ของ turn guard ที่ bind กับ seq ของข้อความ user (`checkpoint_turn`) + snapshot ก่อนย้อนเป็น backup | ledger เป็น SoT (2.2) — `CheckpointDag::rewind_to_seq` เดิมใช้ `DELETE FROM event` ตอนนี้แอปไม่เรียกแล้ว **อย่ากลับไปใช้** |
 | browser | **extension ของแต่ละเจ้า ไม่ใช่ browser ของเรา** (เพื่อนตัดสิน 20 ต.ค. 2026 — เอา Playwright ออกแล้ว) · Claude = `CLAUDE_CODE_ENABLE_CFC=1` บน bridge (`provider_browser_env`) · Codex: extension มีเฉพาะในแอป Codex · Google ในแอปคือ **Antigravity (`agy`)** ไม่ใช่ Gemini CLI — มี browser subagent ในตัว ไม่ต้องเปิดอะไรจากเรา แต่ยังไม่ได้ทดสอบว่ารันได้ใต้ `--input-format stream-json` + Seatbelt · Chrome DevTools ยังอยู่ใน catalog (`--isolated --no-usage-statistics --no-performance-crux`) | **ห้ามเปิดให้ Seatbelt เขียน `NativeMessagingHosts/`** — Chrome รัน binary ที่ manifest ชี้นอก sandbox = ทางหนี sandbox ให้ user รัน `claude --chrome` ใน Terminal เองครั้งแรก |
 | computer use | MCP tool `computer` ของ Chorus เอง (`chorus-core/src/computer.rs`) ไม่ใช้ community server · CoreGraphics + `screencapture`/`sips` ไม่มี dep ใหม่ | สิทธิ์ TCC อยู่กับ Chorus.app เท่านั้น · ทุก action ผ่าน gate: ปิดเป็นดีฟอลต์ · read-only/plan/orchestrator = ดูได้อย่างเดียว · ถามก่อน = ถามทุก action ผ่าน callback เดียวกับ permission · cap 300/เทิร์น · `TurnGuard` ปิด gate เมื่อเทิร์นจบ |
+| คุมแอปโดยไม่ใช้เมาส์ | MCP tool `app` (Accessibility) · อนุญาตรายแอปจนจบเทิร์น เห็นเฉพาะหน้าต่างของแอปนั้น · `blocked()` ห้ามแอปรหัสผ่าน/System Settings/Terminal/โปรแกรมเขียนโค้ด/แอป AI อื่น/Chorus · ช่องรหัสผ่านไม่อ่านและไม่กรอก | Perth เลือก 29 ธ.ค. 2026 |
+| agent นอก Chorus | `outside.rs`: MCP HTTP ที่ `127.0.0.1:47831` (`CHORUS_OUTSIDE_PORT`) มีแค่ tool `app` · ผู้ใช้จับคู่ใน Settings ได้ token ครั้งเดียว ดิสก์เก็บแค่ BLAKE3 (`~/.chorus/outside-agents.json`, 0600) · ไม่มีใครจับคู่ = ไม่เปิดพอร์ต · สิทธิ์ผูกกับ MCP session หมดเมื่อว่าง 5 นาที/ถอน/กดหยุด (หยุด = ปฏิเสธต่ออีก 60 วิ) | Perth เลือก 29 ธ.ค. 2026 · แอปต้องเปิดอยู่เพราะสิทธิ์ TCC กับคนตอบอยู่ที่นั่น · ไม่ให้ `computer` เพราะเป็นเมาส์จริงของผู้ใช้ |
 | secrets | 3 ชั้นใน `chorus-core/src/secrets.rs`: **mask** ทุกข้อความที่ผ่าน Chorus (user/agent/แนบไฟล์/memory/import/ชื่อ session) เป็น `$CHORUS_SECRET_<KIND>_<N>` · **inject** ค่าจริงเป็น env ของ bridge เฉพาะชื่อที่ prompt อ้าง · **block** Seatbelt `deny file-read-data` บน `.env*`/`*.pem|key|p12|pfx|jks|keystore` ใน workspace แล้ว Chorus อ่าน `.env` เองส่งเป็น env | ค่าอยู่ใน login Keychain (`security -i` ทาง stdin, hex) · ดิสก์มีแค่ชื่อ+BLAKE3 (`~/.chorus/secrets.json`) · ไม่มี regex dep — scanner เขียนมือ |
 | โปรเจกต์หลายโฟลเดอร์ | Swift ส่ง `p.folders` ทั้งหมด (`chorus_set_project_folders`) → `Session::project_folders` (ตัด cwd/ซ้ำ/หายไป) · ทุกเทิร์นต่อท้าย prompt ด้วยรายชื่อ+absolute path (`project_folders_guidance`, ไม่ลง ledger) · Seatbelt ให้แต่ละโฟลเดอร์เหมือน cwd: Workspace เขียนได้พร้อม carve-out `.git/hooks`/`.git/config`/`.chorus`/`.env` · ReadOnly deny | เพื่อนเลือก "อ่านและแก้ได้" 20 ต.ค. 2026 · **ห้ามให้ `/`, `$HOME` หรือบรรพบุรุษของมันเป็นโฟลเดอร์ที่เขียนได้** (`too_broad`) · rewind/Changes/shadow repo ยังครอบแค่ cwd |
 | embedding ของความจำ | **เปิดเองด้วย `CHORUS_EMBED_MODEL`** (โมเดล embedding ของ Ollama เช่น `nomic-embed-text`) · ไม่ตั้ง/Ollama ล่ม = n-gram เดิมทุกอย่าง · vector เก็บตาราง `fact_embedding` (v8, ข้อมูลที่สร้างใหม่ได้ ลบทิ้งได้) แยกตาม `model` ห้ามเทียบข้ามโมเดล · fact ใหม่ที่ cosine ≥ 0.92 กับของเดิมถูก merge · `chorus memory embed` เติม vector ให้ fact เก่า | spec §6 · query ต้องถูก embed บน path ของเทิร์น (ข้อ 7.2b ห้าม network) จึงเปิดแบบ opt-in + timeout 600 ms + พัก 60 วิหลังล้มเหลว ไม่ให้ Ollama ที่ดับมาหน่วงทุกเทิร์น |
@@ -549,7 +553,18 @@ cache ใน `RepoMapCache` (หน่วยความจำ ไม่ลง�
   แก้ด้วย `name_weight`: ชื่อที่นิยาม > 3 ที่ = 0 · snake/camel ≥ 8 ตัว ×10 · คำล้วนตัวเล็ก ×0.1 · คูณ IDF
 - render นับด้วย `TokenCounter` ตัวเดียวกับชั้นอื่น ไม่ใช่ `len/4` (7.1)
 
-### 7.27 computer use — สิ่งที่ต้องรู้ก่อนแตะ (20 ต.ค. 2026 · ยังไม่เคยรันบน Mac จริง)
+### 7.27 computer use — สิ่งที่ต้องรู้ก่อนแตะ (ลองกับ Claude และ Codex จริงบน Mac 29 ธ.ค. 2026 ผ่าน FFI · tool `app` ลองจากหน้าแอปกับ Codex แล้ว)
+
+- Codex ส่ง action หลายอันพร้อมกันคนละ connection — `computer::call` จึงทำทีละอัน (`DESK`) และรอ 500 ms หลัง action ก่อนถ่ายภาพ ไม่งั้นได้ภาพก่อนคลิกแล้วรายงานผลผิด
+- Claude ขอสิทธิ์ `mcp__chorus__computer` เองทุกครั้งโดยไม่มีรายละเอียด — `taint_gate` ปล่อยผ่านเพราะด่านของเราถามอยู่แล้ว
+- **tool `app` (`app_control.rs` + `app_control_mac.rs`) คือทางหลัก** — ทำงานผ่าน Accessibility กับหน้าต่างที่อยู่ข้างหลัง ไม่ขยับเมาส์ ไม่ดึงแอปขึ้นหน้า · อนุญาตรายแอปจนจบเทิร์น (`permit` + `grants`) · `computer` เป็นทางสำรองสำหรับแอปที่ไม่มี element (canvas) และยังถามทุก action
+- คลิกด้วยพิกัดแบบ `postToPid` ไม่ถึง view แบบ canvas · Chrome สร้าง tree ของหน้าเว็บเมื่อเปิด `AXEnhancedUserInterface` เท่านั้น (Electron ใช้ `AXManualAccessibility`) · หน้าเว็บไม่มี scroll bar ใน AX จึงใช้ Page Up/Down · `AXEnabled` ของเมนูไม่จริงจนกว่าเมนูถูกเปิด
+- `AXWindows` ไม่คืนหน้าต่างที่อยู่คนละ Space — แอปแบบไม่มีเมนูบาร์จะดูเหมือนไม่ได้รัน
+- แถบลอย/เคอร์เซอร์ของ agent (`AppControlOverlay.swift`) เป็น non-activating panel: กดอนุญาตแล้ว Chorus ไม่ขึ้นหน้า
+- **agent นอก Chorus** (ลองกับ Claude Code 2.1.352 และ codex-cli 0.180 จริงแล้ว): `codex exec` ยกเลิก MCP call เองถ้าไม่ตั้ง `default_tools_approval_mode = "approve"` — ข้อความตั้งค่าที่เราให้ใส่ไว้แล้วเพราะ Chorus ถามเอง · ไม่ตอบใน 120 วิ = ปฏิเสธ (คำถามถือ `DESK` อยู่ ไม่ให้ agent ใน Chorus ค้าง) · โปรแกรมเขียนโค้ด/แอป AI ถูกห้ามเพราะ agent กดอนุมัติคำขอของตัวเองในนั้นได้
+- **`set_memory_db` เคยสร้าง MCP server ใหม่บน `memory.db` ที่ไม่มี session** → ทุก session ในแอปเหลือแค่ `memory_propose` (CLI/เทสต์ไม่เจอเพราะไม่ผูกโปรเจกต์) · ตอนนี้เปลี่ยนแค่ที่เก็บความจำผ่าน `McpServer::set_memory_db` — tool ใหม่ต้องลองในแอปจริงที่ผูกโปรเจกต์ ไม่ใช่แค่ harness
+- **ยังไม่แก้ (เฉพาะ `computer`):** กดอนุญาตในหน้าต่าง Chorus ทำให้ Chorus มาอยู่หน้าสุด คลิกถัดไปอาจโดน Chorus เองแทนแอปเป้าหมาย · Antigravity ไม่ได้รับ MCP ของเรา
+- ทดสอบโดยไม่ส่งจอจริงให้โมเดล: เปิดหน้าต่างทึบเต็มจอ แล้วให้ harness ตายทันทีที่หน้าต่างหาย
 
 - action ตามคำศัพท์ของ computer-use tool ของ Anthropic (`left_click`, `key` แบบ `cmd+s`, `coordinate` เป็น pixel ของ screenshot)
   Claude เทรนกับชุดนี้ · screenshot ย่อให้ด้านยาว ≤ 1280 px แล้ว map กลับเป็น point ในโค้ด — Retina 2× ไม่ถึงโมเดล

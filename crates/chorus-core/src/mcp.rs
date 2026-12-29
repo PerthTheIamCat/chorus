@@ -48,7 +48,12 @@ struct Caller {
     session: Option<i64>,
     /// The agent the credential was minted for; ledger writes use this actor.
     actor: String,
+    /// The project's shared memory store, when the session belongs to one.
+    memory_db: MemoryDb,
 }
+
+/// Where `memory_propose` writes instead of the session's own store.
+type MemoryDb = Arc<Mutex<Option<String>>>;
 
 #[derive(Debug, Clone)]
 struct Credential {
@@ -65,10 +70,11 @@ pub struct McpServer {
     handle: Option<JoinHandle<()>>,
     scope: Option<i64>,
     creds: Credentials,
+    memory_db: MemoryDb,
 }
 
 /// 32 bytes from the OS CSPRNG, hex-encoded.
-fn random_secret() -> std::io::Result<String> {
+pub(crate) fn random_secret() -> std::io::Result<String> {
     let mut bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -76,7 +82,7 @@ fn random_secret() -> std::io::Result<String> {
 
 /// Compare without an early exit, so response time does not reveal how many
 /// leading bytes of a guessed secret were right.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -135,7 +141,8 @@ impl McpServer {
                         let creds = creds_thread.clone();
                         std::thread::spawn(move || {
                             if let Ok(store) = Store::open(std::path::Path::new(&db)) {
-                                let _ = handle_conn(stream, store.conn(), &stop, &creds);
+                                let on = SessionEndpoint { conn: store.conn(), creds: &creds };
+                                let _ = serve_conn(stream, &stop, &on);
                             }
                         });
                     }
@@ -151,7 +158,14 @@ impl McpServer {
             handle: Some(handle),
             scope: session_scope,
             creds,
+            memory_db: MemoryDb::default(),
         })
+    }
+
+    /// Send remembered facts to the project's shared store. Every other tool
+    /// keeps working on the session this server was started for.
+    pub fn set_memory_db(&self, path: &str) {
+        *self.memory_db.lock().unwrap_or_else(|p| p.into_inner()) = Some(path.to_string());
     }
 
     /// The bearer secret for `agent` on this server, minted on first use.
@@ -176,6 +190,7 @@ impl McpServer {
             caller: Caller {
                 session: self.scope,
                 actor: agent.to_string(),
+                memory_db: self.memory_db.clone(),
             },
         });
         Ok(secret)
@@ -245,12 +260,37 @@ const MAX_BODY: usize = 64 * 1024;
 /// leak without ever being reached in normal use.
 const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
 
-fn handle_conn(
-    mut stream: TcpStream,
-    conn: &rusqlite::Connection,
-    stop: &AtomicBool,
-    creds: &Credentials,
-) -> std::io::Result<()> {
+/// What answers on a connection: who may talk to it, and what it says.
+pub(crate) trait Endpoint {
+    type Caller;
+    /// From the bearer token and the client's `Mcp-Session-Id`, if any.
+    fn authenticate(&self, bearer: Option<&str>, session: Option<&str>) -> Option<Self::Caller>;
+    /// The `Mcp-Session-Id` this caller is told to use.
+    fn session<'a>(&self, caller: &'a Self::Caller) -> &'a str;
+    /// Null for a notification.
+    fn serve(&self, req: &Value, caller: &Self::Caller) -> Value;
+}
+
+/// A session's own server.
+struct SessionEndpoint<'a> {
+    conn: &'a rusqlite::Connection,
+    creds: &'a Credentials,
+}
+
+impl Endpoint for SessionEndpoint<'_> {
+    type Caller = Caller;
+    fn authenticate(&self, bearer: Option<&str>, _: Option<&str>) -> Option<Caller> {
+        authenticate(self.creds, bearer)
+    }
+    fn session<'a>(&self, _: &'a Caller) -> &'a str {
+        "chorus-session"
+    }
+    fn serve(&self, req: &Value, caller: &Caller) -> Value {
+        dispatch(req, self.conn, caller)
+    }
+}
+
+pub(crate) fn serve_conn<E: Endpoint>(mut stream: TcpStream, stop: &AtomicBool, on: &E) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -266,6 +306,7 @@ fn handle_conn(
         let mut content_length = 0usize;
         let mut has_origin = false;
         let mut bearer: Option<String> = None;
+        let mut session: Option<String> = None;
         loop {
             let mut h = String::new();
             if reader.read_line(&mut h)? == 0 {
@@ -285,6 +326,9 @@ fn handle_conn(
             if lower.starts_with("origin:") {
                 has_origin = true;
             }
+            if lower.starts_with("mcp-session-id:") {
+                session = Some(h["mcp-session-id:".len()..].trim().to_string());
+            }
             if lower.starts_with("authorization:") {
                 let v = h["authorization:".len()..].trim();
                 if v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer ") {
@@ -302,7 +346,7 @@ fn handle_conn(
             return Ok(());
         }
 
-        let Some(caller) = authenticate(creds, bearer.as_deref()) else {
+        let Some(caller) = on.authenticate(bearer.as_deref(), session.as_deref()) else {
             write_raw(
                 &mut stream,
                 "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -359,7 +403,7 @@ fn handle_conn(
         debug_log("in", &String::from_utf8_lossy(&body));
 
         let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        let resp = dispatch(&req, conn, &caller);
+        let resp = on.serve(&req, &caller);
         if resp.is_null() {
             // A notification — no body, keep the connection open.
             write_raw(
@@ -369,7 +413,7 @@ fn handle_conn(
             )?;
         } else {
             debug_log("out", &resp.to_string());
-            write_http(&mut stream, 200, &resp)?;
+            write_http_as(&mut stream, 200, &resp, on.session(&caller))?;
         }
     }
 }
@@ -425,6 +469,7 @@ fn dispatch(req: &Value, conn: &rusqlite::Connection, caller: &Caller) -> Value 
                 // Listed only for a session whose user turned it on: an agent
                 // that never sees the tool never tries it.
                 if session_scope.is_some_and(|s| computer::enabled(conn, s)) {
+                    tools.push(crate::app_control::tool_schema());
                     tools.push(computer::tool_schema());
                 }
                 if session_scope.is_some_and(|s| crate::ask_user::available(conn, s)) {
@@ -611,6 +656,10 @@ fn call_tool(
         let sess = session_scope.ok_or("offering variants is only available in a session")?;
         return crate::variants::call(conn, sess, &caller.actor, &args);
     }
+    if name == "app" {
+        let sess = session_scope.ok_or("app control is only available in a session")?;
+        return crate::app_control::call(conn, sess, &caller.actor, &args, crate::app_control::system());
+    }
     if name == "computer" {
         let sess = session_scope.ok_or("computer use is only available in a session")?;
         return computer::call(conn, sess, &args, computer::system());
@@ -647,6 +696,12 @@ fn call_tool(
             .session
             .map(|s| crate::lessons::session_tainted(conn, s).unwrap_or(false))
             .unwrap_or(false);
+        let shared = caller.memory_db.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let shared = shared
+            .map(|p| Store::open(std::path::Path::new(&p)))
+            .transpose()
+            .map_err(|e| format!("project memory: {e}"))?;
+        let conn = shared.as_ref().map_or(conn, |s| s.conn());
         let embedder = crate::embedding::from_env();
         let proposal = memory::NewProposal { suspicious, ..memory::NewProposal::fact(scope, text) };
         let say = |t: String| Ok(json!({ "content": [{ "type": "text", "text": t }] }));
@@ -1321,12 +1376,16 @@ fn notify_user_schema() -> Value {
 }
 
 fn write_http(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
+    write_http_as(stream, status, body, "chorus-session")
+}
+
+fn write_http_as(stream: &mut TcpStream, status: u16, body: &Value, session: &str) -> std::io::Result<()> {
     let payload = serde_json::to_vec(body).unwrap_or_default();
     write!(
         stream,
         "HTTP/1.1 {status} OK\r\n\
          Content-Type: application/json\r\n\
-         Mcp-Session-Id: chorus-session\r\n\
+         Mcp-Session-Id: {session}\r\n\
          Content-Length: {}\r\n\r\n",
         payload.len()
     )?;

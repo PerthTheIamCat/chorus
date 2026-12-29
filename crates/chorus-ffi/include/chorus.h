@@ -313,10 +313,27 @@ typedef int (*ChorusVariantsCallback)(void *ctx, const char *offer_json,
 void chorus_set_variants_callback(ChorusEngine *e,
                                   ChorusVariantsCallback callback, void *ctx);
 
-/* Computer use (the `computer` MCP tool) on/off for the open session.
- * Off by default. Read-only turns may only take screenshots; interactive
- * turns ask through the permission callback for every action. */
+/* Computer use (the `computer` and `app` MCP tools) on/off for the open
+ * session. Off by default. Read-only turns may only look; interactive turns
+ * ask through the permission callback (kind "computer"): once per turn for an
+ * app or for seeing the whole screen, and for every action with the mouse. */
 void chorus_set_computer_use(ChorusEngine *e, int on);
+
+/* Each step an agent takes inside an app, to draw where it is working:
+ * {"event":"act","agent","app","what","x","y"} (screen points from the top
+ * left; no x, y for menus and keys), then {"event":"end"}. Called on a
+ * background thread; NULL cb stops it. */
+void chorus_set_app_control_callback(void (*cb)(void *ctx, const char *json), void *ctx);
+
+/* Paired agents outside Chorus may use apps through a loopback MCP server.
+ * Start once at launch; cb gets the computer-use ask JSON plus "outside":true
+ * on a background thread and blocks (non-zero = allow).
+ * chorus_outside_json op: "list" | "pair" (arg = name) | "remove" (arg = id) |
+ * "stop". Both return {ok, port, agents:[{id,name}], problem,
+ * setup:[{label,text}]}; setup only from "pair", and it holds the token: show
+ * it once, never store it. Free with chorus_string_free. */
+char *chorus_outside_start(int (*cb)(void *ctx, const char *json), void *ctx);
+char *chorus_outside_json(const char *op, const char *arg);
 
 /* Claude uses the user's own Chrome via the Claude in Chrome extension
  * (sets CLAUDE_CODE_ENABLE_CFC=1 on the Claude bridge). Off by default. */

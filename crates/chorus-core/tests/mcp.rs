@@ -275,3 +275,28 @@ fn by_default_a_proposed_fact_is_remembered_without_a_queue() {
     let store = Store::open(&db).unwrap();
     assert!(memory::top(store.conn(), 1, 10).unwrap().iter().any(|f| f.text.contains("pnpm")));
 }
+
+/// A session in a project keeps every tool of its own; only the facts move to
+/// the project's store.
+#[test]
+fn a_project_memory_store_does_not_cost_the_session_its_tools() {
+    let _m = mode("ask");
+    let dir = tempfile::tempdir().unwrap();
+    let (db, shared) = (dir.path().join("s.db"), dir.path().join("memory.db"));
+    let store = Store::open(&db).unwrap();
+    let sess = chorus_core::ledger::new_session(store.conn(), "s", "/tmp").unwrap();
+    let project = Store::open(&shared).unwrap();
+    let server = McpServer::start_for_session(db.to_str().unwrap(), sess).unwrap();
+    // Minted first, as a bridge warmed before the project was attached has it.
+    server.credential("codex").unwrap();
+    server.set_memory_db(shared.to_str().unwrap());
+
+    let tools = rpc(&server, serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).to_string();
+    for t in ["memory_propose", "attachment_list", "chorus_spawn_agent"] {
+        assert!(tools.contains(t), "{t} missing");
+    }
+    rpc(&server, serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"memory_propose","arguments":{"text":"tests run with cargo test"}}}));
+    assert_eq!(memory::pending(project.conn()).unwrap().len(), 1);
+    assert!(memory::pending(store.conn()).unwrap().is_empty());
+}
