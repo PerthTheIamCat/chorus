@@ -23,7 +23,10 @@ enum AppCommand: Equatable {
     case toggleLivePreview
     case toggleTerminal
     case toggleFocusMode
-    case send
+    /// Send, then open a new session while this one works.
+    case sendAndNew
+    case openSession(Int)
+    case nextWaiting
     case stop
     case chooseModel
     case nextEffort
@@ -36,9 +39,10 @@ enum AppCommand: Equatable {
     static var all: [AppCommand] {
         [.newSession, .settings, .commandPalette, .searchSessions,
          .toggleSidebar, .toggleExplorer, .toggleInspector]
-            + InspectorTab.allCases.indices.map { .inspectorTab($0) }
+            + PanelTab.allCases.indices.map { .inspectorTab($0) }
             + [.toggleOrchestrator, .toggleLivePreview, .toggleTerminal, .toggleFocusMode,
-               .send, .stop, .chooseModel, .nextEffort, .compareAgents, .sendReview, .openInEditor, .systemMonitor]
+               .sendAndNew, .nextWaiting, .stop, .chooseModel, .nextEffort, .compareAgents, .sendReview, .openInEditor, .systemMonitor]
+            + (0..<9).map { .openSession($0) }
     }
 
     /// The one key combo for each command. The menu reads this table, so a
@@ -59,7 +63,9 @@ enum AppCommand: Equatable {
         // ⌃` (not ⌘`): ⌘` is the system's "cycle windows".
         case .toggleTerminal: KeyboardShortcut("`", modifiers: .control)
         case .toggleFocusMode: KeyboardShortcut("m", modifiers: [.command, .shift])
-        case .send: KeyboardShortcut(.return, modifiers: .command)
+        case .sendAndNew: KeyboardShortcut(.return, modifiers: .command)
+        case .openSession(let i): KeyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .command)
+        case .nextWaiting: KeyboardShortcut("j", modifiers: .command)
         case .stop: KeyboardShortcut(".", modifiers: .command)
         case .chooseModel: KeyboardShortcut("i", modifiers: [.command, .shift])
         case .nextEffort: KeyboardShortcut("e", modifiers: [.command, .shift])
@@ -84,6 +90,8 @@ final class AppCommandCenter: ObservableObject {
     @Published var hasSession = false
     @Published var canCompare = false
     @Published var busy = false
+    /// Sessions that cannot go on without the person.
+    @Published var waiting = 0
     @Published var fileOpen = false
     @Published var reviewVisible = false
     @Published var focusMode = false
@@ -122,16 +130,16 @@ struct ChorusCommands: Commands {
                 .keyboardShortcut(AppCommand.toggleSidebar.shortcut)
             Button("Toggle Files") { center.send(.toggleExplorer) }
                 .keyboardShortcut(AppCommand.toggleExplorer.shortcut)
-            Button("Toggle Inspector") { center.send(.toggleInspector) }
+            Button("Toggle Side Panel") { center.send(.toggleInspector) }
                 .keyboardShortcut(AppCommand.toggleInspector.shortcut)
-            Menu("Inspector Tab") {
-                ForEach(Array(InspectorTab.allCases.enumerated()), id: \.offset) { i, tab in
+            Menu("Side Panel Tab") {
+                ForEach(Array(PanelTab.allCases.enumerated()), id: \.offset) { i, tab in
                     Button(tab.title) { center.send(.inspectorTab(i)) }
                         .keyboardShortcut(AppCommand.inspectorTab(i).shortcut)
                 }
             }
             Divider()
-            Button("Orchestrator") { center.send(.toggleOrchestrator) }
+            Button("Sub-agents") { center.send(.toggleOrchestrator) }
                 .keyboardShortcut(AppCommand.toggleOrchestrator.shortcut)
             Button("Live Preview") { center.send(.toggleLivePreview) }
                 .keyboardShortcut(AppCommand.toggleLivePreview.shortcut)
@@ -142,9 +150,20 @@ struct ChorusCommands: Commands {
             Divider()
         }
 
+        CommandMenu("Session") {
+            Button("Next Session Waiting for You") { center.send(.nextWaiting) }
+                .keyboardShortcut(AppCommand.nextWaiting.shortcut)
+                .disabled(center.waiting == 0)
+            Divider()
+            ForEach(0..<9) { i in
+                Button("Session \(i + 1)") { center.send(.openSession(i)) }
+                    .keyboardShortcut(AppCommand.openSession(i).shortcut)
+            }
+        }
+
         CommandMenu("Chat") {
-            Button("Send") { center.send(.send) }
-                .keyboardShortcut(AppCommand.send.shortcut)
+            Button("Send and Start New Session") { center.send(.sendAndNew) }
+                .keyboardShortcut(AppCommand.sendAndNew.shortcut)
                 .disabled(!center.hasSession)
             Button("Stop Turn") { center.send(.stop) }
                 .keyboardShortcut(AppCommand.stop.shortcut)

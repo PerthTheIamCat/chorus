@@ -24,8 +24,11 @@ enum TurnNotice {
 
     /// Posts only from the .app (a bare executable has no bundle id and
     /// UNUserNotificationCenter raises) and only while Chorus is not frontmost.
-    static func post(id: String, title: String, body: String) {
+    /// Clicking it opens `session`.
+    @MainActor
+    static func post(id: String, title: String, body: String, session: SessionRuntime) {
         guard Bundle.main.bundleIdentifier != nil else { return }
+        let target: [String: Any] = ["folder": session.folder, "session": session.sessionID]
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
             if let error { NSLog("chorus: notification permission failed: \(error)") }
@@ -34,6 +37,7 @@ enum TurnNotice {
             content.title = title
             content.body = body
             content.sound = .default
+            content.userInfo = target
             center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { error in
                 if let error { NSLog("chorus: notification not delivered: \(error)") }
             }
@@ -41,14 +45,22 @@ enum TurnNotice {
     }
 }
 
-/// Clicking a Chorus notification brings the app forward.
+/// Clicking a Chorus notification brings the app forward, at the session it is about.
 final class NotificationClickHandler: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NotificationClickHandler()
+    @MainActor var open: ((SessionKey) -> Void)?
 
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        DispatchQueue.main.async { NSApp.activate(ignoringOtherApps: true) }
+        let info = response.notification.request.content.userInfo
+        let key = (info["folder"] as? String).flatMap { f in
+            (info["session"] as? Int64).flatMap { $0 >= 0 ? SessionKey(folder: f, id: $0) : nil }
+        }
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            if let key { self.open?(key) }
+        }
         completionHandler()
     }
 }

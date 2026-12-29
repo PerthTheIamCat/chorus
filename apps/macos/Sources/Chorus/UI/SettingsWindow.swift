@@ -112,9 +112,6 @@ struct SettingsRoot: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 // The grouped Form owns scrolling: nesting it in a ScrollView
                 // crashes SwiftUI's section layout (NestedSections, macOS 14+).
-                if section == .accounts {
-                    QuotaOverview().padding(.horizontal, 40).padding(.top, 16)
-                }
                 Form { pane(section) }
                     .formStyle(.grouped)
                     .scrollContentBackground(.hidden)
@@ -216,71 +213,24 @@ private struct SettingsNavLabel: LabelStyle {
     }
 }
 
-/// The top of "บัญชีและโควตา": relay order, then each provider's accounts with
-/// their 5-hour and weekly windows.
-private struct QuotaOverview: View {
-    @EnvironmentObject private var engine: Engine
+/// Who takes over when an agent hits its limit, left to right.
+struct RelayOrder: View {
+    let agents: [Engine.AgentInfo]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("ลำดับส่งไม้").font(Typo.headline)
-                HStack(spacing: 8) {
-                    ForEach(Array(engine.agents.filter(\.ready).enumerated()), id: \.element.id) { i, a in
-                        if i > 0 { Image(systemName: "arrow.right").font(.system(size: 10)).foregroundStyle(Palette.text3) }
-                        HStack(spacing: 8) {
-                            ProviderIcon(provider: a.id, size: 13)
-                            Text(a.label)
-                        }
-                        .font(Typo.small).padding(.horizontal, 12).frame(height: 34)
-                        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 9))
-                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Palette.line2))
-                    }
-                }
-            }
-            ForEach(engine.agents) { a in
-                let accs = engine.accounts.filter { $0.agent == a.id }
-                if !accs.isEmpty {
-                    VStack(spacing: 0) {
-                        HStack(spacing: 10) {
-                            ProviderAvatar(provider: a.id, size: 26)
-                            Text(a.label).font(.system(size: 14, weight: .semibold))
-                            Text("\(accs.count) บัญชี").font(Typo.caption).foregroundStyle(Palette.text3)
-                            Spacer()
-                        }
-                        .padding(14)
-                        ForEach(accs) { acc in
-                            Hairline()
-                            HStack(spacing: 16) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(acc.title).font(Typo.small)
-                                    Text(acc.limited ? "ติดลิมิต" : (acc.ready ? "พร้อม" : "ยังไม่ login"))
-                                        .font(Typo.tiny).foregroundStyle(acc.limited ? Palette.warn : Palette.text3)
-                                }
-                                .frame(width: 150, alignment: .leading)
-                                VStack(spacing: 6) {
-                                    window("5 ชม.", acc.rate_limits?.primary, limited: acc.limited)
-                                    window("สัปดาห์", acc.rate_limits?.secondary, limited: false)
-                                }
-                            }
-                            .padding(.horizontal, 14).padding(.vertical, 12)
-                        }
-                    }
-                    .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.line))
-                }
-            }
-            Text("Chorus ตรวจแค่ว่ามีไฟล์ login อยู่ไหม ไม่อ่านหรือเก็บ token · ตัวเลขโควตามาจาก bridge ของแต่ละเจ้า")
-                .font(Typo.caption).foregroundStyle(Palette.text3)
-        }
-    }
-
-    private func window(_ name: String, _ w: Engine.UsageWindow?, limited: Bool) -> some View {
         HStack(spacing: 8) {
-            Text(name).font(Typo.tiny).foregroundStyle(Palette.text3).frame(width: 50, alignment: .leading)
-            Meter(value: (w?.used_percent ?? 0) / 100, tint: limited ? Palette.warn : Palette.accent)
-            Text(w.map { limited ? ($0.resets_label ?? "\(Int($0.used_percent))%") : "\(Int($0.used_percent))%" } ?? "—")
-                .font(Typo.monoSmall).foregroundStyle(Palette.text2).frame(width: 90, alignment: .trailing).lineLimit(1)
+            ForEach(Array(agents.enumerated()), id: \.element.id) { i, a in
+                if i > 0 { Image(systemName: "arrow.right").font(.system(size: 10)).foregroundStyle(Palette.text3) }
+                HStack(spacing: 8) {
+                    ProviderIcon(provider: a.id, size: 13)
+                    Text(a.label)
+                }
+                .font(Typo.small).padding(.horizontal, 12).frame(height: 34)
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Palette.line2))
+            }
+            Spacer(minLength: 0)
         }
+        .padding(12)
     }
 }

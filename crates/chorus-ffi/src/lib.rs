@@ -2535,7 +2535,7 @@ pub unsafe extern "C" fn chorus_set_memory_db(
 /// turn's own thread with one push:
 /// `{"store":"…","session_id":N,"seq":N,"kind":"…","text":"…"}` (`store` =
 /// the ledger's canonical path; session ids repeat across ledgers) where kind is
-/// `thought` | `message` | `tool` | `tool_done` (`status\ttitle`) | `usage`
+/// `thought` | `message` | `tool` (`title\tkind`) | `tool_title` (`old\tnew`) | `tool_done` (`status\ttitle`) | `usage`
 /// (`used\tsize`) | `events` (the ledger reaches `seq`; pull the delta) |
 /// `status` (`queued` | `running` | `idle` | `failed`). `seq` is the newest ledger seq
 /// the session is known to have. The string is valid only during the call.

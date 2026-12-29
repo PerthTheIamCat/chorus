@@ -2132,6 +2132,10 @@ final class LiveStream: ObservableObject {
     @Published var turn = Engine.LiveTurn()
 }
 
+final class Activity: ObservableObject {
+    @Published var line = ""
+}
+
 // MARK: - Syntax grammars (Settings › ภาษา)
 
 extension Engine {

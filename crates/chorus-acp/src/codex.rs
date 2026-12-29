@@ -884,7 +884,9 @@ fn args_digest(update: &Value) -> Option<u64> {
 
 /// Forward one parent-session `session/update` to the live progress sink.
 /// Child frames never come here: they would stream into the parent's bubble.
-fn report_progress(update: &Value) {
+/// `known_title` names the call a `tool_call_update` resolves when the frame
+/// itself does not (Claude sends only the id).
+fn report_progress(update: &Value, known_title: &str) {
     let kind = update
         .get("sessionUpdate")
         .and_then(Value::as_str)
@@ -906,16 +908,14 @@ fn report_progress(update: &Value) {
                 .and_then(Value::as_str)
                 .unwrap_or("tool");
             crate::observe_tool(title, args_digest(update));
-            crate::observe_tool_kind(
-                title,
-                update.get("kind").and_then(Value::as_str).unwrap_or(""),
-            );
-            crate::emit_progress("tool", title);
+            let kind = update.get("kind").and_then(Value::as_str).unwrap_or("");
+            crate::observe_tool_kind(title, kind);
+            crate::emit_progress("tool", &format!("{title}\t{kind}"));
         }
         "tool_call_update" => {
             if let Some(st) = update.get("status").and_then(Value::as_str) {
                 if st == "completed" || st == "failed" {
-                    let title = update.get("title").and_then(Value::as_str).unwrap_or("");
+                    let title = update.get("title").and_then(Value::as_str).unwrap_or(known_title);
                     crate::emit_progress("tool_done", &format!("{st}\t{title}"));
                 }
             }
@@ -1027,6 +1027,9 @@ struct Transcript {
     /// `toolCallId` → title, so a `tool_call_update` (which carries only the
     /// id) can name the call it resolves.
     titles: std::collections::HashMap<String, String>,
+    /// `toolCallId` → the diffs already taken from it. A later frame of the
+    /// same call restates the edit (proposed, then applied), it does not add one.
+    diffs: std::collections::HashMap<String, Vec<AgentEvent>>,
     open_message: bool,
 }
 
@@ -1082,19 +1085,29 @@ impl Transcript {
                             .and_then(|id| self.titles.get(id).cloned())
                     })
                     .unwrap_or_else(|| "tool".to_string());
-                if let Some(content) = update.get("content").and_then(Value::as_array) {
-                    for c in content {
-                        if c.get("type").and_then(Value::as_str) == Some("diff") {
-                            let field = |k: &str| {
-                                c.get(k).and_then(Value::as_str).unwrap_or("").to_string()
-                            };
-                            self.events.push(AgentEvent::Diff {
-                                path: field("path"),
-                                old: field("oldText"),
-                                new: field("newText"),
-                            });
+                let id = update.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+                self.rename(id, &title);
+                let diffs: Vec<AgentEvent> = update
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c.get("type").and_then(Value::as_str) == Some("diff"))
+                    .map(|c| {
+                        let field = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                        AgentEvent::Diff { path: field("path"), old: field("oldText"), new: field("newText") }
+                    })
+                    .collect();
+                if !diffs.is_empty() {
+                    for old in self.diffs.remove(id).unwrap_or_default() {
+                        if let Some(i) = self.events.iter().rposition(|e| *e == old) {
+                            self.events.remove(i);
                         }
                     }
+                    if !id.is_empty() {
+                        self.diffs.insert(id.to_string(), diffs.clone());
+                    }
+                    self.events.extend(diffs);
                 }
                 if !status.is_empty() {
                     let (exit, output) = tool_output(update);
@@ -1102,6 +1115,23 @@ impl Transcript {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Claude announces a call before its arguments are complete ("Terminal")
+    /// and names it in a later update ("cargo test"). Keep the real name.
+    fn rename(&mut self, id: &str, title: &str) {
+        let Some(known) = self.titles.get_mut(id).filter(|t| *t != title) else {
+            return;
+        };
+        let old = std::mem::replace(known, title.to_string());
+        if let Some(AgentEvent::ToolCall { title: t, .. }) = self
+            .events
+            .iter_mut()
+            .rev()
+            .find(|e| matches!(e, AgentEvent::ToolCall { title: t, .. } if *t == old))
+        {
+            *t = title.to_string();
         }
     }
 
@@ -1155,6 +1185,9 @@ struct Accumulator {
     /// `toolCallId` → the child that made the call, for a Claude
     /// `tool_call_update` that arrives without its `_meta` tag.
     tool_owner: std::collections::HashMap<String, String>,
+    /// `toolCallId` → ACP kind of calls announced before their arguments were
+    /// known; the observers hear about them once the real name arrives.
+    unnamed: std::collections::HashMap<String, String>,
     context_used: Option<i64>,
     context_window: Option<i64>,
     cost_usd: Option<f64>,
@@ -1292,7 +1325,7 @@ impl Accumulator {
                 self.children[i].t.absorb(kind, update);
             }
             None => {
-                report_progress(update);
+                self.report(kind, tool_id, update);
                 if kind == "usage_update" {
                     self.absorb_usage(update);
                 } else if kind == "plan" {
@@ -1310,6 +1343,35 @@ impl Accumulator {
                 }
             }
         }
+    }
+
+    /// Live progress and the tool observers, for one frame of the root.
+    ///
+    /// Claude's first `tool_call` frame has a generic title and empty
+    /// arguments; the update that follows, still before the tool runs, has
+    /// both. The loop guard, the taint check and the intent journal all judge
+    /// by title, so they wait for that one.
+    fn report(&mut self, kind: &str, id: &str, update: &Value) {
+        let title = update.get("title").and_then(Value::as_str);
+        let claude = update.pointer("/_meta/claudeCode").is_some();
+        if kind == "tool_call" && claude && !id.is_empty() && args_digest(update).is_none() {
+            let tool_kind = update.get("kind").and_then(Value::as_str).unwrap_or("");
+            self.unnamed.insert(id.to_string(), tool_kind.to_string());
+            crate::emit_progress("tool", &format!("{}\t{tool_kind}", title.unwrap_or("tool")));
+            return;
+        }
+        let known = self.main.titles.get(id).cloned().unwrap_or_default();
+        if kind == "tool_call_update" && (title.is_some() || update.get("status").is_some()) {
+            if let Some(tool_kind) = self.unnamed.remove(id) {
+                let name = title.unwrap_or(&known);
+                crate::observe_tool(name, args_digest(update));
+                crate::observe_tool_kind(name, &tool_kind);
+                if name != known {
+                    crate::emit_progress("tool_title", &format!("{known}\t{name}"));
+                }
+            }
+        }
+        report_progress(update, title.unwrap_or(&known));
     }
 
     /// Which child (if any) a frame belongs to. Creates the child when its
@@ -1823,6 +1885,44 @@ fn tool_output(update: &Value) -> (Option<i32>, String) {
 mod tool_output_tests {
     use super::*;
     use serde_json::json;
+
+    /// The frames claude-agent-acp sends for one Bash and one Edit call.
+    #[test]
+    fn claude_calls_get_their_real_name_and_one_diff() {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        let before = crate::set_tool_observer(Some(Box::new(move |t: &str, _| sink.borrow_mut().push(t.to_string()))));
+        let meta = json!({"claudeCode": {"toolName": "Bash"}});
+        let diff = |new: &str| json!([{"type":"diff","path":"/p/a.rs","oldText":"a","newText":new}]);
+        let mut acc = Accumulator { root_session_id: "s".into(), ..Default::default() };
+        for u in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"1","title":"Terminal","kind":"execute","rawInput":{},"_meta":meta}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"1","title":"cargo test","kind":"execute","rawInput":{"command":"cargo test"},"_meta":meta}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"1","status":"completed","rawOutput":"ok","_meta":meta}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"2","title":"Edit","kind":"edit","rawInput":{},"_meta":meta}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"2","title":"Edit a.rs","rawInput":{"file_path":"/p/a.rs"},"content":diff("b"),"_meta":meta}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"2","content":diff("c"),"_meta":meta}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"2","status":"completed","_meta":meta}),
+        ] {
+            acc.absorb(&json!({"sessionId": "s", "update": u}));
+        }
+        crate::set_tool_observer(before);
+        assert_eq!(*seen.borrow(), ["cargo test", "Edit a.rs"]);
+        let ev = |title: &str, kind: &str| AgentEvent::ToolCall { title: title.into(), kind: kind.into() };
+        let done = |title: &str, output: &str| AgentEvent::ToolResult {
+            title: title.into(), status: "completed".into(), exit: None, output: output.into(),
+        };
+        assert_eq!(
+            acc.finish().events,
+            [
+                ev("cargo test", "execute"),
+                done("cargo test", "ok"),
+                ev("Edit a.rs", "edit"),
+                AgentEvent::Diff { path: "/p/a.rs".into(), old: "a".into(), new: "c".into() },
+                done("Edit a.rs", ""),
+            ]
+        );
+    }
 
     #[test]
     fn reads_text_content_and_exit_code() {

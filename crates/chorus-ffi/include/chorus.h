@@ -217,7 +217,7 @@ char *chorus_set_memory_db(ChorusEngine *e, const char *path);
 /* Live signals from every running turn, one JSON push per call, on the
  * turn's thread: {"store":"...","session_id":N,"seq":N,"kind":"...","text":"..."}.
  * store = canonical path of the ledger (session ids repeat across ledgers).
- * kind = thought|message|tool|tool_done ("status\ttitle")|usage ("used\tsize")
+ * kind = thought|message|tool|tool_title ("old\tnew")|tool_done ("status\ttitle")|usage ("used\tsize")
  *      |plan (JSON [{text,done,in_progress}] — the agent's whole todo list)
  *      |events (ledger reaches seq: pull the delta)|status (queued|running|idle|failed).
  * `seq` = newest ledger seq known for that session. String valid only during

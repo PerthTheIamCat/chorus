@@ -9,9 +9,13 @@ import SwiftUI
 // length, Markdown parsed once per text, the streaming turn in its own view.
 
 struct ConversationView: View {
+    @EnvironmentObject private var engine: Engine
+
     var body: some View {
         VStack(spacing: 0) {
-            ThreadView()
+            // A new one per session: a reused scroll view keeps the last
+            // session's offset and lands in the middle of a long thread.
+            ThreadView().id(ObjectIdentifier(engine.current))
             ComposerView()
         }
         .background(Palette.window)
@@ -39,56 +43,42 @@ private enum Item: Identifiable {
     }
 }
 
-struct ToolRun {
-    let firstSeq: Int64
-    var calls: [String] = []
-    var reads = 0
-    var edits = 0
-    var failed = 0
-
-    var summary: String {
-        var parts: [String] = []
-        if reads > 0 { parts.append("อ่าน \(reads)") }
-        if edits > 0 { parts.append("แก้ \(edits) ไฟล์") }
-        let other = calls.count - reads - edits
-        if other > 0 { parts.append("เครื่องมือ \(other)") }
-        if failed > 0 { parts.append("ล้มเหลว \(failed)") }
-        return parts.isEmpty ? "ใช้เครื่องมือ \(calls.count) ครั้ง" : parts.joined(separator: " · ")
-    }
-
-    /// File-ish words from the calls, for the one-line preview.
-    var targets: String {
-        let names = calls.compactMap { c -> String? in
-            c.split(separator: " ").last.map(String.init).flatMap { w in
-                w.contains(".") || w.contains("/") ? (w as NSString).lastPathComponent : nil
-            }
-        }
-        var seen = Set<String>()
-        return names.filter { seen.insert($0).inserted }.prefix(5).joined(separator: " · ")
-    }
-}
-
 struct ThreadView: View {
     @EnvironmentObject private var engine: Engine
     @EnvironmentObject private var shell: ShellModel
+    /// The person is at the newest line, so new ones may move the page.
+    @State private var following = true
 
     var body: some View {
         let items = Self.folded(engine.events, session: engine.sessionID)
         ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
-                    ForEach(items) { row($0) }
-                    LiveTurnView(stream: engine.liveStream, agent: engine.liveAgent, busy: engine.busy, queued: engine.isQueued)
-                    PromptStack()
-                    Color.clear.frame(height: 1).id("end")
+            GeometryReader { viewport in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 22) {
+                        ForEach(items) { row($0) }
+                        LiveTurnView(stream: engine.liveStream, agent: engine.liveAgent, busy: engine.busy, queued: engine.isQueued)
+                        PromptStack()
+                        Color.clear.frame(height: 1).id("end")
+                    }
+                    .padding(.horizontal, 32).padding(.top, 24).padding(.bottom, 12)
+                    .frame(maxWidth: 780 + 64)
+                    .frame(maxWidth: .infinity)
+                    .background {
+                        GeometryReader { content in
+                            let f = content.frame(in: .named("thread"))
+                            Color.clear.onChange(of: Place(top: f.minY, below: f.maxY - viewport.size.height)) { old, new in
+                                follow(from: old, to: new)
+                                // A reply growing.
+                                if following, new.below >= 1 { proxy.scrollTo("end", anchor: .bottom) }
+                            }
+                        }
+                    }
                 }
-                .padding(.horizontal, 32).padding(.top, 24).padding(.bottom, 12)
-                .frame(maxWidth: 780 + 64)
-                .frame(maxWidth: .infinity)
+                .coordinateSpace(.named("thread"))
+                .defaultScrollAnchor(.bottom)
+                // The composer took room (a queued message, a second line).
+                .onChange(of: viewport.size.height) { _, _ in if following { toEnd(proxy) } }
             }
-            .defaultScrollAnchor(.bottom)
-            // A new scroll view per session: a reused one keeps the last
-            // session's offset and lands in the middle of a long thread.
             // Row heights are estimates until laid out: the first jump lays out
             // the last rows, the second lands on their real end.
             .task {
@@ -97,19 +87,55 @@ struct ThreadView: View {
                 guard !Task.isCancelled else { return }
                 proxy.scrollTo("end", anchor: .bottom)
             }
-            .id(ObjectIdentifier(engine.current))
             .transition(.identity)
             .opacity(engine.switching ? 0.55 : 1)
             .animation(.easeOut(duration: 0.15), value: engine.switching)
-            .onChange(of: engine.events.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+            // Sending always goes to the new message; an agent's rows only
+            // while the person is reading along.
+            .onChange(of: engine.events.count) { _, _ in
+                let sent = engine.events.last.map { $0.kind == "msg" && $0.actor == "user" } ?? false
+                if sent || following { toEnd(proxy) }
+            }
             // An agent is blocked on the card: bring it into view, wherever the
             // person had scrolled to.
             .onChange(of: engine.waitingForYou) { old, new in
-                guard new > old else { return }
-                DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) }
+                if new > old { toEnd(proxy) }
             }
             .overlay { if items.isEmpty && !engine.busy { EmptySession() } }
+            .overlay(alignment: .bottom) {
+                if !following && !items.isEmpty {
+                    Button { withAnimation(.snappy) { toEnd(proxy) } } label: {
+                        Label("ไปล่าสุด", systemImage: "arrow.down").font(Typo.caption)
+                            .padding(.horizontal, 12).frame(height: 28)
+                            .background(Palette.elevated, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Palette.line2))
+                            .shadow(color: .black.opacity(0.18), radius: 8, y: 2)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 10)
+                }
+            }
         }
+    }
+
+    /// Where the page is: its top edge, and how much of it is below the window.
+    private struct Place: Equatable { let top: CGFloat; let below: CGFloat }
+
+    /// Scrolling up moves the page down; new rows only make it longer.
+    private func follow(from old: Place, to new: Place) {
+        if new.below < 24 {
+            if !following { following = true }
+        } else if following, new.top > old.top + 0.5, new.below > 60 {
+            following = false
+        }
+    }
+
+    private func toEnd(_ proxy: ScrollViewProxy) {
+        following = true
+        proxy.scrollTo("end", anchor: .bottom)
+        // Again once the new rows have their real height.
+        DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) }
     }
 
     @ViewBuilder
@@ -140,24 +166,16 @@ struct ThreadView: View {
     private static func fold(_ events: [LedgerEvent]) -> [Item] {
         var out: [Item] = []
         var run: ToolRun?
-        func flush() { if let r = run { out.append(.tools(r)); run = nil } }
+        func flush() { if let r = run, !r.steps.isEmpty { out.append(.tools(r)) }; run = nil }
         for e in events {
             switch e.kind {
             case "tool_call", "tool_result", "diff":
                 if run == nil { run = ToolRun(firstSeq: e.seq) }
-                if e.kind == "tool_call" {
-                    let line = String((e.body.split(whereSeparator: \.isNewline).first ?? "").prefix(160))
-                    run?.calls.append(line)
-                    let l = line.lowercased()
-                    if l.hasPrefix("read") || l.hasPrefix("อ่าน") || l.contains("cat ") || l.hasPrefix("view") { run?.reads += 1 }
-                    if l.hasPrefix("edit") || l.hasPrefix("write") || l.hasPrefix("แก้") { run?.edits += 1 }
-                } else if e.kind == "diff" {
-                    if run?.edits == 0 { run?.edits = 1 }
-                } else if e.body.contains("failed") {
-                    run?.failed += 1
-                }
+                run?.add(kind: e.kind, body: e.body)
             case "msg": flush(); out.append(.message(e))
             case "handoff": flush(); out.append(.handoff(e))
+            // Chorus's own bookkeeping (`chorus:intent {…}`), not something said.
+            case "decision" where e.body.hasPrefix("chorus:"): continue
             default:
                 flush()
                 if !e.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { out.append(.note(e)) }
@@ -269,7 +287,7 @@ private struct AgentTurn: View {
     }
 }
 
-private struct CopyButton: View {
+struct CopyButton: View {
     let text: String
     @State private var copied = false
     var body: some View {
@@ -284,44 +302,6 @@ private struct CopyButton: View {
         .buttonStyle(IconButtonStyle())
         .help(copied ? "คัดลอกแล้ว" : "คัดลอก")
         .accessibilityLabel("คัดลอกข้อความ")
-    }
-}
-
-/// "อ่าน 4 · แก้ 2 ไฟล์   handoff.rs · session.rs" — one card per tool run.
-private struct ToolRunCard: View {
-    let run: ToolRun
-    @State private var open = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button { withAnimation(.snappy(duration: 0.18)) { open.toggle() } } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
-                        .rotationEffect(.degrees(open ? 90 : 0))
-                    Text(run.summary).font(Typo.small).lineLimit(1)
-                    Text(run.targets).font(Typo.monoSmall).foregroundStyle(Palette.text3).lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if run.failed > 0 {
-                        Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10)).foregroundStyle(Palette.warn)
-                    }
-                }
-                .foregroundStyle(Palette.text2)
-                .padding(.horizontal, 10).frame(height: 32)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            if open {
-                Hairline()
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(run.calls.enumerated()), id: \.offset) { _, c in
-                        Text(c).font(Typo.monoSmall).foregroundStyle(Palette.text2).lineLimit(1).textSelection(.enabled)
-                    }
-                }
-                .padding(10)
-            }
-        }
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.line))
-        .padding(.leading, Gutter.text)
     }
 }
 
@@ -412,19 +392,9 @@ private struct LiveTurnView: View {
                     .frame(minHeight: Gutter.avatar)
                     if !stream.turn.tools.isEmpty {
                         VStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(stream.turn.tools.suffix(4).enumerated()), id: \.offset) { i, t in
-                                if i > 0 { Hairline() }
-                                HStack(spacing: 8) {
-                                    if t.state == "running" { Spinner(size: 11) } else {
-                                        Image(systemName: t.state == "failed" ? "xmark" : "checkmark")
-                                            .font(.system(size: 10, weight: .bold))
-                                            .foregroundStyle(t.state == "failed" ? Palette.bad : Palette.ok)
-                                    }
-                                    Text(t.title).font(Typo.monoSmall).foregroundStyle(Palette.text2).lineLimit(1)
-                                }
-                                .padding(.horizontal, 10).frame(height: 30)
-                            }
+                            ForEach(stream.turn.tools.suffix(4)) { ToolStepRow(step: $0.step) }
                         }
+                        .padding(.vertical, 3)
                         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.line))
                     }
                     if !stream.turn.thoughts.isEmpty {
@@ -454,106 +424,6 @@ private struct ThinkingBox: View {
         } label: {
             Label(streaming ? "กำลังคิด…" : "ความคิดของ agent", systemImage: "brain")
                 .font(Typo.caption).foregroundStyle(Palette.text3)
-        }
-    }
-}
-
-// MARK: markdown
-
-/// Paragraphs with inline Markdown and fenced code blocks, parsed once per text.
-struct MarkdownBody: View {
-    let text: String
-    var cached = true
-
-    private static let blockCache = RenderCache<[Block]>(limit: 400)
-    fileprivate static let proseCache = RenderCache<AttributedString?>(limit: 800)
-
-    var body: some View {
-        let blocks = cached ? Self.blockCache.value(for: text) { Self.blocks(text) } : Self.blocks(text)
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { i, b in
-                switch b {
-                // A streaming reply re-parses only its last paragraph.
-                case .prose(let s): Prose(text: s, cached: cached || i < blocks.count - 1)
-                case .code(let lang, let s): CodeBlock(language: lang, code: s)
-                }
-            }
-        }
-        .textSelection(.enabled)
-    }
-
-    enum Block { case prose(String), code(String, String) }
-
-    static func blocks(_ text: String) -> [Block] {
-        var out: [Block] = []
-        var prose: [Substring] = []
-        var code: [Substring] = []
-        var lang = ""
-        var inCode = false
-        // One block per paragraph, not per run between fences: while a reply
-        // streams, every finished paragraph is parsed once and only the last
-        // one is parsed again per token (it was the whole reply, every token).
-        func flushProse() {
-            let joined = prose.joined(separator: "\n")
-            prose = []
-            for para in joined.components(separatedBy: "\n\n") {
-                let trimmed = para.trimmingCharacters(in: .newlines)
-                if !trimmed.trimmingCharacters(in: .whitespaces).isEmpty { out.append(.prose(trimmed)) }
-            }
-        }
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("```") {
-                if inCode {
-                    out.append(.code(lang, code.joined(separator: "\n"))); code = []; inCode = false
-                } else {
-                    flushProse()
-                    lang = String(t.dropFirst(3)); inCode = true
-                }
-            } else if inCode { code.append(line) } else { prose.append(line) }
-        }
-        if inCode { out.append(.code(lang, code.joined(separator: "\n"))) }
-        flushProse()
-        return out
-    }
-
-    private struct Prose: View {
-        let text: String
-        var cached = true
-        private static func parse(_ text: String) -> AttributedString? {
-            try? AttributedString(markdown: text, options: .init(allowsExtendedAttributes: true,
-                                                                  interpretedSyntax: .inlineOnlyPreservingWhitespace))
-        }
-        var body: some View {
-            let parsed = cached ? MarkdownBody.proseCache.value(for: text) { Self.parse(text) } : Self.parse(text)
-            Group {
-                if let a = parsed { Text(a) } else { Text(text) }
-            }
-            .font(Typo.body).lineSpacing(4)
-            .foregroundStyle(Palette.text)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private struct CodeBlock: View {
-        let language: String
-        let code: String
-        var body: some View {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text(language.isEmpty ? "code" : language).font(Typo.tiny).foregroundStyle(Palette.text3)
-                    Spacer()
-                    CopyButton(text: code)
-                }
-                .padding(.leading, 12).padding(.trailing, 4).frame(height: 30)
-                Hairline()
-                ScrollView(.horizontal) {
-                    Text(code).font(Typo.mono).foregroundStyle(Palette.text).lineSpacing(3)
-                        .padding(12).fixedSize(horizontal: true, vertical: false)
-                }
-            }
-            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.line))
         }
     }
 }

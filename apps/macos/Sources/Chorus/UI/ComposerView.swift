@@ -20,9 +20,7 @@ struct ComposerView: View {
             Notices()
             if !shell.queued.isEmpty { queue }
             HandoffStrip()
-            if let status = shell.routeStatus {
-                RouteStatusCard(status: status) { shell.routeStatus = nil }
-            }
+            ChangesBar()
             completions
             statusLine
             card
@@ -293,7 +291,12 @@ private struct RouteChip: View {
                     Image(systemName: "arrow.right").font(.system(size: 9)).foregroundStyle(Palette.text3)
                 }
                 if let a = current { ProviderIcon(provider: a.id, size: 12) }
-                Text(modelLabel).foregroundStyle(Palette.text2).lineLimit(1)
+                if case .thinking = shell.routeStatus {
+                    Text("กำลังเลือก").foregroundStyle(Palette.text2)
+                    Spinner(size: 10)
+                } else {
+                    Text(modelLabel).foregroundStyle(Palette.text2).lineLimit(1)
+                }
                 Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(Palette.text3)
             }
             .font(.system(size: 12.5)).foregroundStyle(Palette.text)
@@ -305,7 +308,18 @@ private struct RouteChip: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("เลือกโมเดล · เลือกของเจ้าอื่น = เตรียมส่งไม้ให้ทันที (⇧⌘I)")
+        .help(why)
+        .accessibilityHint(why)
+    }
+
+    /// Why this model is the one shown: the router's reason, on hover.
+    private var why: String {
+        switch shell.routeStatus {
+        case .thinking(_, let n): return "Auto กำลังเทียบ \(n) ตัวเลือกกับงานนี้"
+        case .chosen(let agent, let model, let effort, _, let reason) where shell.sessionMode != .manual:
+            return "Auto เลือก \(agent) \(model)\(effort.isEmpty ? "" : " · คิด \(effort)")\n\(reason)"
+        default: return "เลือกโมเดล · เลือกของเจ้าอื่น = เตรียมส่งไม้ให้ทันที"
+        }
     }
 
     /// Prefer an exact id the agent reported for this base, so the pick is never blank.

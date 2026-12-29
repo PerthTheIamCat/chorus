@@ -70,6 +70,10 @@ final class CallbackBox: @unchecked Sendable {
 final class SessionRuntime: ObservableObject, CoreJSON {
     /// App-wide state (agents, accounts, session lists) and session switching.
     weak var app: Engine?
+    /// Agents this session's lead started, oldest first.
+    var subagents: [Engine.SubagentInfo] {
+        (app?.subagentsByDB[db] ?? []).filter { $0.parent_sess == sessionID }.sorted { $0.created_ms < $1.created_ms }
+    }
     /// Ledger this session lives in; "" for the empty screen.
     let db: String
     let folder: String
@@ -226,6 +230,9 @@ final class SessionRuntime: ObservableObject, CoreJSON {
                 agent: raw?.agent ?? self.liveAgent ?? "agent",
                 tool: raw?.tool ?? "action", kind: raw?.kind ?? "", detail: raw?.detail ?? "",
                 tainted: raw?.tainted)
+            if !self.stopping, let ask = self.pendingAsk {
+                self.announceWaiting(AgentPromptNotice.permission(agent: ask.agent, what: ask.detail.isEmpty ? ask.tool : ask.detail))
+            }
             if self.stopping { self.dismissAgentPrompts() }
         }
         permGate.wait()
@@ -328,6 +335,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
         compactWork?.cancel()
         pendingPlanAgents = nil
         live = LiveTurn()
+        activity.line = ""
         lastThoughts = ""
         // Already shown while the router was choosing (`echoPending`): replace it.
         events.removeAll { $0.seq < 0 }
@@ -355,7 +363,17 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     /// What the running turn is doing right now, streamed from the agent.
     /// Display only — the ledger refresh after the turn is the record.
     struct LiveTurn {
-        struct Tool: Identifiable { let id = UUID(); var title: String; var state = "running" }
+        struct Tool: Identifiable {
+            let id = UUID()
+            var title: String
+            var kind = ""
+            var state = "running"
+            var step: ToolStep {
+                var s = ToolStep(id: 0, call: "\(kind): \(title)")
+                s.state = state == "running" ? .running : state == "failed" ? .failed : .ok
+                return s
+            }
+        }
         var thoughts = ""
         var message = ""
         var tools: [Tool] = []
@@ -364,6 +382,8 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     /// Its own observable so a streamed token re-renders the live row only,
     /// not every view that observes `Engine` (the whole ~4k-line window).
     let liveStream = LiveStream()
+    /// The tool running now, for the sidebar: changes per call, not per token.
+    let activity = Activity()
     var live: LiveTurn {
         get { liveStream.turn }
         set { liveStream.turn = newValue }
@@ -383,8 +403,10 @@ final class SessionRuntime: ObservableObject, CoreJSON {
         // Not after the turn: a batch still in flight when it ended would
         // put the finished reply back as a ghost live row.
         if busy, f.turn.thoughts != live.thoughts || f.turn.message != live.message
-            || f.turn.tools.map(\.state) != live.tools.map(\.state) || f.turn.tools.count != live.tools.count {
+            || f.turn.tools.map(\.state) != live.tools.map(\.state) || f.turn.tools.map(\.title) != live.tools.map(\.title) {
             live = f.turn
+            let doing = live.tools.last { $0.state == "running" }.map { "\($0.step.verb) \($0.step.label)" } ?? ""
+            if activity.line != doing { activity.line = doing }
         }
         // The agent's own plan, already in checklist shape (replaces the list).
         if let plan = f.plan, plan != checklist { checklist = plan }
@@ -512,6 +534,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
         app?.loadAgents()
         if !live.thoughts.isEmpty { lastThoughts = live.thoughts }
         live = LiveTurn()
+        activity.line = ""
         liveAgent = nil
         refreshSessionUsage()
     }
@@ -1704,7 +1727,8 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     /// Back on screen: catch up on what is not kept current off screen.
     func shown() {
         lastShown = Date()
-        guard isOpen, !busy else { return }
+        guard isOpen else { return }
+        if busy { return scheduleLiveDiff() }
         // Another session may have changed the folder or the shared memory.
         refresh()
     }

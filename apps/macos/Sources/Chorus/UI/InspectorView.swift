@@ -1,61 +1,84 @@
 import SwiftUI
 
-// Design board "Session" — the inspector: five text tabs (งาน · ที่แก้ · ความจำ ·
-// คอนเท็กซ์ · ย้อน, ⌥⌘1–5), each a quiet column of sections. Everything shown is
-// already computed by Rust; this only lays it out.
+// The side panel: what the work produced, as tabs (ที่แก้ไข · ไฟล์ · พรีวิว ·
+// งานย่อย), and the session's own pages (goal, memory, context, rewind) behind
+// "…". ⌥⌘1–8 open them. Everything shown is already computed by Rust.
 
-struct InspectorView: View {
+struct SidePanel: View {
     @EnvironmentObject private var engine: Engine
     @EnvironmentObject private var shell: ShellModel
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 2) {
-                ForEach(InspectorTab.allCases) { t in
-                    Button { shell.inspectorTab = t } label: {
-                        HStack(spacing: 5) {
-                            Text(t.title)
-                            if let n = badge(t), n > 0 {
-                                Text("\(n)").font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(t == .memory ? Color.black.opacity(0.8) : .white)
-                                    .padding(.horizontal, 5).frame(height: 16)
-                                    .background(t == .memory ? Palette.warn : Palette.accentButton, in: Capsule())
-                            }
-                        }
-                        .font(.system(size: 12.5, weight: shell.inspectorTab == t ? .medium : .regular))
-                        .foregroundStyle(shell.inspectorTab == t ? Palette.text : Palette.text2)
-                        .padding(.horizontal, 9).frame(height: 28)
-                        .background(shell.inspectorTab == t ? Palette.selected : .clear,
-                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(shell.inspectorTab == t ? .isSelected : [])
-                }
+                ForEach(PanelTab.work) { tab($0) }
+                // Whichever page behind "…" is open shows where it is.
+                if PanelTab.session.contains(shell.panelTab) { tab(shell.panelTab) }
                 Spacer(minLength: 0)
+                Menu {
+                    ForEach(PanelTab.session) { t in
+                        Button { shell.panelTab = t } label: { Label(t.title + (badge(t).map { " · \($0)" } ?? ""), systemImage: t.symbol) }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis").font(.system(size: 13)).foregroundStyle(Palette.text2)
+                        .frame(width: 28, height: 28).contentShape(Rectangle())
+                        .overlay(alignment: .topTrailing) {
+                            if !engine.pending.isEmpty { Circle().fill(Palette.warn).frame(width: 6, height: 6).offset(x: -3, y: 4) }
+                        }
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                .help("เป้าหมาย · ความจำ · คอนเท็กซ์ · ย้อนเวลา")
+                .accessibilityLabel("หน้าอื่นของ session")
             }
-            .padding(.horizontal, 10).frame(height: 44)
+            .padding(.horizontal, 8).frame(height: 44)
             Hairline()
             Group {
-                switch shell.inspectorTab {
-                case .task: TaskTab()
-                case .changes: ChangesTab()
-                case .memory: MemoryTab()
-                case .context: ContextTab()
-                case .rewind: RewindTab()
+                if shell.workspace.isEmpty {
+                    ContentUnavailableView("ยังไม่ได้เลือกโปรเจกต์", systemImage: "folder.badge.questionmark")
+                } else {
+                    switch shell.panelTab {
+                    case .changes: DiffReview()
+                    case .files: FileBrowser(workspace: engine.current.workdir)
+                    case .preview: PreviewPane()
+                    case .subagents: SubagentsPanel()
+                    case .task: TaskTab()
+                    case .memory: MemoryTab()
+                    case .context: ContextTab()
+                    case .rewind: RewindTab()
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-        .background(Palette.sidebar)
+        .background(Palette.window)
     }
 
-    private func badge(_ t: InspectorTab) -> Int? {
-        switch t {
+    private func tab(_ t: PanelTab) -> some View {
+        let on = shell.panelTab == t
+        return Button { shell.panelTab = t } label: {
+            HStack(spacing: 5) {
+                Text(t.title).lineLimit(1)
+                if let n = badge(t) { Text("\(n)").font(Typo.tiny.monospacedDigit()).foregroundStyle(Palette.text3) }
+            }
+            .font(.system(size: 12.5, weight: on ? .medium : .regular))
+            .foregroundStyle(on ? Palette.text : Palette.text2)
+            .padding(.horizontal, 9).frame(height: 28)
+            .background(on ? Palette.selected : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    private func badge(_ t: PanelTab) -> Int? {
+        let n = switch t {
         case .changes: engine.diffFiles.count
         case .memory: engine.pending.count
-        default: nil
+        case .subagents: engine.current.subagents.count
+        default: 0
         }
+        return n > 0 ? n : nil
     }
 }
 
@@ -102,25 +125,10 @@ private struct TaskTab: View {
                     let done = engine.checklist.filter(\.done).count
                     VStack(alignment: .leading, spacing: 8) {
                         SectionTitle("ความคืบหน้า · \(done) / \(engine.checklist.count)")
-                        ForEach(engine.checklist) { item in
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Group {
-                                    if item.done {
-                                        Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(Palette.ok)
-                                    } else if item.in_progress {
-                                        Spinner(size: 11)
-                                    } else {
-                                        Circle().strokeBorder(Palette.text3, lineWidth: 1.5).frame(width: 11, height: 11)
-                                    }
-                                }
-                                .frame(width: 13)
-                                Text(item.text).font(Typo.ui).foregroundStyle(item.done ? Palette.text2 : Palette.text)
-                            }
-                        }
+                        ChecklistRows(items: engine.checklist)
                     }
                 }
                 participants
-                subagents
             }
             .padding(16)
         }
@@ -148,29 +156,6 @@ private struct TaskTab: View {
         }
     }
 
-    @ViewBuilder
-    private var subagents: some View {
-        let subs = (engine.subagentsByDB[shell.currentDB] ?? []).filter { $0.parent_sess == engine.sessionID }
-        if !subs.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                SectionTitle("งานย่อย")
-                ForEach(subs) { sub in
-                    Button { if let c = sub.child_sess { shell.open(SessionKey(folder: shell.workspace, id: c)) } } label: {
-                        HStack(spacing: 8) {
-                            if let m = sub.model { ProviderIcon(provider: m, size: 13) }
-                            Text(sub.task.isEmpty ? sub.role : "\(sub.role) · \(sub.task)").lineLimit(1)
-                            Spacer()
-                            Tag(text: SubStatus.label(sub.status), tone: SubStatus.tone(sub.status))
-                        }
-                        .padding(.horizontal, 10).frame(height: 36)
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.line))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
 }
 
 enum SubStatus {
@@ -256,53 +241,6 @@ struct TaskSection {
         case "pending": TaskSection(title: "ค้างอยู่", kind: .pending, items: [])
         case "constraints": TaskSection(title: "ข้อจำกัด", kind: .constraints, items: [])
         default: TaskSection(title: key, kind: .plain, items: [])
-        }
-    }
-}
-
-// MARK: ที่แก้
-
-private struct ChangesTab: View {
-    @EnvironmentObject private var engine: Engine
-    @EnvironmentObject private var shell: ShellModel
-
-    var body: some View {
-        if engine.diffFiles.isEmpty {
-            VStack(spacing: 8) {
-                Image(systemName: "doc.badge.ellipsis").font(.system(size: 22)).foregroundStyle(Palette.text3)
-                Text("ยังไม่มีไฟล์ที่แก้").font(Typo.headline)
-                Text("เมื่อ agent แก้ไฟล์ จะเห็นตรงนี้ทีละก้อน").font(Typo.caption).foregroundStyle(Palette.text3)
-            }
-            .frame(maxWidth: .infinity).padding(.top, 40)
-        } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("\(engine.diffFiles.count) ไฟล์ · \(engine.diffHunks.count) ก้อน").font(Typo.caption).foregroundStyle(Palette.text3)
-                        Spacer()
-                        Button("รีวิวในโต๊ะงาน") { shell.stage = .workbench; shell.workbenchTab = .changes }
-                            .buttonStyle(QuietButtonStyle(small: true))
-                    }
-                    ForEach(engine.diffFiles, id: \.self) { file in
-                        let hunks = engine.diffHunks.filter { $0.file == file }
-                        Button { shell.stage = .workbench; shell.workbenchTab = .changes } label: {
-                            HStack(spacing: 8) {
-                                Text(file).font(Typo.monoSmall).foregroundStyle(Palette.text).lineLimit(1).truncationMode(.head)
-                                if engine.testFiles.contains(file) { Tag(text: "แก้เทสต์", tone: .warn) }
-                                Spacer()
-                                Text("+\(hunks.reduce(0) { $0 + $1.addCount })").foregroundStyle(Palette.ok)
-                                Text("−\(hunks.reduce(0) { $0 + $1.delCount })").foregroundStyle(Palette.bad)
-                            }
-                            .font(Typo.monoSmall)
-                            .padding(.horizontal, 10).frame(height: 34)
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.line))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(16)
-            }
         }
     }
 }

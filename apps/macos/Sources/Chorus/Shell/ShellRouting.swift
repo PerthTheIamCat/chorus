@@ -195,13 +195,16 @@ extension ShellModel {
         if engine.sessionID >= 0 {
             items.append(.init(title: "Snapshot ตอนนี้", icon: "camera") { self.engine.current.snapshot() })
         }
-        items.append(.init(title: "โต๊ะงาน · ที่แก้ไป", icon: "plus.forwardslash.minus") { self.stage = .workbench; self.workbenchTab = .changes })
-        items.append(.init(title: "โต๊ะงาน · ไฟล์", icon: "folder") { self.stage = .workbench; self.workbenchTab = .files })
-        items.append(.init(title: "โต๊ะงาน · พรีวิว", icon: "safari") { self.stage = .workbench; self.workbenchTab = .preview })
-        items.append(.init(title: "Orchestra", icon: "point.3.connected.trianglepath.dotted") { self.stage = .orchestra })
+        for t in PanelTab.allCases where t != .rewind {
+            items.append(.init(title: "แผงขวา · \(t.title)", icon: t.symbol) { self.openPanel(t) })
+        }
+        if !waitingRows.isEmpty {
+            items.append(.init(title: "ไป session ที่รอคุณ", icon: "hand.raised") { self.openNextWaiting() })
+        }
+        items.append(.init(title: "เทอร์มินัล", icon: "terminal") { self.showTerminal.toggle() })
         items.append(.init(title: "ส่งไม้…", icon: "arrow.left.arrow.right") { self.showHandoff = true })
         items.append(.init(title: "ย้อนเวลา (checkpoint)", icon: "clock.arrow.circlepath") {
-            self.inspectorTab = .rewind; self.showInspector = true
+            self.openPanel(.rewind)
         })
         for t in [ShellTool.ship, .monitor] {
             items.append(.init(title: t.title, icon: t.symbol) { openTool(t) })

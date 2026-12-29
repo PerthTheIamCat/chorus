@@ -60,9 +60,18 @@ struct LiveFold {
             case "thought": f.turn.thoughts += p.text
             case "message": f.turn.message += p.text
             case "tool":
-                f.turn.tools.append(.init(title: p.text))
-                if let focus = extractFocusPath(from: p.text) {
+                // `title\tkind`, the ACP kind last: a title may hold a tab.
+                let tab = p.text.lastIndex(of: "\t")
+                let title = String(p.text[..<(tab ?? p.text.endIndex)])
+                f.turn.tools.append(.init(title: title, kind: tab.map { String(p.text[p.text.index(after: $0)...]) } ?? ""))
+                if let focus = extractFocusPath(from: title) {
                     f.focusFile = focus
+                }
+            // A call announced before its arguments were known gets its name.
+            case "tool_title":
+                let parts = p.text.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                if parts.count == 2, let i = f.turn.tools.lastIndex(where: { $0.state == "running" && $0.title == parts[0] }) {
+                    f.turn.tools[i].title = parts[1]
                 }
             case "show_file":
                 f.focusFile = p.text.trimmingCharacters(in: CharacterSet(charactersIn: "\"\' "))

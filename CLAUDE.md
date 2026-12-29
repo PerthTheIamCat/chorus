@@ -44,7 +44,7 @@ Swift ทำแค่วาดกับรับ input เพื่อให้�
 
 ## 3. สถานะตอนนี้ (19 ต.ค. 2026 · ปล่อยแล้วถึง v0.1.4 — ดู `CHANGELOG.md`)
 
-**Phase 0–2 ครบ + macOS shell ครบ + warm tier + UX v2 (workbench / orchestra / sub sessions / live updates) ครบ**
+**Phase 0–2 ครบ + macOS shell ครบ + warm tier + UX v2 (หน้าแชตเดียว + แผงข้าง / sub sessions / live updates) ครบ**
 — บน Linux: เทสต์ผ่าน 382 · ล้ม 6 ตัวที่ต้องมี Seatbelt (ดู 7.22) · clippy `-D warnings` สะอาด · build 0 warning · bench invariant ครบ
 — CI (`.github/workflows/ci.yml`, macOS) รัน test/clippy/bench/swift ทุก push+PR — **ยังไม่เคยเห็นมันรันจริง** ดูผลรอบแรกก่อนเชื่อ
 (ตัวเลขนี้ verify บน container Linux 19 ต.ค. — ยังไม่ได้รันซ้ำบน macOS · `SCHEMA_VERSION` = 9)
@@ -664,6 +664,14 @@ cache ใน `RepoMapCache` (หน่วยความจำ ไม่ลง�
 - `delete_session` ปฏิเสธถ้าสำเนามีงานค้าง เว้นแต่ `force` — หน้าจอต้องบอกชื่อไฟล์ก่อนส่ง force · session ที่ fork ใช้สำเนาร่วมกัน ลบสำเนาเมื่อตัวสุดท้ายไป
 - สำเนาไม่มี `node_modules`/ผล build/`.env` (เพิ่มได้ใน `.worktreeinclude`) · ที่เก็บเปลี่ยนด้วย `CHORUS_WORKTREES_DIR` (`$HOME` ไม่ตาม `CFFIXED_USER_HOME` — ตั้งเองตอนลองแอปแบบแยก)
 - `computer`/`app`: `DESK` ถูกปล่อยระหว่างรอคนตอบ session อื่นจึงทำต่อได้ · action ใน session เดียวกันยังเรียงตามลำดับ และถามคนทีละคำถาม
+
+### 7.37 หน้าจอเดียว + สัญญาณที่ agent รับช่วงจากแอป (29 ธ.ค. 2026 · ขั้นที่ 4 · ลองในแอปกับ agent ปลอม)
+
+- หน้าเดียว: `ConversationView` + `SidePanel` (`ShellModel.PanelTab`) ไม่มีหน้าโต๊ะงาน/Orchestra แล้ว · รายชื่อ/ชื่อ/สถานะของ session อยู่ที่ `Shell/SessionList.swift` · แถวเครื่องมือ `UI/ToolSteps.swift`
+- live push `tool` ส่ง `title\tkind` และ `tool_title` ส่ง `ชื่อเดิม\tชื่อใหม่` เพราะ Claude ประกาศ tool ก่อนรู้ argument (`Accumulator::report` ใน codex.rs)
+- **เทิร์นรันบน dispatch thread ซึ่ง block signal เกือบทุกตัว และโปรเซสลูกรับ mask ไปด้วย** → `SIGTERM` จากปุ่มหยุดไม่ถึง (Node ล้าง mask เอง จึงเห็นเฉพาะ bridge ที่ไม่ใช่ Node เช่น `antigravity-acp`) · `Agent::spawn_env` ล้างให้ใน `pre_exec` — เทสต์/CLI ไม่เจอเพราะ thread ปกติไม่ block
+- โฮสต์ที่ไม่ใช่ Rust ไม่ได้ ignore `SIGPIPE`: เขียนหา agent ที่ตายแล้ว = แอปหายไปโดยไม่มี crash report · ตั้ง ignore ตอน spawn (`tests/stop.rs` กันทั้งสองเรื่อง)
+- `.keyboardShortcut(.cancelAction)` กิน ⌘. ด้วย ไม่ใช่แค่ Esc — การ์ดในหน้าแชตใช้ `.escape` ตรง ๆ
 
 ### 7.2c ตัวตรวจ context ต้องอ่านอย่างเดียว (21 ต.ค. 2026 → 18 พ.ย. 2026)
 `Session::assemble_report` / `inspector::inspect` ประกอบ context เหมือนเทิร์นจริงแต่ **ไม่นับ `hits` ของความจำ** (`memory::ranked_with` แยกจาก `relevant_with` ที่นับ) — ถ้านับ ทุกครั้งที่เปิดแผงจะเปลี่ยนอันดับความจำของเทิร์นถัดไป · ผล `ContextReport` มาจาก bookkeeping ของ assembler เอง ไม่มี model call · ตัวเลข cache hit มาจาก `usage` ใน reply ของ `session/prompt` (bridge ทั้งสอง `inputTokens` **ไม่รวม** cache) ไม่ใช่ `usage_update` · preview "ถ้าส่งให้ agent อื่น" ใช้ `brief_for` ตัวเดียวกับ `handoff()` จึงเพี้ยนจากของจริงไม่ได้ · ขนาดหน้าต่างของ agent ที่ยังไม่เคยรันไม่มีทางรู้ (ACP ไม่ให้ถามก่อนเปิด session) → ใช้ budget เดิมและบอกผู้ใช้ ห้ามเดาเลข

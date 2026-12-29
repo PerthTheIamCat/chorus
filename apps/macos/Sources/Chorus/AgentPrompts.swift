@@ -123,6 +123,10 @@ enum AgentPromptNotice {
         ("Chorus: \(label(agent)) ถามคุณ", TurnNotice.firstLine(question))
     }
 
+    static func permission(agent: String, what: String) -> (title: String, body: String) {
+        ("Chorus: \(label(agent)) ขออนุญาต", TurnNotice.firstLine(what))
+    }
+
     static func secret(agent: String, name: String) -> (title: String, body: String) {
         ("Chorus: \(label(agent)) ขอ \(name)", "ใส่ค่าในหน้าต่าง Chorus — agent จะไม่เห็นค่า")
     }
@@ -242,9 +246,10 @@ extension SessionRuntime {
     /// Bring the person back: dock bounce, and a system notification when
     /// Chorus is not the frontmost app.
     func announceWaiting(_ notice: (title: String, body: String)) {
-        NSApp.requestUserAttention(.informationalRequest)
-        if !NSApp.isActive {
-            TurnNotice.post(id: "prompt-\(UUID().uuidString)", title: notice.title, body: notice.body)
+        guard let app = NSApp else { return } // no app in unit tests
+        app.requestUserAttention(.informationalRequest)
+        if !app.isActive {
+            TurnNotice.post(id: "prompt-\(UUID().uuidString)", title: notice.title, body: notice.body, session: self)
         }
     }
 }

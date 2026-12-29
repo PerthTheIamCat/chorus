@@ -11,7 +11,7 @@ struct SidebarView: View {
     @EnvironmentObject private var shell: ShellModel
     @ObservedObject var projects: ProjectStore
 
-    @AppStorage("chorus.sidebar.folded") private var foldedRaw = ""
+    @AppStorage(ShellModel.foldedKey) private var foldedRaw = ""
     @State private var editing: ChorusProject?
     @State private var messaging: Engine.SubagentInfo?
     @State private var steer = ""
@@ -25,6 +25,17 @@ struct SidebarView: View {
                 .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 8)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 1) {
+                    let waiting = shell.waitingRows
+                    if !waiting.isEmpty {
+                        HStack {
+                            GroupHeader("รอคุณ \(waiting.count)")
+                            Spacer()
+                            Kbd("⌘J")
+                        }
+                        .padding(.horizontal, 8).padding(.top, 4).padding(.bottom, 2)
+                        ForEach(waiting) { sessionRow($0, showsFolder: true, inset: 0) }
+                            .padding(.bottom, 8)
+                    }
                     HStack {
                         GroupHeader("โปรเจกต์")
                         Spacer()
@@ -114,7 +125,7 @@ struct SidebarView: View {
 
     // MARK: projects
 
-    private var folded: Set<String> { Set(foldedRaw.split(separator: ",").map(String.init)) }
+    private var folded: Set<String> { ShellModel.folded(foldedRaw) }
 
     private func toggleFold(_ p: ChorusProject) {
         var f = folded
@@ -125,7 +136,7 @@ struct SidebarView: View {
     @ViewBuilder
     private func project(_ p: ChorusProject) -> some View {
         let open = !folded.contains(p.id.uuidString)
-        let rows = rows(of: p)
+        let rows = shell.rows(of: p)
         HStack(spacing: 6) {
             Button { withAnimation(.snappy(duration: 0.18)) { toggleFold(p) } } label: {
                 HStack(spacing: 6) {
@@ -182,32 +193,34 @@ struct SidebarView: View {
         }
     }
 
-    private func sessionRow(_ r: Row, showsFolder: Bool) -> some View {
-        let selected = shell.selection == SessionKey(folder: r.folder, id: r.session.id)
-        let status = status(of: r.session, folder: r.folder)
-        return Button { shell.open(SessionKey(folder: r.folder, id: r.session.id)) } label: {
+    private func sessionRow(_ r: ShellModel.SessionRow, showsFolder: Bool, inset: CGFloat = 18) -> some View {
+        let selected = shell.selection == r.key
+        let status = shell.status(of: r)
+        let rest = [r.session.copy == true ? "สำเนาแยก" : nil, showsFolder ? (r.folder as NSString).lastPathComponent : nil].compactMap { $0 }
+        return Button { shell.open(r.key) } label: {
             HStack(spacing: 10) {
                 StatusGlyph(status: status).frame(width: 14)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(shell.title(of: r.session)).lineLimit(1)
                         .foregroundStyle(selected ? Palette.text : Palette.text2)
-                    if showsFolder || status.isAttention || r.session.copy == true {
-                        Text([status.isAttention ? status.text : nil,
-                              r.session.copy == true ? "สำเนาแยก" : nil,
-                              showsFolder ? (r.folder as NSString).lastPathComponent : nil]
-                            .compactMap { $0 }.joined(separator: " · "))
-                            .font(Typo.tiny).foregroundStyle(status.isAttention ? status.color : Palette.text3)
-                            .lineLimit(1)
+                    Group {
+                        if status == .running, let rt = engine.runtime(shell.storeKey(r)) {
+                            LiveLine(activity: rt.activity, rest: rest)
+                        } else {
+                            Text(([status.text] + rest).joined(separator: " · "))
+                        }
                     }
+                    .font(Typo.tiny).foregroundStyle(status.isAttention ? status.color : Palette.text3)
+                    .lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                if engine.renamingSessionIDs.contains(key(r.session, r.folder)) { ProgressView().controlSize(.mini) }
+                if engine.renamingSessionIDs.contains(shell.storeKey(r)) { ProgressView().controlSize(.mini) }
                 if !r.session.agents.isEmpty { ProviderStack(providers: r.session.agents, size: 17) }
             }
         }
-        .buttonStyle(RowStyle(selected: selected, height: 34))
-        .padding(.leading, 18)
-        .help(status.text)
+        .buttonStyle(RowStyle(selected: selected, height: 42))
+        .padding(.leading, inset)
+        .help(r.session.goal.isEmpty ? status.text : String(r.session.goal.prefix(400)))
         .contextMenu {
             Button("ตั้งชื่อด้วย AI") {
                 engine.renameSessionWithAI(db: shell.dbPath(for: r.folder), id: r.session.id, sampleText: shell.title(of: r.session))
@@ -292,37 +305,9 @@ struct SidebarView: View {
 
     // MARK: data
 
-    private struct Row: Identifiable {
-        let folder: String
-        let session: Engine.SessionSummary
-        var id: String { "\(folder)#\(session.id)" }
-    }
-
-    private func allSubagents(folder: String) -> [Engine.SubagentInfo] {
-        engine.subagentsByDB[shell.dbPath(for: folder)] ?? []
-    }
-
     private func subagents(of s: Engine.SessionSummary, folder: String) -> [Engine.SubagentInfo] {
-        allSubagents(folder: folder).filter { $0.parent_sess == s.id && $0.child_sess != nil }
+        shell.subagents(in: folder).filter { $0.parent_sess == s.id && $0.child_sess != nil }
             .sorted { $0.created_ms < $1.created_ms }
-    }
-
-    /// Compare lanes and a lead's children show under their parent, not as rows.
-    private func rows(of p: ChorusProject) -> [Row] {
-        var out: [Row] = []
-        let q = shell.query.trimmingCharacters(in: .whitespaces)
-        for f in p.folders {
-            let all = shell.sessions(in: f)
-            let ids = Set(all.map(\.id))
-            let children = Set(allSubagents(folder: f).compactMap(\.child_sess))
-            for s in all where !children.contains(s.id) {
-                if let parent = s.forked_from, ids.contains(parent) { continue }
-                if q.isEmpty || shell.title(of: s).localizedCaseInsensitiveContains(q) || s.goal.localizedCaseInsensitiveContains(q) {
-                    out.append(Row(folder: f, session: s))
-                }
-            }
-        }
-        return out.sorted { ($0.session.started_ms + $0.session.last_ms) > ($1.session.started_ms + $1.session.last_ms) }
     }
 
     /// Sessions nothing was said in (the count Rust's cleanup will remove,
@@ -337,27 +322,6 @@ struct SidebarView: View {
     private func drafts(of p: ChorusProject) -> [SessionRuntime] {
         let dbs = Set(p.folders.map(shell.dbPath))
         return engine.drafts.filter { dbs.contains($0.db) }
-    }
-
-    /// Resolving the path touches the disk, so do it once per project folder.
-    private func key(_ s: Engine.SessionSummary, _ folder: String) -> StoreSession {
-        StoreSession(store: engine.storeKey(shell.dbPath(for: folder)), id: s.id)
-    }
-
-    private func status(of s: Engine.SessionSummary, folder: String) -> SessionStatus {
-        let key = key(s, folder)
-        if engine.attention[key] != nil { return .waiting }
-        let subs = allSubagents(folder: folder).filter { $0.parent_sess == s.id }
-        if subs.contains(where: { $0.status == "waiting" }) { return .waiting }
-        if subs.contains(where: { $0.status == "failed" }) { return .failed }
-        switch engine.sessionStatus[key] {
-        case "queued": return .queued
-        case "running": return .running
-        case "failed": return .failed
-        default: break
-        }
-        if subs.contains(where: { $0.status == "running" }) { return .running }
-        return .idle(Date(timeIntervalSince1970: Double(s.started_ms + s.last_ms) / 1000))
     }
 
     private func loadExternal() {
@@ -387,6 +351,16 @@ struct SidebarView: View {
     }
 }
 
+/// "รัน cargo test" under a session at work. Its own view, so a new tool call
+/// redraws this line and not the whole sidebar.
+private struct LiveLine: View {
+    @ObservedObject var activity: Activity
+    let rest: [String]
+    var body: some View {
+        Text(([activity.line.isEmpty ? "กำลังทำ" : activity.line] + rest).joined(separator: " · "))
+    }
+}
+
 enum SessionStatus: Equatable {
     case running, queued, waiting, failed
     case idle(Date)
@@ -400,6 +374,7 @@ enum SessionStatus: Equatable {
         case .queued: "รอคิว"
         case .waiting: "รอคุณ"
         case .failed: "ติด"
+        case .idle(let d) where -d.timeIntervalSinceNow < 60: "เมื่อกี้"
         case .idle(let d): Self.relative.localizedString(for: d, relativeTo: Date())
         }
     }
@@ -416,6 +391,7 @@ enum SessionStatus: Equatable {
 
     private static let relative: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()
+        f.locale = Locale(identifier: "th")
         f.unitsStyle = .short
         return f
     }()

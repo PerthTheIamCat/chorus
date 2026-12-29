@@ -639,6 +639,10 @@ struct AccountsSettings: View {
     @State private var removing: Engine.Account?
 
     var body: some View {
+        SettingsGroup(title: "ลำดับส่งไม้",
+                      footer: "Chorus ตรวจแค่ว่ามีไฟล์ login อยู่ไหม ไม่อ่านหรือเก็บ token") {
+            RelayOrder(agents: engine.agents.filter(\.ready))
+        }
         ForEach(engine.agents) { agent in
             let rows = engine.accounts.filter { $0.agent == agent.id }
             SettingsGroup(title: agent.label,

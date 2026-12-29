@@ -36,6 +36,16 @@ final class LivePushTests: XCTestCase {
         ])
     }
 
+    /// Claude announces a call before its arguments are known, and names it after.
+    func testACallGetsItsRealName() {
+        let f = LiveFold.apply([push(1, 1, "tool", "Terminal\texecute"), push(1, 1, "tool_title", "Terminal\tcargo test"),
+                                push(1, 1, "tool_done", "completed\tcargo test")],
+                               lastSeq: 1, turn: .init(), contextUsed: nil, contextWindow: nil)
+        XCTAssertEqual(f.turn.tools.map(\.title), ["cargo test"])
+        XCTAssertEqual(f.turn.tools.first?.step.kind, .run)
+        XCTAssertEqual(f.turn.tools.map(\.state), ["completed"])
+    }
+
     /// The agent's own plan arrives whole and already in checklist shape.
     func testPlanPushReplacesTheChecklist() {
         let plan = #"[{"text":"Read","done":true,"in_progress":false},{"text":"Fix","done":false,"in_progress":true}]"#

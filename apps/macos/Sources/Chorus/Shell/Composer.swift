@@ -30,6 +30,8 @@ final class Composer: ObservableObject {
     @Published var routingInProgress = false
     @Published var lastPrompt = ""
     @Published var planNext = false
+    /// The side panel already opened itself once for this session.
+    var panelOffered = false
 
     // Compare.
     @Published var comparing = false

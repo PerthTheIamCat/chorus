@@ -2,62 +2,21 @@ import AppKit
 import SwiftUI
 import WebKit
 
-// Design boards "โต๊ะงาน › ที่แก้ไป / ไฟล์ / พรีวิว". One stage with three tabs:
-// review the session's diff hunk by hunk (keep · send back · comment), browse
-// files, or preview a local web server. The review bar at the bottom sends the
-// review to the agent or opens Commit & PR.
+// Pages of the side panel: the session's diff hunk by hunk (keep · send back ·
+// comment), a file browser, and a preview of a local web server.
 
-struct WorkbenchView: View {
+// MARK: ที่แก้ไข
+
+/// Every changed file in one column, each folded or open.
+struct DiffReview: View {
     @EnvironmentObject private var engine: Engine
     @EnvironmentObject private var shell: ShellModel
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 2) {
-                ForEach(WorkbenchTab.allCases) { t in
-                    Button { shell.workbenchTab = t } label: {
-                        HStack(spacing: 5) {
-                            Text(t.title)
-                            if t == .changes, !engine.diffHunks.isEmpty {
-                                Text("\(engine.diffHunks.count)").foregroundStyle(Palette.text3)
-                            }
-                        }
-                    }
-                    .buttonStyle(RowStyle(selected: shell.workbenchTab == t, height: 30))
-                    .fixedSize()
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 10).frame(height: 44)
-            Hairline()
-            if shell.workspace.isEmpty {
-                ContentUnavailableView("ยังไม่ได้เลือกโปรเจกต์", systemImage: "folder.badge.questionmark")
-            } else {
-                switch shell.workbenchTab {
-                case .changes: DiffReview()
-                case .files: FileBrowser(workspace: engine.current.workdir)
-                case .preview: PreviewPane()
-                }
-            }
-        }
-        // Empty states are shorter than the stage; pin the tab bar to the top.
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Palette.window)
-    }
-}
-
-// MARK: ที่แก้ไป
-
-private struct DiffReview: View {
-    @EnvironmentObject private var engine: Engine
-    @EnvironmentObject private var shell: ShellModel
-    @State private var file: String?
+    @State private var folded: Set<String> = []
     @State private var kept: Set<String> = []
     @State private var comments: [String: String] = [:]
     @State private var commenting: String?
     @State private var draft = ""
     @State private var confirmRevert = false
-    @State private var showShip = false
 
     var body: some View {
         if engine.diffFiles.isEmpty {
@@ -66,74 +25,73 @@ private struct DiffReview: View {
             } description: {
                 Text("เมื่อ agent แก้ไฟล์ ก้อนที่แก้จะขึ้นที่นี่ให้เก็บหรือตีกลับทีละก้อน")
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    fileList.frame(width: 250)
-                    Hairline(vertical: true)
-                    hunks
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 14, pinnedViews: .sectionHeaders) {
+                            ForEach(engine.diffFiles, id: \.self) { f in
+                                let list = engine.diffHunks.filter { $0.file == f }
+                                Section {
+                                    if !folded.contains(f) {
+                                        ForEach(list) { hunk($0).padding(.horizontal, 12) }
+                                    }
+                                } header: {
+                                    header(f, list).id(f)
+                                }
+                            }
+                        }
+                        .padding(.bottom, 14)
+                    }
+                    .onAppear { jump(proxy) }
+                    .onChange(of: shell.reviewFile) { _, _ in jump(proxy) }
                 }
                 Hairline()
                 reviewBar
             }
-            .onAppear { if file == nil { file = engine.diffFiles.first } }
-            .onChange(of: engine.diffFiles) { _, f in if file == nil || !f.contains(file!) { file = f.first } }
             .confirmationDialog("ย้อนไฟล์ทั้งหมดกลับไปตอนเริ่ม session?", isPresented: $confirmRevert) {
                 Button("ย้อนทั้งหมด", role: .destructive) { engine.current.revertToStart() }
             } message: { Text("ระบบเก็บ snapshot ก่อนย้อนไว้ให้") }
-            .sheet(isPresented: $showShip) { ShipSheet() }
         }
     }
 
-    private var fileList: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(engine.diffFiles, id: \.self) { f in
-                    let h = engine.diffHunks.filter { $0.file == f }
-                    Button { file = f } label: {
-                        HStack(spacing: 8) {
-                            FileTypeIcon(key: (f as NSString).pathExtension, size: 13)
-                            Text((f as NSString).lastPathComponent).font(Typo.monoSmall).lineLimit(1)
-                            Spacer(minLength: 2)
-                            let add = h.reduce(0) { $0 + $1.addCount }, del = h.reduce(0) { $0 + $1.delCount }
-                            if add > 0 { Text("+\(add)").font(Typo.monoSmall).foregroundStyle(Palette.ok) }
-                            if del > 0 { Text("−\(del)").font(Typo.monoSmall).foregroundStyle(Palette.bad) }
-                        }
-                    }
-                    .buttonStyle(RowStyle(selected: file == f, height: 32))
-                    .help(f)
-                }
-            }
-            .padding(8)
-        }
-        .background(Palette.sidebar)
-        .overlay(alignment: .bottom) {
-            Text("ก้อนที่ตีกลับ agent จะเห็นในเทิร์นถัดไป").font(Typo.tiny).foregroundStyle(Palette.text3)
-                .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-        }
+    /// To the file "ดู" was pressed on. The ledger may name it by full path.
+    private func jump(_ proxy: ScrollViewProxy) {
+        guard let want = shell.reviewFile else { return }
+        shell.reviewFile = nil
+        guard let f = engine.diffFiles.first(where: { $0 == want || want.hasSuffix("/" + $0) }) else { return }
+        folded.remove(f)
+        DispatchQueue.main.async { proxy.scrollTo(f, anchor: .top) }
     }
 
-    @ViewBuilder
-    private var hunks: some View {
-        let f = file ?? engine.diffFiles.first ?? ""
-        let list = engine.diffHunks.filter { $0.file == f }
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    Text(f).font(.system(size: 13, weight: .medium, design: .monospaced)).lineLimit(1).truncationMode(.head)
+    private func header(_ f: String, _ list: [DiffHunk]) -> some View {
+        let add = list.reduce(0) { $0 + $1.addCount }, del = list.reduce(0) { $0 + $1.delCount }
+        let open = !folded.contains(f)
+        return HStack(spacing: 8) {
+            Button { if open { folded.insert(f) } else { folded.remove(f) } } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).foregroundStyle(Palette.text3)
+                        .rotationEffect(.degrees(open ? 90 : 0))
+                    FileTypeIcon(key: (f as NSString).pathExtension, size: 13)
+                    Text(f).font(Typo.monoSmall).foregroundStyle(Palette.text).lineLimit(1).truncationMode(.head)
                     if engine.testFiles.contains(f) { Tag(text: "แก้เทสต์", tone: .warn) }
-                    Text("\(list.count) ก้อน").font(Typo.caption).foregroundStyle(Palette.text3)
-                    Spacer()
-                    Button("เปิดใน Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: engine.current.workdir).appendingPathComponent(f)])
-                    }
-                    .buttonStyle(QuietButtonStyle(small: true))
+                    Spacer(minLength: 4)
+                    if add > 0 { Text("+\(add)").font(Typo.monoSmall).foregroundStyle(Palette.ok) }
+                    if del > 0 { Text("−\(del)").font(Typo.monoSmall).foregroundStyle(Palette.bad) }
                 }
-                ForEach(list) { h in hunk(h) }
+                .contentShape(Rectangle())
             }
-            .padding(20)
+            .buttonStyle(.plain)
+            .help(f)
+            .accessibilityHint(open ? "พับไฟล์นี้" : "เปิดไฟล์นี้")
+            Button {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: engine.current.workdir).appendingPathComponent(f)])
+            } label: { Image(systemName: "folder") }
+                .buttonStyle(IconButtonStyle()).help("แสดงใน Finder").accessibilityLabel("แสดงใน Finder")
         }
+        .padding(.leading, 12).padding(.trailing, 6).frame(height: 36)
+        .background(Palette.window)
+        .overlay(alignment: .bottom) { Hairline() }
     }
 
     private func hunk(_ h: DiffHunk) -> some View {
@@ -197,40 +155,29 @@ private struct DiffReview: View {
     private var reviewBar: some View {
         let unseen = engine.diffHunks.count - kept.count
         let noted = comments.values.filter { !$0.isEmpty }.count
-        return HStack(spacing: 10) {
-            Text("เก็บ \(kept.count) · ยังไม่ดู \(max(unseen, 0)) · คอมเมนต์ \(noted)").font(Typo.small).foregroundStyle(Palette.text2)
+        return HStack(spacing: 8) {
+            Text("เก็บ \(kept.count) · ยังไม่ดู \(max(unseen, 0)) · คอมเมนต์ \(noted)")
+                .font(Typo.caption).foregroundStyle(Palette.text2).lineLimit(1)
+            Spacer(minLength: 4)
             Button("ย้อนทั้งหมด") { confirmRevert = true }.buttonStyle(QuietButtonStyle(small: true, danger: true))
-            Spacer()
-            Button { sendReview() } label: {
-                HStack(spacing: 6) {
-                    Text("ส่งรีวิวให้")
-                    if let a = engine.liveAgent ?? shell.agent(for: shell.model)?.id { ProviderIcon(provider: ProviderTint.provider(of: a), size: 12) }
-                    Kbd("⇧⌘↩")
-                }
-            }
-            .buttonStyle(SecondaryButtonStyle())
-            .keyboardShortcut(.return, modifiers: [.command, .shift])
-            .disabled(noted == 0)
-            Button { showShip = true } label: {
-                HStack(spacing: 6) { Image(systemName: "arrow.triangle.branch"); Text("Commit & PR") }
-            }
-            .buttonStyle(PrimaryButtonStyle())
+                .disabled(engine.busy)
+            Button { sendReview() } label: { HStack(spacing: 6) { Text("ส่งรีวิว"); Kbd("⇧⌘↩") } }
+                .buttonStyle(SecondaryButtonStyle(small: true))
+                .keyboardShortcut(.return, modifiers: [.command, .shift])
+                .disabled(noted == 0)
+                .help("ส่งคอมเมนต์ทั้งหมดให้ agent เป็นข้อความถัดไป")
         }
-        .padding(.horizontal, 16).frame(height: 56)
-        .background(Palette.window)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 12).frame(height: 46)
     }
 
-    /// The comments become the next message, so the agent sees them in the ledger.
     private func sendReview() {
         let notes = engine.diffHunks.compactMap { h -> String? in
             guard let c = comments[h.id], !c.isEmpty else { return nil }
             return "- \(h.file) \(h.header.split(separator: "@").first.map(String.init) ?? ""): \(c)"
         }
-        guard !notes.isEmpty else { return }
-        shell.text = "รีวิว diff:\n" + notes.joined(separator: "\n")
         comments = [:]
-        shell.stage = .conversation
-        shell.send()
+        shell.sendReview(notes)
     }
 }
 
@@ -260,7 +207,7 @@ extension Engine.FileNode {
     var kids: [Engine.FileNode]? { is_dir ? children : nil }
 }
 
-private struct FileBrowser: View {
+struct FileBrowser: View {
     @EnvironmentObject private var engine: Engine
     let workspace: String
     @State private var tree: Engine.FileTreeResult?
@@ -268,7 +215,32 @@ private struct FileBrowser: View {
     @State private var query = ""
 
     var body: some View {
-        HStack(spacing: 0) {
+        GeometryReader { g in
+            let node = selected.flatMap(find).flatMap { $0.is_dir ? nil : $0 }
+            if g.size.width >= 640 {
+                HStack(spacing: 0) {
+                    list.frame(width: 240).background(Palette.sidebar)
+                    Hairline(vertical: true)
+                    Group {
+                        if let node { FileViewer(root: workspace, node: node).id(node.rel_path) } else {
+                            ContentUnavailableView("เลือกไฟล์ทางซ้าย", systemImage: "doc.text")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else if let node {
+                // Too narrow for both: the file, with a way back to the list.
+                FileViewer(root: workspace, node: node, back: { selected = nil }).id(node.rel_path)
+            } else {
+                list
+            }
+        }
+        .onAppear(perform: load)
+        .onChange(of: workspace) { _, _ in selected = nil; tree = nil; load() }
+        .onChange(of: engine.workingDiff) { _, _ in load() }
+    }
+
+    private var list: some View {
             VStack(spacing: 0) {
                 TextField("ค้นไฟล์", text: $query).textFieldStyle(.roundedBorder).padding(10)
                 if let tree {
@@ -287,20 +259,6 @@ private struct FileBrowser: View {
                 Text("ยึด .gitignore · ไฟล์ .env ถูกซ่อนจาก agent").font(Typo.tiny).foregroundStyle(Palette.text3)
                     .padding(10).frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(width: 270)
-            .background(Palette.sidebar)
-            Hairline(vertical: true)
-            Group {
-                if let rel = selected, let node = find(rel), !node.is_dir {
-                    FileViewer(root: workspace, node: node).id(rel)
-                } else {
-                    ContentUnavailableView("เลือกไฟล์ทางซ้าย", systemImage: "doc.text")
-                }
-            }
-            .frame(maxWidth: .infinity)
-        }
-        .onAppear(perform: load)
-        .onChange(of: engine.workingDiff) { _, _ in load() }
     }
 
     private func row(_ n: Engine.FileNode) -> some View {
@@ -336,6 +294,7 @@ private let fileViewerLimit = 400_000
 private struct FileViewer: View {
     let root: String
     let node: Engine.FileNode
+    var back: (() -> Void)?
     @EnvironmentObject private var shell: ShellModel
     @State private var text: String?
     @State private var note: String?
@@ -345,16 +304,25 @@ private struct FileViewer: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text(node.rel_path.split(separator: "/").joined(separator: "  ›  "))
-                    .font(Typo.monoSmall).foregroundStyle(Palette.text3).lineLimit(1).truncationMode(.head)
-                Spacer()
-                Button("แนบเข้า prompt") { shell.text += (shell.text.isEmpty ? "" : " ") + "@\(node.rel_path) " }
-                    .buttonStyle(QuietButtonStyle(small: true))
-                Button("แสดงใน Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                    .buttonStyle(QuietButtonStyle(small: true))
-                Button("เปิดใน editor") { NSWorkspace.shared.open(url) }.buttonStyle(SecondaryButtonStyle(small: true))
+                if let back {
+                    Button(action: back) { Image(systemName: "chevron.left") }
+                        .buttonStyle(IconButtonStyle()).help("กลับไปรายการไฟล์").accessibilityLabel("กลับไปรายการไฟล์")
+                }
+                Text(node.rel_path).font(Typo.monoSmall).foregroundStyle(Palette.text2).lineLimit(1).truncationMode(.head)
+                    .help(node.rel_path)
+                Spacer(minLength: 4)
+                Button("แนบ") { shell.text += (shell.text.isEmpty ? "" : " ") + "@\(node.rel_path) " }
+                    .buttonStyle(QuietButtonStyle(small: true)).help("อ้างไฟล์นี้ในข้อความ")
+                Menu {
+                    Button("เปิดด้วยแอปเริ่มต้น") { NSWorkspace.shared.open(url) }
+                    Button("แสดงใน Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                } label: {
+                    Image(systemName: "ellipsis").foregroundStyle(Palette.text2).frame(width: 26, height: 26).contentShape(Rectangle())
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("ทำอย่างอื่นกับไฟล์นี้")
             }
-            .padding(.horizontal, 14).frame(height: 40)
+            .padding(.horizontal, 10).frame(height: 40)
             Hairline()
             if let text {
                 ScrollView([.vertical, .horizontal]) {
@@ -454,7 +422,7 @@ private struct WebHost: NSViewRepresentable {
     func updateNSView(_ nsView: WKWebView, context: Context) {}
 }
 
-private struct PreviewPane: View {
+struct PreviewPane: View {
     @StateObject private var model = PreviewModel()
     @State private var width: Width = .desktop
 
@@ -481,7 +449,7 @@ private struct PreviewPane: View {
                 .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.line))
                 Picker("ขนาดจอ", selection: $width) { ForEach(Width.allCases) { Text($0.rawValue).tag($0) } }
-                    .pickerStyle(.segmented).labelsHidden().fixedSize()
+                    .pickerStyle(.menu).labelsHidden().fixedSize()
             }
             .padding(.horizontal, 12).frame(height: 46)
             Hairline()
@@ -501,7 +469,7 @@ private struct PreviewPane: View {
 
 // MARK: terminal drawer
 
-/// Tabs of shells under the stage (⌃`), the design's drawer.
+/// Tabs of shells under the conversation (⌃`).
 struct TerminalDrawer: View {
     @ObservedObject private var store = TerminalStore.shared
     let workspace: String

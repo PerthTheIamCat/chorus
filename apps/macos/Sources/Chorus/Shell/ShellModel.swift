@@ -13,54 +13,38 @@ struct SessionKey: Hashable {
     let id: Int64
 }
 
-enum InspectorTab: String, CaseIterable, Identifiable {
-    case task, changes, memory, context, rewind
+/// The side panel's tabs. The first four are the work itself and always shown;
+/// the rest are about the session and sit behind "…".
+enum PanelTab: String, CaseIterable, Identifiable {
+    case changes, files, preview, subagents, task, memory, context, rewind
     var id: String { rawValue }
+
+    static let work: [PanelTab] = [.changes, .files, .preview, .subagents]
+    static let session: [PanelTab] = [.task, .memory, .context, .rewind]
 
     var title: String {
         switch self {
-        case .task: "งาน"
-        case .context: "คอนเท็กซ์"
-        case .changes: "ที่แก้"
+        case .changes: "ที่แก้ไข"
+        case .files: "ไฟล์"
+        case .preview: "พรีวิว"
+        case .subagents: "งานย่อย"
+        case .task: "เป้าหมายและแผน"
         case .memory: "ความจำ"
-        case .rewind: "ย้อน"
+        case .context: "คอนเท็กซ์"
+        case .rewind: "ย้อนเวลา"
         }
     }
 
     var symbol: String {
         switch self {
-        case .task: "checklist"
-        case .context: "gauge.with.dots.needle.33percent"
         case .changes: "plus.forwardslash.minus"
+        case .files: "folder"
+        case .preview: "safari"
+        case .subagents: "person.2"
+        case .task: "checklist"
         case .memory: "brain"
+        case .context: "gauge.with.dots.needle.33percent"
         case .rewind: "clock.arrow.circlepath"
-        }
-    }
-}
-
-/// What fills the window between the sidebar and the inspector, chosen from
-/// the toolbar's segmented control (design: สนทนา / โต๊ะงาน / Orchestra).
-enum Stage: String, CaseIterable, Identifiable {
-    case conversation, workbench, orchestra
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .conversation: "สนทนา"
-        case .workbench: "โต๊ะงาน"
-        case .orchestra: "Orchestra"
-        }
-    }
-}
-
-/// The workbench's own tabs.
-enum WorkbenchTab: String, CaseIterable, Identifiable {
-    case changes, files, preview
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .changes: "ที่แก้ไป"
-        case .files: "ไฟล์"
-        case .preview: "พรีวิว"
         }
     }
 }
@@ -78,10 +62,10 @@ final class ShellModel: ObservableObject {
     // What is on screen.
     @Published var workspace = ""
     @Published var selection: SessionKey?
-    @Published var showInspector = false
-    @Published var inspectorTab: InspectorTab = .task
-    @Published var stage: Stage = .conversation
-    @Published var workbenchTab: WorkbenchTab = .changes
+    @Published var showPanel = false
+    @Published var panelTab: PanelTab = .changes
+    /// The file "ดู" was pressed on; the review opens and scrolls to it.
+    @Published var reviewFile: String?
     @Published var showTerminal = false
     @Published var showHandoff = false
     @Published var showSearch = false
@@ -195,7 +179,39 @@ final class ShellModel: ObservableObject {
     func title(of s: Engine.SessionSummary) -> String {
         let t = s.title.trimmingCharacters(in: .whitespaces)
         if !t.isEmpty && t != "session" { return t }
-        return s.goal.isEmpty ? "session #\(s.id)" : s.goal
+        // The list was read before the first message landed: ask the open session.
+        let goal = s.goal.isEmpty
+            ? engine.runtimes.first { $0.sessionID == s.id && $0.workdir == s.cwd }?.composer.lastPrompt ?? "" : s.goal
+        let short = Self.shortTitle(goal)
+        return short.isEmpty ? "session #\(s.id)" : short
+    }
+
+    // MARK: the side panel
+
+    func openPanel(_ tab: PanelTab) {
+        panelTab = tab
+        showPanel = true
+    }
+
+    /// A shortcut pressed again closes what it opened.
+    func togglePanel(_ tab: PanelTab) {
+        if showPanel && panelTab == tab { showPanel = false } else { openPanel(tab) }
+    }
+
+    func review(file: String) {
+        reviewFile = file
+        openPanel(.changes)
+    }
+
+    /// Something to look at appeared in the session on screen. Once per
+    /// session, and only for work asked for here: closing it stays closed,
+    /// and opening an old session does not rearrange the window.
+    func offerPanel(_ tab: PanelTab) {
+        let c = composer
+        guard !showPanel, !c.panelOffered, !c.lastPrompt.isEmpty,
+              (NSApp.mainWindow?.frame.width ?? 0) >= 1180 else { return }
+        c.panelOffered = true
+        openPanel(tab)
     }
 
     // MARK: lifecycle
@@ -270,7 +286,6 @@ final class ShellModel: ObservableObject {
         if projects.project(containing: folder) == nil {
             projects.upsert(ChorusProject(name: "นำเข้าความจำ", folders: [folder]))
         }
-        stage = .conversation
         composer.routeStatus = nil
         choose(request.target.model)
         composer.memoryChatRequest = request
@@ -334,7 +349,7 @@ final class ShellModel: ObservableObject {
         if rt.sessionID >= 0 && !NSApp.isActive {
             let reply = rt.events.last(where: { $0.actor != "user" && $0.kind == "msg" })
             let n = TurnNotice.content(lastError: rt.lastError, lastReply: reply?.body, agent: reply?.actor)
-            TurnNotice.post(id: "turn-done-\(rt.db)-\(rt.sessionID)", title: n.title, body: n.body)
+            TurnNotice.post(id: "turn-done-\(rt.db)-\(rt.sessionID)", title: n.title, body: n.body, session: rt)
         }
     }
 
@@ -434,7 +449,8 @@ final class ShellModel: ObservableObject {
         return rest.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func send() {
+    /// `thenNew`: ⌘↩, leave this one working and start the next.
+    func send(thenNew: Bool = false) {
         let rt = engine.current, c = rt.composer
         // The sidebar already shows the next session: this text is not for it.
         guard !engine.switching, !rt.opening else { return }
@@ -454,7 +470,7 @@ final class ShellModel: ObservableObject {
             c.planNext = true
             c.text = task
             if task.isEmpty { return }
-            return send()
+            return send(thenNew: thenNew)
         }
         if let command = suggestions(for: Self.completionToken(in: raw)).first(where: { $0.title == raw }),
            let action = command.action {
@@ -504,11 +520,19 @@ final class ShellModel: ObservableObject {
         if rt.sessionID < 0 && rt.draft != nil {
             // First message: the draft becomes a session now (`opened` pins the
             // model picked while there was no handle to tell).
-            rt.commitDraft { [weak self] in self?.routeOrDispatch(send, rt) }
+            rt.commitDraft { [weak self] in
+                self?.routeOrDispatch(send, rt)
+                // Not before: Rust hands an uncommitted draft back as "the new one".
+                if thenNew, rt === self?.engine.current { self?.newSession(in: rt.folder) }
+            }
             return
         }
-        if rt.busy || c.routingInProgress || c.pendingRoute != nil { c.queued.append(.init(send: send)); return }
-        routeOrDispatch(send, rt)
+        if rt.busy || c.routingInProgress || c.pendingRoute != nil {
+            c.queued.append(.init(send: send))
+        } else {
+            routeOrDispatch(send, rt)
+        }
+        if thenNew { newSession(in: rt.folder) }
     }
 
     // MARK: attachments
@@ -551,7 +575,10 @@ final class ShellModel: ObservableObject {
     /// The session on screen only; the others keep working.
     func stop() {
         engine.current.cancel()
-        composer.queued.removeAll()
+        // Not sent after all, but the person wrote it: back where they typed.
+        let c = composer
+        c.text = ([c.text] + c.queued.map(\.send.text)).filter { !$0.isEmpty }.joined(separator: "\n\n")
+        c.queued.removeAll()
     }
 
     func dismissQueued(at i: Int) {
@@ -619,6 +646,16 @@ final class ShellModel: ObservableObject {
         rt.takeConflicts { [weak self] prompt in
             self?.dispatch(rt.composer.model, prompt, in: rt)
         }
+    }
+
+    /// Comments on the diff become the next message, so they are in the ledger.
+    /// What the person was typing stays in the field.
+    func sendReview(_ notes: [String]) {
+        let rt = engine.current, c = rt.composer
+        guard !notes.isEmpty, rt.sessionID >= 0 else { return }
+        c.queued.append(.init(send: .init(model: c.model, text: "รีวิว diff:\n" + notes.joined(separator: "\n"),
+                                          attachments: [], explicitAgent: true)))
+        flushQueue(rt)
     }
 
     func approvePlan(agents: String) {

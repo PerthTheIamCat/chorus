@@ -280,7 +280,7 @@ pub mod push {
     //! the record: a dropped one is recovered by the next delta pull, and
     //! nothing here is written anywhere.
     //!
-    //! Kinds: `thought` · `message` · `tool` · `tool_done` (`status\ttitle`) ·
+    //! Kinds: `thought` · `message` · `tool` · `tool_title` (`old\tnew`) · `tool_done` (`status\ttitle`) ·
     //! `usage` (`used\tsize`) · `plan` (JSON checklist) · `events` (new rows up to `seq`) · `status`
     //! (`running` | `idle` | `failed`).
 
@@ -421,7 +421,18 @@ pub fn cancel_own_turn() -> bool {
 
 extern "C" {
     fn killpg(pgrp: i32, sig: i32) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
+    fn sigemptyset(set: *mut SigSet) -> i32;
+    fn sigprocmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
 }
+/// Room for a `sigset_t`: 4 bytes on macOS, 128 on Linux.
+#[repr(C)]
+struct SigSet([u64; 16]);
+const SIG_SETMASK: i32 = if cfg!(target_os = "linux") { 2 } else { 3 };
+const SIGTERM: i32 = 15;
+const SIGPIPE: i32 = 13;
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
 
 /// Signal the process group led by `pid`. Agents are spawned as group leaders,
 /// so this takes out grandchildren (cli.js, MCP servers, language servers) that
@@ -561,10 +572,31 @@ impl Agent {
         ] {
             command.env_remove(var);
         }
+        // Rust ignores SIGPIPE only in its own `main`. In the Mac app, writing
+        // to an agent that has died (a late answer to its question) would end
+        // the app without a crash report instead of returning an error. The
+        // child gets the default back from `Command`.
+        // SAFETY: only sets a disposition.
+        static NO_SIGPIPE: std::sync::Once = std::sync::Once::new();
+        NO_SIGPIPE.call_once(|| unsafe {
+            signal(SIGPIPE, SIG_IGN);
+        });
         // Own process group, so teardown can signal the whole tree.
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
+            // The Mac app runs turns on dispatch threads, which block nearly
+            // every signal, and a child inherits that: Stop would signal an
+            // agent that never hears it. SAFETY: async-signal-safe calls only.
+            unsafe {
+                command.pre_exec(|| {
+                    let mut none = SigSet([0; 16]);
+                    sigemptyset(&mut none);
+                    sigprocmask(SIG_SETMASK, &none, std::ptr::null_mut());
+                    signal(SIGTERM, SIG_DFL);
+                    Ok(())
+                });
+            }
         }
         let mut child = command.spawn().with_context(|| format!("spawn {cmd:?}"))?;
         // A pre-warmed bridge belongs to no turn yet: pointing the Stop button
