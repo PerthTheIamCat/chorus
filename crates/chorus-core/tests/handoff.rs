@@ -123,6 +123,7 @@ fn markdown_is_model_facing_and_ends_with_verify() {
     assert!(md.contains("```diff"));
     // Verify step names both agents and the reason.
     assert!(md.contains("You are codex, taking over from claude-opus (rate limit)"));
+    assert!(md.contains("finish the request now"), "an automatic switch must not stop to ask");
     // No storage metadata leaks into the model-facing text.
     assert!(!md.contains("\"at\""));
     assert!(!md.to_lowercase().contains("seq"));
@@ -140,7 +141,14 @@ fn empty_fields_render_as_explicit_placeholders() {
         handoff: meta(),
     });
     let md = brief.render_markdown();
+    assert!(md.contains("(nothing recorded — the goal above is the request)"));
+
+    // A person pressed hand-off: they read the echo-back first.
+    let mut by_hand = brief.clone();
+    by_hand.handoff.reason = HandoffReason::Manual;
+    let md = by_hand.render_markdown();
     assert!(md.contains("(nothing recorded — ask before proceeding)"));
+    assert!(md.contains("reply with three lines"));
     assert!(md.contains("(clean tree)"));
 }
 

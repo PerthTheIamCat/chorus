@@ -11,6 +11,7 @@ use std::path::PathBuf;
 /// executable until a directory holds the binary — built binaries still land in
 /// `target/<profile>/` under either layout.
 pub fn probe_bin() -> PathBuf {
+    keep_mock_failures_out_of_home();
     let exe = std::env::current_exe().expect("test exe");
     let mut tried = Vec::new();
     for dir in exe.ancestors().skip(1) {
@@ -27,4 +28,14 @@ pub fn probe_bin() -> PathBuf {
         exe.display(),
         tried
     );
+}
+
+/// Every test that runs the mock comes through `probe_bin`, so its limits and
+/// failures land in a scratch directory instead of the developer's `~/.chorus`.
+fn keep_mock_failures_out_of_home() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("chorus-test-state-{}", std::process::id()));
+        std::env::set_var("CHORUS_STATE_DIR", dir);
+    });
 }

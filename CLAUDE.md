@@ -213,6 +213,7 @@ evals/handoff/                          สไปก์ที่ 2 (README + เ
 | embedding ของความจำ | **เปิดเองด้วย `CHORUS_EMBED_MODEL`** (โมเดล embedding ของ Ollama เช่น `nomic-embed-text`) · ไม่ตั้ง/Ollama ล่ม = n-gram เดิมทุกอย่าง · vector เก็บตาราง `fact_embedding` (v8, ข้อมูลที่สร้างใหม่ได้ ลบทิ้งได้) แยกตาม `model` ห้ามเทียบข้ามโมเดล · fact ใหม่ที่ cosine ≥ 0.92 กับของเดิมถูก merge · `chorus memory embed` เติม vector ให้ fact เก่า | spec §6 · query ต้องถูก embed บน path ของเทิร์น (ข้อ 7.2b ห้าม network) จึงเปิดแบบ opt-in + timeout 600 ms + พัก 60 วิหลังล้มเหลว ไม่ให้ Ollama ที่ดับมาหน่วงทุกเทิร์น |
 | agent ถาม user | MCP tool `chorus_ask_user` (`chorus-core/src/ask_user.rs`) ไม่ใช่ฟีเจอร์ของ provider · การ์ด inline ในแชท (ไม่ใช่ sheet) พร้อม `reason`/`recommended` · list เฉพาะ session ที่ shell ลงทะเบียนคนตอบ (`chorus_set_question_callback`) · ใช้ได้ทุกโหมดสิทธิ์ · ปิดโดยไม่ตอบ = บอก agent ให้ตัดสินใจเองแล้วบอกสมมติฐาน · คำตอบ mask ก่อนเข้า ledger | ACP มีแค่ `session/request_permission` (yes/no) · ⚠️ Codex ตั้ง MCP tool timeout เอง (ดีฟอลต์ ~60 วิ) คำตอบที่ช้ากว่านั้นอาจไม่ถึง — ยังไม่ได้วัด |
 | agent ขอ secret / เสนอหลายแบบ | MCP tool `chorus_request_secret` (`request_secret.rs`) กับ `chorus_offer_variants` (`variants.rs`) · list เฉพาะ session ที่ shell ลงทะเบียนคนตอบ (`chorus_set_secret_callback` / `chorus_set_variants_callback`) · secret: ค่าไหล shell → Rust → `Vault::put_requested` (Keychain) เท่านั้น — ไม่อยู่ใน args/ผลของ tool/ledger, `Answer` ไม่พิมพ์ค่าใน `{:?}` · ฉีดเป็น env ตั้งแต่ **เทิร์นถัดไป** (env ของ bridge ที่รันอยู่เปลี่ยนไม่ได้) ทั้งชื่อที่ขอและ `CHORUS_SECRET_<NAME>` · scope เก็บใน `secrets.json` ฟิลด์ `env`+`scope` (`all` / `project:<cwd>`) ส่วน "แค่ตอนนี้" อยู่ในหน่วยความจำเท่านั้นไม่ลง Keychain/index · ชื่อที่ `reserved_env` ขอไม่ได้ · variants: รูปต้องอยู่ในโฟลเดอร์โปรเจกต์ (canonicalize) ส่วน URL ต้องเป็น loopback · ผลกลับเป็นข้อความล้วน | ห้ามใช้ MCP elicitation form mode ขอ secret (สเปกห้าม) · ⚠️ Codex ตั้ง MCP tool timeout เอง (~60 วิ) พิมพ์ key ช้ากว่านั้นอาจไม่ถึง — ยังไม่ได้วัด · Swift: `SecretRequestSheet` ใช้ `SecureField` และห้าม log/เก็บค่า (เทสต์ `macos_app_contract` กันไว้) |
+| สวิตช์สิทธิ์ | ไม่มี (29 ธ.ค. 2026) — เทิร์นปกติ = `run_auto`, ดู 7.15 | แก้ในโปรเจกต์ได้ภายใต้ Seatbelt · คำขอที่ agent ถามยังถึงคน |
 | อนุญาตตลอด session | callback คืน `2` → `PermissionGrants` (ใน `ChorusEngine`, หน่วยความจำเท่านั้น) key = tool title + kind · Claude ตั้ง title ของ shell เป็นตัวคำสั่ง → คำสั่งใหม่ยังถาม | logic อยู่ Rust ไม่ใช่ Swift (2.3) |
 | syntax highlight | lexer ในตัว (`highlight.rs`) เป็นค่าเริ่มต้น · grammar tree-sitter **ติดตั้ง/ลบได้** จาก Settings › ภาษา (`grammars.rs`): `curl`+`tar` source จาก GitHub (HEAD) → `tree-sitter-loader` compile `parser.c` เป็น dylib ด้วย C compiler ของเครื่อง → `~/.chorus/grammars/<id>/` (marker `installed` เขียนท้ายสุด) · ติดตั้งแล้วแทน lexer เฉพาะภาษานั้น | เพื่อนเลือกทาง ก 26 ต.ค. 2026 (เพิ่ม dep tree-sitter/-highlight/-loader) · catalog มีเฉพาะ repo ที่ commit `src/parser.c` ไว้ (ไม่ต้องมี tree-sitter CLI/Node) — Swift/SQL/Markdown ยังใช้ lexer · ยังไม่เคยติดตั้งจริงบน Mac (`cargo test -- --ignored installs_compiles`) |
 | ล็อกเทสต์ (E1.2) | `sandbox::Options.lock_tests` → `test_lock_rules()` เติมกฎ `deny file-write*` (regex) ต่อท้าย allow ของ workspace และก่อน git guard · เปิดรายโปรเจกต์ที่ `~/.chorus/locked-tests.json` (`trust::LockedTests`) ปิดเป็นค่าเริ่มต้น | **chorus-acp ลิงก์ chorus-core ไม่ได้** กฎจึงเป็น regex ที่เขียนคู่กับ `checkpoint::is_test_path` — แก้อันหนึ่งต้องแก้อีกอัน (ตาราง `enforced::locked_tests_…` รันบน macOS) · `.md/.txt/.lock` กับ `node_modules/target/.venv/vendor/.build/Pods/DerivedData` เขียนได้ (ตั้งใจต่างจาก `is_test_path`) · `FooTest.java` นอกโฟลเดอร์เทสต์ไม่ถูกล็อก (Seatbelt regex แยก `latest.rs` จาก `Latest` ไม่ได้ — วัดจาก CI) · ตัดสินจากชื่อ path เท่านั้น เหมือนป้าย "แก้เทสต์" |
@@ -343,15 +344,17 @@ Picker เป็น **model id** (`gpt-5.1-codex`) SwiftUI ไม่ error ไ�
 ทำให้แยกไม่ออกว่า detection พัง หรือแค่ยังไม่วาด แก้ด้วย `syncModelSelection()`
 ที่ seed จาก agent ที่ `ready` จริงหลัง `loadAgents()` กลับมา
 
-### 7.15 สิทธิ์เหลือสองปุ่ม
+### 7.15 ไม่มีสวิตช์สิทธิ์แล้ว (29 ธ.ค. 2026)
 
-เดิมมีสี่: ask / deny / read-only / allow — หลังจากรู้ว่า agent ไม่ถามอนุญาตเสมอไป
-deny กับ read-only ให้ผลเหมือนกันเป๊ะ (โหมดจำกัด + ย้อนไฟล์) ส่วน deny-ทุกอย่าง
-ใช้ไม่ได้จริงอยู่แล้ว (agent ที่อ่านไม่ได้ก็ตอบไม่ได้) เหลือ **ถามก่อน** กับ **ให้ทำเลย**
-ตัวเลือกที่ต่างกันแค่ในทฤษฎีคือตัวเลือกที่ทำให้คนต้องเดา
+เคยมีสี่ค่า แล้วสามค่า (ถามก่อน / วางแผนก่อน / ให้ทำเลย) ตอนนี้ช่องพิมพ์ไม่มีปุ่มสิทธิ์: ทุกเทิร์นปกติวิ่ง
+`Session::run_auto` (FFI `chorus_run_turn_auto`) = เส้นทาง relay เดิม + คำขอสิทธิ์จาก agent ไปถึงคน
 
-26 ต.ค. 2026: เพื่อนขอให้ "เลือก mode ได้ทั้งหมด" → ปุ่มเดียว 3 ค่า **ถามก่อน / วางแผนก่อน / ให้ทำเลย** (วางแผนก่อนเดิมเป็นปุ่มแยก — `planFirst`)
-ใช้ได้ทุก agent · **ไม่**โชว์โหมดของแต่ละเจ้า (Claude 5 แบบ, Codex อีกชุด) — ฝั่ง Rust แปลงเอง (`claude_mode()` ใน session.rs)
+- agent แก้ในโปรเจกต์ได้เลยภายใต้ Seatbelt `Workspace` · agent ที่ไม่ถามอะไรเลยเก็บงานไว้ได้ (ต่างจากโหมด "ถามก่อน" เดิม)
+- กด "ไม่อนุญาต" = ย้อนไฟล์ของเทิร์นนั้น (`RefusedEdits`) ไม่ relay ต่อและไม่นับเป็น error ที่ไม่รู้จัก
+- computer use ในเทิร์นนี้ = ถามทุก action
+- โหมด `auto` แปลงใน `bridge_launch`: Codex `agent-full-access` ใต้ Seatbelt ของเรา · Claude `acceptEdits`
+- วางแผนก่อน = พิมพ์ `/plan` หรือ `/plan <งาน>` ครั้งเดียวต่อเทิร์น (`ShellModel.planTask`)
+- **ตอนถอดสวิตช์ เทิร์นปกติเคยหลุดจาก relay** (ไม่มี failover, handoff ที่เตรียมไว้หาย) — ห้ามสร้างเส้นทางส่งที่ไม่ผ่าน `run_auto`/relay
 
 ### 7.16 Skill registry — เขียนที่เดียว ฉายตามที่แต่ละเจ้าอ่านได้
 
@@ -606,6 +609,17 @@ cache ใน `RepoMapCache` (หน่วยความจำ ไม่ลง�
 - `chorus-core/src/ask_policy.rs` (`~/.chorus/ask_policy.json`, override `CHORUS_ASK_POLICY_FILE`): `children` lead_first/user · `lead` when_stuck/often · ดีฟอลต์ = เงียบ · `ask_user::available` ซ่อนเครื่องมือจากลูกของ orchestrator และ `ask_user::call` ปฏิเสธซ้ำ · ข้อความที่ mirror ไปหา lead และ `honesty_guidance()` ใน session.rs เปลี่ยนตามค่า
 - ความจำ: `learn::Autonomy::Auto` เป็นดีฟอลต์ · `memory_propose` ที่ไม่ suspicious + ไม่ขัดของเดิม (`Proposed::Queued`) ถูก `approve` ทันที · ที่ขัดของเดิม (`Replaces`) กับที่ suspicious ยังเข้าคิว · test ที่ต้องการคิวต้องตั้ง `CHORUS_LEARN_FILE` เป็น `ask` (env ของทั้งโปรเซส → ใช้ lock ใน tests/mcp.rs)
 - handoff ที่เตรียมไว้ (`Session::prepare_handoff`) อยู่ในหน่วยความจำ ไม่เขียน ledger · เทิร์นถัดไปไปหา agent เดียวกัน (เทียบชื่อก่อน `@`) เขียน Handoff event + นำ brief ไว้หน้า prompt แล้วใช้หมด · เทิร์นไปหา agent อื่นทิ้งมัน · brief ดูได้อย่างเดียว ยังแก้ไม่ได้ (ตามแบบ board 2 ที่เสนอ "ดู/แก้" — ส่วนแก้ยังไม่ทำ)
+
+### 7.33 ศูนย์ความจำ + ความจำส่วนตัว (29 ธ.ค. 2026 · ลองในแอปจริงกับ Codex/Claude แล้ว)
+
+- ความจำมีสองที่: ของโปรเจกต์ (`memory.db`) กับของทุกโปรเจกต์ (`personal-memory.db`, เลือกเข้า prompt สูงสุด 6 ข้อ) · จัดการในปุ่ม "ความจำ" (เพิ่ม แก้ เก็บเข้าคลัง กู้คืน นำเข้า)
+- นำเข้าทุกทาง (วางข้อความ, สแกนประวัติในเครื่อง, ให้ AI เสนอ) จบที่หน้าตรวจทาน **ไม่มีข้อไหนถูกบันทึกเอง**
+- แชตที่ให้ AI เสนอความจำเป็น read-only ไม่มี MCP/secret/browser/ไฟล์โปรเจกต์ และอยู่ในโฟลเดอร์ `memoryChatFolder` ซึ่ง**ต้องสร้างก่อนเปิด** ไม่งั้น sandbox ล้ม (`resolve sandbox workspace: No such file`)
+- **prompt ที่หน้าตาเหมือน marker ของเครื่อง (`CHORUS_MEMORY_WORKER`) ถูก Claude มองเป็น prompt injection แล้วปฏิเสธ** — เขียนเป็นคำขอภาษาคน · ข้อความงานมี `memory_scan::TASK_MARK` เพื่อไม่ให้รอบหน้าสแกนคำขอของเราเองกลับมาเป็นความจำ
+- session id เริ่มที่ 1 ใหม่ในทุก store: state ใน Swift ที่ key ด้วย session id เปล่า ๆ (`sessionStatus`) ใช้ได้เฉพาะ store ที่เปิดอยู่ · งานย่อยอ่านจาก `subagentsByDB` เท่านั้น
+- brief ของการสลับ**อัตโนมัติ** (โควตา/rate limit/context/failover) สั่งให้ทำต่อจนจบ ไม่ echo-back — เคยทำให้ Codex แค่ทวนงานแล้วถามว่าเริ่มไหม · ส่งต่อด้วยมือยัง echo-back
+- `CHORUS_STATE_DIR` ย้าย `~/.chorus` (limits.json, unclassified-failures) — เทสต์ต้องตั้ง ไม่งั้น limit ปลอมของ mock ไปขึ้นในแอปจริงของคนรัน
+- ลองแอปแบบไม่แตะข้อมูลจริง: `CFFIXED_USER_HOME` + `CHORUS_DATA_DIR` + `CHORUS_SECRETS_BACKEND=memory` + `CHORUS_STATE_DIR` แล้วรัน binary ใน bundle ตรง ๆ · `apps/macos/build.sh` ทับ `~/Applications/Chorus.app`
 
 ### 7.2c ตัวตรวจ context ต้องอ่านอย่างเดียว (21 ต.ค. 2026 → 18 พ.ย. 2026)
 `Session::assemble_report` / `inspector::inspect` ประกอบ context เหมือนเทิร์นจริงแต่ **ไม่นับ `hits` ของความจำ** (`memory::ranked_with` แยกจาก `relevant_with` ที่นับ) — ถ้านับ ทุกครั้งที่เปิดแผงจะเปลี่ยนอันดับความจำของเทิร์นถัดไป · ผล `ContextReport` มาจาก bookkeeping ของ assembler เอง ไม่มี model call · ตัวเลข cache hit มาจาก `usage` ใน reply ของ `session/prompt` (bridge ทั้งสอง `inputTokens` **ไม่รวม** cache) ไม่ใช่ `usage_update` · preview "ถ้าส่งให้ agent อื่น" ใช้ `brief_for` ตัวเดียวกับ `handoff()` จึงเพี้ยนจากของจริงไม่ได้ · ขนาดหน้าต่างของ agent ที่ยังไม่เคยรันไม่มีทางรู้ (ACP ไม่ให้ถามก่อนเปิด session) → ใช้ budget เดิมและบอกผู้ใช้ ห้ามเดาเลข

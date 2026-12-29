@@ -174,13 +174,9 @@ struct MemoryChatReview: Identifiable {
         guard event.kind == "msg", event.actor != "user", event.actor != "chorus",
               let global = MemoryChatRequest.scope(in: request),
               event.body.utf8.count <= 64_000 else { return nil }
-        var json = event.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        if json.hasPrefix("```"), json.hasSuffix("```"), let firstLine = json.firstIndex(of: "\n") {
-            json = json[json.index(after: firstLine)..<json.index(json.endIndex, offsetBy: -3)]
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        guard json.hasPrefix("{"),
-              let payload = try? JSONDecoder().decode(Payload.self, from: Data(json.utf8)),
+        // Models wrap the object in a code fence or add a line of prose.
+        guard let open = event.body.firstIndex(of: "{"), let close = event.body.lastIndex(of: "}"), open < close,
+              let payload = try? JSONDecoder().decode(Payload.self, from: Data(event.body[open...close].utf8)),
               payload.chorus_memory == 1, payload.items.count <= 100 else { return nil }
 
         id = event.id

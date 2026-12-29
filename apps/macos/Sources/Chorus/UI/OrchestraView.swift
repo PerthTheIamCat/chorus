@@ -14,9 +14,9 @@ struct OrchestraView: View {
     @State private var steer = ""
 
     private var subs: [Engine.SubagentInfo] {
-        let mine = engine.subagentsByParent[engine.sessionID] ?? []
-        let all = mine.isEmpty ? (engine.subagentsByDB[shell.currentDB] ?? []) : mine
-        return all.sorted { $0.created_ms < $1.created_ms }
+        let all = engine.subagentsByDB[shell.currentDB] ?? []
+        let mine = all.filter { $0.parent_sess == engine.sessionID }
+        return (mine.isEmpty ? all : mine).sorted { $0.created_ms < $1.created_ms }
     }
 
     var body: some View {

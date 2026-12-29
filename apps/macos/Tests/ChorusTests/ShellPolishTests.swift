@@ -64,4 +64,11 @@ final class ShellPolishTests: XCTestCase {
         if case let .prose(a) = parts[1] { XCTAssertEqual(a, "two\nstill two") } else { XCTFail("second part should be prose") }
         if case let .code(_, body) = parts[2] { XCTAssertEqual(body, "a\n\nb") } else { XCTFail("third part should be code") }
     }
+
+    func testPlanCommandIsNotSentAsAMessage() {
+        XCTAssertEqual(ShellModel.planTask(in: "/plan"), "")
+        XCTAssertEqual(ShellModel.planTask(in: "/plan แก้หน้า login"), "แก้หน้า login")
+        XCTAssertNil(ShellModel.planTask(in: "/planning"))
+        XCTAssertNil(ShellModel.planTask(in: "make a /plan"))
+    }
 }

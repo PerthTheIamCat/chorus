@@ -158,13 +158,18 @@ private struct EmptySession: View {
     var body: some View {
         VStack(spacing: 12) {
             ProviderStack(providers: engine.agents.filter(\.ready).map(\.id), size: 34)
-            Text(shell.workspace.isEmpty ? "เลือกโปรเจกต์ทางซ้าย" : "เริ่มงานใน \((shell.workspace as NSString).lastPathComponent)")
+            Text(shell.memoryChatTarget != nil ? "ตรวจคำขอแล้วกดส่ง" : shell.workspace.isEmpty ? "เลือกโปรเจกต์ทางซ้าย" : "เริ่มงานใน \((shell.workspace as NSString).lastPathComponent)")
                 .font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.text)
-            Text("\(engine.agents.filter(\.ready).count) agent พร้อม · ความจำ \(engine.facts.count) ข้อจะติดไปทุกเทิร์น")
-                .font(Typo.small).foregroundStyle(Palette.text3)
-            HStack(spacing: 6) {
-                ForEach(["อธิบาย repo นี้", "แก้เทสต์ที่ล้ม", "ทำต่อจาก session ล่าสุด"], id: \.self) { s in
-                    Button(s) { shell.text = s }.buttonStyle(ChipStyle())
+            if shell.memoryChatTarget != nil {
+                Text("AI จะเสนอความจำกลับมาให้ตรวจ ยังไม่บันทึกจนกว่าคุณจะยืนยัน")
+                    .font(Typo.small).foregroundStyle(Palette.text3)
+            } else {
+                Text("\(engine.agents.filter(\.ready).count) agent พร้อม · ความจำ \(engine.facts.count) ข้อจะติดไปทุกเทิร์น")
+                    .font(Typo.small).foregroundStyle(Palette.text3)
+                HStack(spacing: 6) {
+                    ForEach(["อธิบาย repo นี้", "แก้เทสต์ที่ล้ม", "ทำต่อจาก session ล่าสุด"], id: \.self) { s in
+                        Button(s) { shell.text = s }.buttonStyle(ChipStyle())
+                    }
                 }
             }
         }

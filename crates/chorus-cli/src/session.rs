@@ -1225,6 +1225,18 @@ impl std::fmt::Display for LoopStopped {
 
 impl std::error::Error for LoopStopped {}
 
+/// A turn whose edits were undone because the person pressed Deny.
+#[derive(Debug)]
+struct RefusedEdits(String);
+
+impl std::fmt::Display for RefusedEdits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RefusedEdits {}
+
 fn loop_guard_enabled() -> bool {
     !std::env::var("CHORUS_LOOP_GUARD").is_ok_and(|v| v.eq_ignore_ascii_case("off"))
 }
@@ -1565,15 +1577,16 @@ impl Session {
         Ok(ck.file_diff(&base, path)?)
     }
 
-    /// Undo anything the agent changed in the workspace during a restrictive
-    /// turn, and say so. Called only when the policy promised read-only.
+    /// Undo anything the agent changed in the workspace during a turn that
+    /// promised no unapproved writes, and say so: a read-only policy, or
+    /// (`refused`) a person who pressed Deny.
     ///
     /// This catches writes *inside* the workspace. It cannot catch writes
     /// outside it, or anything else a shell command did — an agent that
     /// ignores the mode can still reach the rest of the machine, and no part of
     /// Chorus can stop it today. That gap is the reason the design calls for a
     /// real Seatbelt profile; until then the flag's help says what it covers.
-    fn revert_if_touched(&self, agent_name: &str, base: &str) -> Result<()> {
+    fn revert_if_touched(&self, agent_name: &str, base: &str, refused: bool) -> Result<()> {
         let Some(ck) = self.checkpoint.as_ref() else {
             return Ok(());
         };
@@ -1595,6 +1608,13 @@ impl Session {
             return Ok(());
         }
         ck.restore(base)?;
+        if refused {
+            return Err(anyhow::Error::new(RefusedEdits(format!(
+                "คุณกดไม่อนุญาต จึงย้อนไฟล์ที่ {agent_name} แก้ในเทิร์นนี้ให้แล้ว ({} ไฟล์: {})",
+                files.len(),
+                files.join(", "),
+            ))));
+        }
         anyhow::bail!(
             "{agent_name} แก้ไฟล์ทั้งที่สั่ง --read-only — ย้อนกลับให้แล้ว ({} ไฟล์: {})
                bridge ของ agent ตัวนี้ไม่เคารพโหมด — ไฟล์นอก workspace เราย้อนกลับให้ไม่ได้",
@@ -2166,6 +2186,9 @@ impl Session {
                     Err(e) => Err(e),
                 }
             }
+            // The person refused, and the edits are gone. Not a failure to
+            // record, and not one another agent should try again.
+            Err(e) if e.downcast_ref::<RefusedEdits>().is_some() => Err(e),
             Err(e) if e.downcast_ref::<LoopStopped>().is_some() => {
                 // Chorus cut the turn off for repeating one call. Not a
                 // provider failure either: the next agent would loop too.
@@ -3024,7 +3047,7 @@ impl Session {
                 },
             );
             if let (true, Some(base)) = (denied, guard) {
-                self.revert_if_touched(agent_name, &base)?;
+                self.revert_if_touched(agent_name, &base, true)?;
             }
             return out;
         }
@@ -3038,7 +3061,7 @@ impl Session {
             &mut decide,
         );
         if let Some(base) = guard {
-            self.revert_if_touched(agent_name, &base)?;
+            self.revert_if_touched(agent_name, &base, false)?;
         }
         out
     }
@@ -3806,7 +3829,7 @@ impl Session {
         )?;
         if denied.get() || !asked.get() {
             if let Some(base) = guard.as_deref() {
-                self.revert_if_touched(agent_name, base)?;
+                self.revert_if_touched(agent_name, base, denied.get())?;
             }
         }
         let agent_seqs = self.persist_outcome(&outcome, agent_actor, user_seq)?;

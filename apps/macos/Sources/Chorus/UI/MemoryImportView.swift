@@ -90,7 +90,7 @@ struct MemoryImportView: View {
                 if !t3Path.isEmpty {
                     Button("กลับไปใช้ตำแหน่งมาตรฐาน") { t3Path = "" }
                 }
-            }
+            }.fixedSize()
         }
         Text("อ่านเฉพาะในเครื่อง · Codex, Claude Code, Gemini CLI และ T3 Code · เก็บเฉพาะข้อที่คุณยืนยัน")
             .font(.callout).foregroundStyle(.secondary)

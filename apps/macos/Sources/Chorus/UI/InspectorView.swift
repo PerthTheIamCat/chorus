@@ -150,7 +150,7 @@ private struct TaskTab: View {
 
     @ViewBuilder
     private var subagents: some View {
-        let subs = engine.subagentsByParent[engine.sessionID] ?? []
+        let subs = (engine.subagentsByDB[shell.currentDB] ?? []).filter { $0.parent_sess == engine.sessionID }
         if !subs.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 SectionTitle("งานย่อย")

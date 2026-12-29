@@ -98,6 +98,10 @@ fn collect_notes(
     }
 }
 
+/// Last line of a request Chorus itself sent while importing. The agent's CLI
+/// saves that chat like any other, and the next scan must not read it back.
+pub const TASK_MARK: &str = "(นำเข้าความจำโดย Chorus)";
+
 /// Broader opt-in pass for one account. Never forward a transcript or tool output.
 pub fn account_excerpts(root: &Root) -> (Vec<String>, usize, usize) {
     let mut excerpts = Vec::new();
@@ -119,7 +123,7 @@ pub fn account_excerpts(root: &Root) -> (Vec<String>, usize, usize) {
                 break;
             }
             if message.contains("chorus_memory")
-                || message.contains("CHORUS_MEMORY_WORKER")
+                || message.contains(TASK_MARK)
                 || memory_center::check_input(message).is_err()
             {
                 continue;

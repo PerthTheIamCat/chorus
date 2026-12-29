@@ -247,6 +247,11 @@ final class ShellModel: ObservableObject {
             return "AI ที่เลือกไม่พร้อมใช้งาน กรุณาเลือกใหม่"
         }
         let folder = request.global || workspace.isEmpty ? ProjectStore.memoryChatFolder : workspace
+        if folder == ProjectStore.memoryChatFolder {
+            // The turn's sandbox needs a real folder, and nothing else makes it.
+            do { try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true) }
+            catch { return "สร้างโฟลเดอร์สำหรับแชตนำเข้าไม่ได้: \(error.localizedDescription)" }
+        }
         newSession(in: folder)
         guard let draft = engine.draft, draft.db == dbPath(for: folder), engine.sessionID < 0 else {
             return engine.lastError ?? "เปิดแชตดึงความจำไม่ได้"
@@ -391,6 +396,14 @@ final class ShellModel: ObservableObject {
         return (a.defaultModel, parts.count > 1 ? String(parts[1]) : "", true)
     }
 
+    /// `/plan` alone or `/plan <task>`: the task ("" when alone), else nil.
+    nonisolated static func planTask(in raw: String) -> String? {
+        guard raw.hasPrefix("/plan") else { return nil }
+        let rest = raw.dropFirst("/plan".count)
+        guard rest.isEmpty || rest.first?.isWhitespace == true else { return nil }
+        return rest.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     func send() {
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty || !attachments.isEmpty else { return }
@@ -402,6 +415,18 @@ final class ShellModel: ObservableObject {
         guard engine.sessionID >= 0 || engine.draft != nil else {
             hint = "เปิดโปรเจกต์ก่อนส่งข้อความ"
             return
+        }
+        // A command typed in full runs; it is not a message for the agent.
+        if let task = Self.planTask(in: raw) {
+            planNext = true
+            text = task
+            if task.isEmpty { return }
+            return send()
+        }
+        if let command = suggestions(for: Self.completionToken(in: raw)).first(where: { $0.title == raw }),
+           let action = command.action {
+            text = ""
+            return action()
         }
         if let request = memoryChatRequest, engine.draft?.id == memoryChatDraftID {
             let target = request.target

@@ -298,9 +298,7 @@ struct SidebarView: View {
     }
 
     private func allSubagents(folder: String) -> [Engine.SubagentInfo] {
-        var seen = Set<Int64>()
-        return (engine.subagentsByParent.values.flatMap { $0 } + (engine.subagentsByDB[shell.dbPath(for: folder)] ?? []))
-            .filter { seen.insert($0.id).inserted }
+        engine.subagentsByDB[shell.dbPath(for: folder)] ?? []
     }
 
     private func subagents(of s: Engine.SessionSummary, folder: String) -> [Engine.SubagentInfo] {
@@ -343,12 +341,12 @@ struct SidebarView: View {
     private func status(of s: Engine.SessionSummary, folder: String) -> SessionStatus {
         let open = folder == shell.workspace && s.id == engine.sessionID
         if open && engine.waitingForYou > 0 { return .waiting }
-        let subs = engine.subagentsByParent[s.id]
-            ?? (engine.subagentsByDB[shell.dbPath(for: folder)] ?? []).filter { $0.parent_sess == s.id }
+        let subs = allSubagents(folder: folder).filter { $0.parent_sess == s.id }
         if subs.contains(where: { $0.status == "waiting" }) { return .waiting }
         if subs.contains(where: { $0.status == "failed" }) { return .failed }
         if open && engine.busy { return .running }
-        switch engine.sessionStatus[s.id] {
+        // Live statuses carry only a session id, which every store reuses.
+        switch shell.dbPath(for: folder) == shell.currentDB ? engine.sessionStatus[s.id] : nil {
         case "running": return .running
         case "failed": return .failed
         default: break

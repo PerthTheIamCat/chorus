@@ -38,6 +38,13 @@ pub enum HandoffReason {
 }
 
 impl HandoffReason {
+    /// Did a person start this switch, and so is there to read the echo-back
+    /// before work goes on? The rest happen in the middle of a turn: an agent
+    /// that stops to ask "shall I start?" leaves the request undone.
+    fn person_is_waiting(self) -> bool {
+        matches!(self, Self::UserRequested | Self::Manual)
+    }
+
     /// Classify an agent failure message: `Some` when it's the kind of
     /// transient, agent-specific failure a relay chain should route around
     /// (rate limit, quota, context window), `None` when it's a real error
@@ -411,10 +418,15 @@ impl Brief {
         push_bullets(&mut s, &self.done, "(nothing recorded)");
 
         s.push_str("\n## pending\n");
+        let confirm = self.handoff.reason.person_is_waiting();
         push_bullets(
             &mut s,
             &self.pending,
-            "(nothing recorded — ask before proceeding)",
+            if confirm {
+                "(nothing recorded — ask before proceeding)"
+            } else {
+                "(nothing recorded — the goal above is the request)"
+            },
         );
 
         s.push_str("\n## constraints\n");
@@ -442,12 +454,17 @@ impl Brief {
         }
 
         s.push_str(&format!(
-            "\n## verify\nYou are {to}, taking over from {from} ({why}). Before you touch \
-             anything, reply with three lines: (1) the goal in your own words, (2) your \
-             first step, (3) anything unclear.\n",
+            "\n## verify\nYou are {to}, taking over from {from} ({why}). {next}\n",
             to = self.handoff.to,
             from = self.handoff.from,
             why = self.handoff.reason.as_phrase(),
+            next = if confirm {
+                "Before you touch anything, reply with three lines: (1) the goal in your own \
+                 words, (2) your first step, (3) anything unclear."
+            } else {
+                "The switch was automatic and the user is waiting for the result: check what \
+                 is already done, then finish the request now, without asking whether to start."
+            },
         ));
         s
     }

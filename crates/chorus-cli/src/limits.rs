@@ -55,8 +55,16 @@ pub struct Hit {
     pub resets: Option<String>,
 }
 
+/// `~/.chorus`, or `CHORUS_STATE_DIR`. Tests set the latter: a mock's "429"
+/// written to the real file marks the person's own login as limited.
+fn state_dir() -> Option<PathBuf> {
+    std::env::var_os("CHORUS_STATE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".chorus")))
+}
+
 fn store_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".chorus/limits.json"))
+    state_dir().map(|d| d.join("limits.json"))
 }
 
 pub fn hits() -> BTreeMap<String, Hit> {
@@ -120,7 +128,7 @@ pub fn clear(agent: &str) {
 const AUTH_FAILURE_TTL_MS: i64 = 30 * 60 * 1000;
 
 fn auth_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".chorus/auth-failed.json"))
+    state_dir().map(|d| d.join("auth-failed.json"))
 }
 
 /// "claude-opus" and "claude" are the same login; so are the codex names.
@@ -190,7 +198,7 @@ pub struct UnclassifiedFailure {
 }
 
 fn unclassified_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".chorus/unclassified-failures.jsonl"))
+    state_dir().map(|d| d.join("unclassified-failures.jsonl"))
 }
 
 /// Remember a failure `HandoffReason::from_failure` returned `None` for.

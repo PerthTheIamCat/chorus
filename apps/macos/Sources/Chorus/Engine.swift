@@ -206,7 +206,11 @@ final class Engine: ObservableObject {
 
     private var handle: Handle?
     /// Ledger of the open session, for the background learn pass (`LearnIdle`).
-    private var learnDB = ""
+    /// The open store. Session ids restart at 1 in every store, so live
+    /// badges from the previous one must not land on this one's rows.
+    private var learnDB = "" {
+        didSet { if learnDB != oldValue { sessionStatus = [:] } }
+    }
     private let queue = DispatchQueue(label: "chorus.engine")
     /// The read-only twin of `handle` (`chorus_reader_open`). Used only on
     /// `readQueue`, never on `queue`: SQLite WAL lets it read while a turn on
@@ -217,7 +221,7 @@ final class Engine: ObservableObject {
     /// Highest real ledger seq on screen; the delta pull starts after it.
     private var lastSeq: Int64 = 0
     /// `running` | `idle` | `failed` per session id, from `status` pushes —
-    /// every session, not only the open one (sidebar badges).
+    /// every session in the open store, not only the open one (sidebar badges).
     @Published private(set) var sessionStatus: [Int64: String] = [:]
     /// For FFI calls that take no engine handle (agent/session/skill lists).
     /// They used to sit on `queue` behind a running turn, so the sidebar and
@@ -285,6 +289,7 @@ final class Engine: ObservableObject {
             return
         }
         close()
+        if d.db != learnDB { sessionStatus = [:] }
         live = LiveTurn()
         lastThoughts = ""
         contextUsed = nil
@@ -443,6 +448,7 @@ final class Engine: ObservableObject {
         sessionTokensIn = 0
         sessionTokensOut = 0
         checklist = []
+        setWorkingDiff("", hunks: [])
         if let oldReader = reader {
             reader = nil
             readQueue.async { chorus_reader_free(oldReader.raw) }
@@ -2071,7 +2077,6 @@ final class Engine: ObservableObject {
     @Published var sessionsByDB: [String: [SessionSummary]] = [:]
     /// Subagents per project database and per parent session.
     @Published var subagentsByDB: [String: [SubagentInfo]] = [:]
-    @Published var subagentsByParent: [Int64: [SubagentInfo]] = [:]
     /// Live task checklist from chorus_task_update for the current session.
     @Published var checklist: [ChecklistItem] = []
 
@@ -2306,26 +2311,15 @@ final class Engine: ObservableObject {
         }
     }
 
-    /// Load subagents for a project or parent session.
-    func loadSubagents(db: String, parentSess: Int64 = 0) {
+    /// Load every subagent in a project's store.
+    func loadSubagents(db: String) {
         ioQueue.async { [weak self] in
-            let json = db.withCString { Self.string(from: chorus_list_subagents($0, parentSess)) }
+            let json = db.withCString { Self.string(from: chorus_list_subagents($0, 0)) }
             let r = Self.decode(SubagentsResult.self, json)
             DispatchQueue.main.async {
                 guard let self else { return }
                 let list = r?.subagents ?? []
                 self.subagentsByDB[db] = list
-                for sub in list {
-                    if let p = sub.parent_sess {
-                        var existing = self.subagentsByParent[p] ?? []
-                        if let idx = existing.firstIndex(where: { $0.id == sub.id }) {
-                            existing[idx] = sub
-                        } else {
-                            existing.append(sub)
-                        }
-                        self.subagentsByParent[p] = existing
-                    }
-                }
             }
         }
     }

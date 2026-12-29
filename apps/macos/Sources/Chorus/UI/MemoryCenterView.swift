@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MemoryCenterView: View {
     @EnvironmentObject private var engine: Engine
+    @EnvironmentObject private var shell: ShellModel
     @Environment(\.dismiss) private var dismiss
     @State private var global = false
     @State private var archived = false
@@ -13,6 +14,11 @@ struct MemoryCenterView: View {
     @State private var loading = false
     @State private var failure: String?
     @State private var notice: String?
+
+    /// The import chat's own folder is not a project anyone keeps memory for.
+    private var hasProject: Bool {
+        engine.sessionID >= 0 && shell.workspace != ProjectStore.memoryChatFolder
+    }
 
     private var filtered: [MemoryEntry] {
         entries.filter { $0.archived == archived && (query.isEmpty || $0.text.localizedCaseInsensitiveContains(query)) }
@@ -29,15 +35,15 @@ struct MemoryCenterView: View {
                 Button("นำเข้าจาก AI", systemImage: "square.and.arrow.down") { importing = true }
                     .buttonStyle(.borderedProminent)
             }
-            Picker("ขอบเขต", selection: $global) {
-                if engine.sessionID >= 0 {
+            if hasProject {
+                Picker("ขอบเขต", selection: $global) {
                     Text(engine.memoryScope ?? "โฟลเดอร์นี้").tag(false)
+                    Text("ทุกโปรเจกต์").tag(true)
                 }
-                Text("ทุกโปรเจกต์").tag(true)
+                .pickerStyle(.segmented).labelsHidden()
             }
-            .pickerStyle(.segmented).labelsHidden()
             Text(global
-                ? "Chorus จะเลือกได้ถึง 6 ข้อต่อครั้งให้ AI ทุกค่ายในทุกโปรเจกต์บน Mac เครื่องนี้"
+                ? "ทุกโปรเจกต์ · Chorus จะเลือกได้ถึง 6 ข้อต่อครั้งให้ AI ทุกค่ายบน Mac เครื่องนี้"
                 : "ใช้เฉพาะที่นี่ · ส่งให้ AI ทุกค่ายที่คุยในโปรเจกต์นี้")
                 .font(.callout).foregroundStyle(.secondary)
             HStack {
@@ -57,7 +63,7 @@ struct MemoryCenterView: View {
                     Text(notice)
                     Spacer()
                     if !undoBatch.isEmpty {
-                        Button("ย้อนการนำเข้า") { run(MemoryAction(action: .archive, entries: undoBatch)) }
+                        Button("เลิกบันทึก") { run(MemoryAction(action: .archive, entries: undoBatch)) }
                     }
                 }
             }
@@ -65,6 +71,7 @@ struct MemoryCenterView: View {
                 ContentUnavailableView(query.isEmpty ? (archived ? "คลังว่าง" : "ยังไม่มีความจำ") : "ไม่พบความจำ",
                                        systemImage: archived ? "archivebox" : "brain",
                                        description: Text(archived ? "ข้อความก่อนแก้ไขและรายการที่เก็บจะอยู่ที่นี่" : "เพิ่มข้อความสั้น ๆ หรือนำเข้าจาก AI แล้วตรวจทานก่อนบันทึก"))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(filtered) { entry in
                     HStack(spacing: 12) {
@@ -93,7 +100,7 @@ struct MemoryCenterView: View {
         .disabled(loading)
         .interactiveDismissDisabled(loading)
         .onAppear {
-            if engine.sessionID < 0 { global = true }
+            if !hasProject { global = true }
             else { run(MemoryAction(action: .list)) }
         }
         .onChange(of: global) {
