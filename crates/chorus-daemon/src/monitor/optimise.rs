@@ -79,14 +79,14 @@ fn ws_path(w: &str) -> R<PathBuf> {
     let p = Path::new(w)
         .canonicalize()
         .map_err(|e| format!("{w}: {e}"))?;
-    if !p.join(".chorus").is_dir() {
+    if !p.join(".chorus").is_dir() && !chorus_core::project_data::data_dir(&p).is_dir() {
         return Err(format!("{w}: ไม่ใช่ workspace ของ Chorus"));
     }
     Ok(p)
 }
 
 fn store_db(ws: &Path) -> PathBuf {
-    ws.join(".chorus/store.db")
+    chorus_core::project_data::store_path(ws)
 }
 
 fn store_size(ws: &Path) -> u64 {
@@ -278,10 +278,10 @@ pub fn apply(a: &Action) -> R<Applied> {
         }
         Action::PackCheckpoints { workspace } => {
             let ws = ws_path(workspace)?;
-            let before = du1(&ws.join(".chorus/ckpt"));
+            let before = du1(&chorus_core::project_data::ckpt_dir(&ws));
             ckpt::git(&ws, &["repack", "-a", "-d", "-q"])?;
             ckpt::git(&ws, &["prune-packed", "-q"])?;
-            let freed = before.saturating_sub(du1(&ws.join(".chorus/ckpt")));
+            let freed = before.saturating_sub(du1(&chorus_core::project_data::ckpt_dir(&ws)));
             Ok(Applied {
                 freed_bytes: freed,
                 message: format!("pack แล้ว · คืน {}", human(freed)),
@@ -293,10 +293,10 @@ pub fn apply(a: &Action) -> R<Applied> {
             protect,
         } => {
             let ws = ws_path(workspace)?;
-            let before = du1(&ws.join(".chorus/ckpt"));
+            let before = du1(&chorus_core::project_data::ckpt_dir(&ws));
             let plan = ckpt::plan(&ws, *days, protect)?;
             let dropped = ckpt::apply(&ws, &plan)?;
-            let freed = before.saturating_sub(du1(&ws.join(".chorus/ckpt")));
+            let freed = before.saturating_sub(du1(&chorus_core::project_data::ckpt_dir(&ws)));
             Ok(Applied {
                 freed_bytes: freed,
                 message: format!(
@@ -664,7 +664,7 @@ pub(crate) mod ckpt {
     }
 
     fn git_in(ws: &Path, args: &[&str], stdin: Option<&str>) -> R<String> {
-        let git_dir = ws.join(".chorus/ckpt");
+        let git_dir = chorus_core::project_data::ckpt_dir(ws);
         if !git_dir.join("HEAD").exists() {
             return Err("ยังไม่มี checkpoint ใน workspace นี้".into());
         }
@@ -718,7 +718,7 @@ pub(crate) mod ckpt {
     /// Shas `review_base` points at, when the column exists (schema v7).
     fn review_bases(ws: &Path) -> Vec<String> {
         let Ok(c) = rusqlite::Connection::open_with_flags(
-            ws.join(".chorus/store.db"),
+            chorus_core::project_data::store_path(ws),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         ) else {
             return Vec::new();
@@ -738,7 +738,7 @@ pub(crate) mod ckpt {
     /// `checkpoint_turn` rows `(sha, created_ms)`, when the table exists.
     fn turn_rows(ws: &Path) -> Vec<(String, i64)> {
         let Ok(c) = rusqlite::Connection::open_with_flags(
-            ws.join(".chorus/store.db"),
+            chorus_core::project_data::store_path(ws),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         ) else {
             return Vec::new();
@@ -897,7 +897,7 @@ pub(crate) mod ckpt {
         if plan.drop.is_empty() {
             return Ok(0);
         }
-        let git_dir = ws.join(".chorus/ckpt");
+        let git_dir = chorus_core::project_data::ckpt_dir(ws);
         // 1. Pin every tip. Stale pins from an earlier prune are replaced.
         let old = git(
             ws,
@@ -930,7 +930,7 @@ pub(crate) mod ckpt {
         git(ws, &["gc", "--prune=now", "--quiet"])?;
         // 4. Rows pointing at commits that no longer exist.
         let mut n = 0;
-        if let Ok(c) = rusqlite::Connection::open(ws.join(".chorus/store.db")) {
+        if let Ok(c) = rusqlite::Connection::open(chorus_core::project_data::store_path(ws)) {
             let _ = c.busy_timeout(std::time::Duration::from_secs(3));
             let has = c
                 .prepare(
@@ -957,7 +957,7 @@ mod tests {
     fn sh(dir: &Path, args: &[&str], date: Option<&str>) -> String {
         let mut c = Command::new("git");
         c.arg("--git-dir")
-            .arg(dir.join(".chorus/ckpt"))
+            .arg(chorus_core::project_data::ckpt_dir(dir))
             .arg("--work-tree")
             .arg(dir)
             .args(args)
@@ -1017,7 +1017,7 @@ mod tests {
         let exists = |sha: &str| {
             Command::new("git")
                 .arg("--git-dir")
-                .arg(ws.join(".chorus/ckpt"))
+                .arg(chorus_core::project_data::ckpt_dir(&ws))
                 .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
                 .status()
                 .unwrap()
@@ -1135,7 +1135,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let ws = d.path();
         std::fs::create_dir_all(ws.join(".chorus")).unwrap();
-        let store = chorus_core::store::Store::open(&ws.join(".chorus/store.db")).unwrap();
+        let store = chorus_core::store::Store::open(&chorus_core::project_data::store_path(ws)).unwrap();
         let id = chorus_core::blob::put(store.conn(), b"orphan blob bytes").unwrap();
         store
             .conn()

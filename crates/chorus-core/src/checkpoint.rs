@@ -209,7 +209,7 @@ impl Checkpoint {
     /// Like [`open`], plus `true` when the repo was created by this call.
     pub fn open_reporting(cwd: &Path) -> Result<(Self, bool)> {
         let work_tree = cwd.canonicalize().map_err(ChorusError::Io)?;
-        let git_dir = work_tree.join(".chorus").join("ckpt");
+        let git_dir = crate::project_data::ckpt_dir(&work_tree);
         let this = Self { work_tree, git_dir };
 
         let fresh = !this.git_dir.join("HEAD").exists();
@@ -244,6 +244,17 @@ impl Checkpoint {
             .git(&["commit", "--quiet", "--allow-empty-message", "-m", message])
             .is_ok();
         let _ = committed;
+        let head = self.head()?;
+        if !head.is_empty() {
+            return Ok(head);
+        }
+        // An empty folder has nothing to commit, and a snapshot with no sha
+        // is one `restore` cannot go back to ("git reset ''"). Record the
+        // empty tree as a real commit instead. (Until projected agent files
+        // stopped being written into the workspace, AGENTS.md hid this.)
+        self.git(&[
+            "commit", "--quiet", "--allow-empty", "--allow-empty-message", "-m", message,
+        ])?;
         self.head()
     }
 

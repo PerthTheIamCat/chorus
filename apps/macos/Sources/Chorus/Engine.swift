@@ -297,6 +297,7 @@ final class Engine: ObservableObject {
     /// stays and the error shows, so the send can be retried.
     func commitDraft(title: String = "session", then: @escaping () -> Void) {
         guard let d = draft else { return }
+        learnDB = d.db
         loadSubagents(db: d.db)
         swap(onReady: then) { title.withCString { chorus_draft_commit(d.id, $0) } }
     }
@@ -2066,6 +2067,16 @@ final class Engine: ObservableObject {
         }
     }
 
+    /// Start `agent`'s bridge ahead of the turn (see `chorus_prewarm`).
+    func prewarm(agent: String, askFirst: Bool) {
+        guard let h = handle else { return }
+        queue.async {
+            agent.withCString { a in
+                _ = Self.string(from: chorus_prewarm(h.raw, a, askFirst ? 1 : 0))
+            }
+        }
+    }
+
     /// Which agents can actually run here. Cheap enough to call on every
     /// appearance and after the user comes back from logging in.
     struct SkillInfo: Codable, Identifiable, Hashable {
@@ -3436,6 +3447,23 @@ final class Engine: ObservableObject {
         guard let p else { return "" }
         defer { chorus_string_free(p) }
         return String(cString: p)
+    }
+
+    nonisolated private static let storePathLock = NSLock()
+    nonisolated(unsafe) private static var storePaths: [String: String] = [:]
+
+    /// The project's ledger path. It lives outside the project
+    /// (`~/Library/Application Support/Chorus/projects/…`) and Rust decides where — and moves an old
+    /// `<folder>/.chorus/store.db` there the first time it is asked.
+    nonisolated static func storePath(for folder: String) -> String {
+        storePathLock.lock(); defer { storePathLock.unlock() }
+        if let p = storePaths[folder] { return p }
+        struct R: Decodable { let ok: Bool; let path: String? }
+        let json = folder.withCString { string(from: chorus_project_store_path($0)) }
+        let p = decode(R.self, json)?.path
+            ?? (folder as NSString).appendingPathComponent(".chorus/store.db")
+        storePaths[folder] = p
+        return p
     }
 
     nonisolated private static func decode<T: Decodable>(_ type: T.Type, _ json: String) -> T? {

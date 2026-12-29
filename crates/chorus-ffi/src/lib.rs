@@ -2779,6 +2779,54 @@ pub unsafe extern "C" fn chorus_set_model(
     }
 }
 
+/// Start `agent`'s bridge in the background so the next turn skips npx,
+/// `initialize` and `session/new`. `ask_first` != 0 warms the "ถามก่อน"
+/// mode/sandbox, 0 the "ให้ทำเลย" one. Cheap and best-effort: call it when a
+/// session opens, the model picker changes, or the user starts typing.
+///
+/// # Safety
+/// `agent` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_prewarm(
+    e: *mut ChorusEngine,
+    agent: *const c_char,
+    ask_first: i32,
+) -> *mut c_char {
+    let Some(engine) = e.as_mut() else {
+        return err("null engine");
+    };
+    let Some(agent) = borrow(agent) else {
+        return err("agent must be valid UTF-8");
+    };
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        engine.session.prewarm(agent, ask_first != 0);
+    }));
+    match r {
+        Ok(()) => out(serde_json::json!({ "ok": true }).to_string()),
+        Err(_) => err("panic in prewarm"),
+    }
+}
+
+/// Where the ledger for project `folder` lives (`…/Application Support/Chorus/projects/…`),
+/// moving an old `<folder>/.chorus/store.db` there on first call. Returns
+/// `{"ok":true,"path":"…"}`.
+///
+/// # Safety
+/// `folder` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_project_store_path(folder: *const c_char) -> *mut c_char {
+    let Some(folder) = borrow(folder) else {
+        return err("folder must be valid UTF-8");
+    };
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        chorus_core::project_data::store_path(std::path::Path::new(folder))
+    }));
+    match r {
+        Ok(p) => out(serde_json::json!({ "ok": true, "path": p.to_string_lossy() }).to_string()),
+        Err(_) => err("panic in project_store_path"),
+    }
+}
+
 /// Presets chosen this run, by session id. The Swift shell opens a fresh
 /// engine handle on every session switch, so the choice has to outlive the
 /// handle; it does not outlive the process (no schema for it yet).
@@ -3486,7 +3534,7 @@ fn open_router_store(db_path: Option<&str>) -> std::result::Result<chorus_core::
         if path.is_file() || path.extension().is_some_and(|ext| ext == "db") {
             path
         } else {
-            path.join(".chorus/store.db")
+            chorus_core::project_data::store_path(&path)
         }
     } else {
         std::env::var_os("HOME")
@@ -3639,13 +3687,22 @@ pub unsafe extern "C" fn chorus_learn_state_json(db_path: *const c_char, cwd: *c
 /// one local-model call when notes are enabled.
 /// JSON: `{"ok":true,"outcome_turns":N,"new_drafts":["…"],"notes":"…","hit_budget":false}`
 ///
+/// `cwd` may be null: the project is then the one the ledger belongs to
+/// (`project_data::workspace_of`).
+///
 /// # Safety
 /// `db_path` and `cwd` must each be null or point to a NUL-terminated string.
 /// The returned string must be freed with `chorus_string_free`.
 #[no_mangle]
 pub unsafe extern "C" fn chorus_learn_idle_json(db_path: *const c_char, cwd: *const c_char) -> *mut c_char {
-    let (Some(db), Some(cwd)) = (borrow(db_path), borrow(cwd)) else {
-        return err("db_path and cwd are required");
+    let Some(db) = borrow(db_path) else {
+        return err("db_path is required");
+    };
+    let Some(cwd) = borrow(cwd)
+        .map(PathBuf::from)
+        .or_else(|| chorus_core::project_data::workspace_of(Path::new(db)))
+    else {
+        return err("cannot tell which project this ledger belongs to");
     };
     match catch_unwind(AssertUnwindSafe(|| -> std::result::Result<String, String> {
         let settings = chorus_core::learn::settings_path()
@@ -3657,7 +3714,7 @@ pub unsafe extern "C" fn chorus_learn_idle_json(db_path: *const c_char, cwd: *co
             ledger.conn(),
             router.conn(),
             db,
-            Path::new(cwd),
+            &cwd,
             &settings,
             std::time::Duration::from_secs(3),
         );

@@ -156,7 +156,7 @@ struct SidebarView: View {
         .padding(.top, 4)
 
         if open {
-            if engine.draft.map({ p.folders.contains(draftFolder($0)) }) == true {
+            if hasDraft(p) {
                 Button {} label: {
                     HStack(spacing: 10) {
                         Image(systemName: "square.and.pencil").font(.system(size: 11)).foregroundStyle(Palette.text3).frame(width: 14)
@@ -174,7 +174,7 @@ struct SidebarView: View {
                     subagentRow(sub, folder: r.folder)
                 }
             }
-            if rows.isEmpty && engine.draft.map({ p.folders.contains(draftFolder($0)) }) != true {
+            if rows.isEmpty && !hasDraft(p) {
                 Text(shell.query.isEmpty ? "ยังไม่มี session" : "ไม่เจอที่ค้น")
                     .font(Typo.caption).foregroundStyle(Palette.text3)
                     .padding(.leading, 38).padding(.vertical, 4)
@@ -334,8 +334,10 @@ struct SidebarView: View {
         }
     }
 
-    private func draftFolder(_ d: Engine.DraftInfo) -> String {
-        ((d.db as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+    /// Matched by ledger: where the file sits does not name its project.
+    private func hasDraft(_ p: ChorusProject) -> Bool {
+        guard let d = engine.draft else { return false }
+        return p.folders.contains { shell.dbPath(for: $0) == d.db }
     }
 
     private func status(of s: Engine.SessionSummary, folder: String) -> SessionStatus {

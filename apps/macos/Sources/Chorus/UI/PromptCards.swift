@@ -15,8 +15,45 @@ struct PromptStack: View {
             if let q = engine.pendingQuestion { QuestionCard(question: q) }
             if let v = engine.pendingVariants { VariantsCard(offer: v) }
             if let agents = engine.pendingPlanAgents, !engine.busy { PlanCard(agents: agents) }
+            if !engine.busy, engine.pendingAsk == nil, engine.pendingQuestion == nil,
+               !engine.diffFiles.isEmpty {
+                ChangesBar()
+            }
         }
         .padding(.leading, Gutter.text)
+    }
+}
+
+/// What the session changed, with the way to ship it, at the end of the
+/// thread where the person is already looking — not behind a menu.
+private struct ChangesBar: View {
+    @EnvironmentObject private var engine: Engine
+    @EnvironmentObject private var shell: ShellModel
+
+    var body: some View {
+        let files = engine.diffFiles
+        let shown = files.prefix(3).map { ($0 as NSString).lastPathComponent }.joined(separator: " · ")
+        let more = files.count > 3 ? " +\(files.count - 3)" : ""
+        HStack(spacing: 10) {
+            Image(systemName: "doc.badge.ellipsis").foregroundStyle(Palette.text2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("เซสชันนี้แก้ \(files.count) ไฟล์").font(Typo.small)
+                Text(shown + more).font(Typo.caption).foregroundStyle(Palette.text3).lineLimit(1)
+            }
+            Spacer()
+            Button("ดู diff") {
+                shell.workbenchTab = .changes
+                shell.stage = .workbench
+            }
+            .buttonStyle(SecondaryButtonStyle())
+            Button { shell.showShip = true } label: {
+                HStack(spacing: 6) { Image(systemName: "arrow.triangle.branch"); Text("Commit & PR") }
+            }
+            .buttonStyle(PrimaryButtonStyle())
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.line))
     }
 }
 

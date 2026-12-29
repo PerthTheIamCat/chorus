@@ -532,10 +532,15 @@ impl Agent {
             command.process_group(0);
         }
         let mut child = command.spawn().with_context(|| format!("spawn {cmd:?}"))?;
-        if scope::current().is_some() {
-            scope::note_spawn(child.id());
-        } else {
-            ACTIVE_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
+        // A pre-warmed bridge belongs to no turn yet: pointing the Stop button
+        // at it would kill the idle spare instead of the turn that is running.
+        // `adopt` files it when a turn takes it.
+        if !WARMING.with(|w| w.get()) {
+            if scope::current().is_some() {
+                scope::note_spawn(child.id());
+            } else {
+                ACTIVE_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
+            }
         }
         registry::register(child.id(), registry::label_for(cmd), true);
 
@@ -768,6 +773,29 @@ impl Agent {
             }
         }
         s
+    }
+}
+
+thread_local! {
+    /// Set on the thread that pre-warms a spare bridge (see `codex::warm`).
+    pub(crate) static WARMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Agent {
+    /// File a pre-warmed process under the turn that just took it, exactly as
+    /// `spawn_env` would have if the turn had spawned it itself.
+    pub(crate) fn adopt(&self) {
+        let pid = self.child.id();
+        if scope::current().is_some() {
+            scope::note_spawn(pid);
+        } else {
+            ACTIVE_PID.store(pid, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Still running? A spare that died while idle must not be handed out.
+    pub(crate) fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 }
 

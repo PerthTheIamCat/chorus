@@ -109,7 +109,7 @@ pub fn du1(path: &Path) -> u64 {
 }
 
 fn store_files(ws: &Path) -> [PathBuf; 3] {
-    let db = ws.join(".chorus/store.db");
+    let db = chorus_core::project_data::store_path(ws);
     [
         db.clone(),
         PathBuf::from(format!("{}-wal", db.display())),
@@ -159,12 +159,12 @@ pub fn store_tables(db: &Path) -> (Vec<TableSize>, u64) {
 /// Per-project usage of one workspace folder.
 pub fn project_usage(ws: &Path, seen: &mut HashSet<(u64, u64)>) -> ProjectUsage {
     let ledger: u64 = store_files(ws).iter().map(|p| du(p, seen)).sum();
-    let checkpoints = du(&ws.join(".chorus/ckpt"), seen);
+    let checkpoints = du(&chorus_core::project_data::ckpt_dir(ws), seen);
     let worktrees = du(&ws.join(".chorus/worktrees"), seen);
     // The rest of `.chorus/` (skills, agents, mcp.json …). `du` skips what
     // `seen` already counted, so this is only the remainder.
     let other = du(&ws.join(".chorus"), seen);
-    let (tables, freelist_bytes) = store_tables(&ws.join(".chorus/store.db"));
+    let (tables, freelist_bytes) = store_tables(&chorus_core::project_data::store_path(ws));
     ProjectUsage {
         path: ws.display().to_string(),
         ledger,
@@ -187,7 +187,9 @@ pub fn report(workspaces: &[String]) -> DiskReport {
         let p = Path::new(w)
             .canonicalize()
             .unwrap_or_else(|_| PathBuf::from(w));
-        if !uniq.contains(&p) && p.join(".chorus").exists() {
+        if !uniq.contains(&p)
+            && (p.join(".chorus").exists() || chorus_core::project_data::data_dir(&p).exists())
+        {
             uniq.push(p);
         }
     }
@@ -234,12 +236,12 @@ mod tests {
     fn categories_split_a_workspace() {
         let d = tempfile::tempdir().unwrap();
         let ws = d.path();
-        std::fs::create_dir_all(ws.join(".chorus/ckpt")).unwrap();
+        std::fs::create_dir_all(chorus_core::project_data::ckpt_dir(ws)).unwrap();
         std::fs::create_dir_all(ws.join(".chorus/worktrees/x")).unwrap();
         std::fs::write(ws.join(".chorus/ckpt/obj"), vec![1u8; 32 * 1024]).unwrap();
         std::fs::write(ws.join(".chorus/worktrees/x/f"), vec![1u8; 48 * 1024]).unwrap();
         {
-            let c = rusqlite::Connection::open(ws.join(".chorus/store.db")).unwrap();
+            let c = rusqlite::Connection::open(chorus_core::project_data::store_path(ws)).unwrap();
             c.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (zeroblob(20000));")
                 .unwrap();
         }

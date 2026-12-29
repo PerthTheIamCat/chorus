@@ -256,7 +256,7 @@ struct Decided {
 }
 
 fn drafts_root(cwd: &Path) -> PathBuf {
-    cwd.join(DRAFTS_DIR)
+    crate::project_data::drafts_dir(cwd)
 }
 
 fn load_decided(cwd: &Path) -> Decided {

@@ -519,39 +519,44 @@ fn a_real_error_is_not_routed_around() {
 }
 
 #[test]
-fn memory_is_projected_into_the_agent_file_but_a_hand_edit_is_left_alone() {
+fn no_agent_files_are_written_into_the_workspace_and_old_ones_are_taken_back() {
     let tmp = std::env::temp_dir().join(format!("chorus-proj-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     let db = tmp.join("store.db");
-    let _ = std::fs::remove_file(&db);
+
+    // One file an older Chorus projected and nobody touched since, one the
+    // person wrote themselves.
+    let ours = chorus_core::projector::render(
+        chorus_core::projector::AgentFile::Claude,
+        &chorus_core::projector::Projection {
+            project: String::new(),
+            facts: "- old fact".into(),
+            task_state: String::new(),
+            skills: String::new(),
+        },
+    );
+    std::fs::write(tmp.join("CLAUDE.md"), &ours).unwrap();
+    std::fs::write(tmp.join("AGENTS.md"), "# my own notes, hands off\n").unwrap();
 
     let mut s = Session::create(&db, &tmp, "proj")
         .unwrap()
         .with_bridge(mock_bridge());
-
-    // Seed a project-scope fact, then run a codex turn.
     chorus_core::memory::add(
         chorus_core::store::Store::open(&db).unwrap().conn(),
         1,
         "ใช้ pnpm ไม่ใช่ npm",
     )
     .unwrap();
-
     s.run_turn("codex", "openai", "hello", Policy::AllowAll)
         .unwrap();
 
-    let agents_md = std::fs::read_to_string(tmp.join("AGENTS.md")).expect("AGENTS.md projected");
-    assert!(agents_md.starts_with("<!-- chorus:generated b3:"));
-    assert!(agents_md.contains("ใช้ pnpm ไม่ใช่ npm"));
-
-    // The user takes it over.
-    std::fs::write(tmp.join("AGENTS.md"), "# my own notes, hands off\n").unwrap();
-    s.run_turn("codex", "openai", "again", Policy::AllowAll)
-        .unwrap();
+    assert!(!tmp.join("CLAUDE.md").exists(), "Chorus's own projected file was left in the repo");
+    assert!(!tmp.join("GEMINI.md").exists());
     assert_eq!(
         std::fs::read_to_string(tmp.join("AGENTS.md")).unwrap(),
         "# my own notes, hands off\n",
-        "a foreign file must not be overwritten"
+        "a foreign file must not be touched"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

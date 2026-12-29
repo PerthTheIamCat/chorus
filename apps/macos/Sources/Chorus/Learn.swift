@@ -65,7 +65,7 @@ final class LearnModel: ObservableObject {
     private let queue = DispatchQueue(label: "chorus.learn", qos: .utility)
 
     nonisolated static func db(for workspace: String) -> String {
-        (workspace as NSString).appendingPathComponent(".chorus/store.db")
+        Engine.storePath(for: workspace)
     }
 
     nonisolated private static func string(from p: UnsafeMutablePointer<CChar>?) -> String {
@@ -167,9 +167,8 @@ enum LearnIdle {
         guard !db.isEmpty else { return }
         if let last = lastRun[db], Date().timeIntervalSince(last) < every { return }
         lastRun[db] = Date()
-        let cwd = ((db as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
         queue.async {
-            let p = db.withCString { d in cwd.withCString { c in chorus_learn_idle_json(d, c) } }
+            let p = db.withCString { chorus_learn_idle_json($0, nil) }  // Rust finds the project
             if let p { chorus_string_free(p) }
         }
     }

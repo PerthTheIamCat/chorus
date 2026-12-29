@@ -68,6 +68,7 @@ struct RootView: View {
         }
         .sheet(isPresented: $shell.showHandoff) { HandoffSheet() }
         .sheet(isPresented: $shell.showSearch) { SearchSheet() }
+        .sheet(isPresented: $shell.showShip) { ShipSheet() }
         .sheet(isPresented: $shell.confirmCompare) { CompareConfirmSheet() }
         .sheet(isPresented: Binding(get: { shell.compareOutput != nil }, set: { if !$0 { shell.compareOutput = nil } })) {
             CompareSheet(json: shell.compareOutput ?? "")

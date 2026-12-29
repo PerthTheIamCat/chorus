@@ -477,6 +477,14 @@ char *chorus_list_agents(void);
  * opens its session — without this a model picker only changes a label. */
 char *chorus_set_model(ChorusEngine *e, const char *agent, const char *model);
 
+/* Start an agent's bridge in the background so the next turn starts fast.
+ * ask_first != 0 = "ถามก่อน" mode, 0 = "ให้ทำเลย". Best-effort, returns {"ok":true}. */
+char *chorus_prewarm(ChorusEngine *e, const char *agent, int ask_first);
+
+/* Where the ledger for project `folder` lives (~/Library/Application Support/Chorus/projects/<name>-<hash>/store.db),
+ * moving an old <folder>/.chorus/store.db there on first call. {"ok":true,"path":"..."} */
+char *chorus_project_store_path(const char *folder);
+
 /* One agent's current runnability, by id ("claude" | "codex"). Same shape
  * as one entry of chorus_list_agents. */
 char *chorus_auth_status(const char *agent_id);
@@ -531,7 +539,8 @@ char *chorus_router_clear_learned_json(const char *db_path);
    notes?, notes_enabled}. */
 char *chorus_learn_state_json(const char *db_path, const char *cwd);
 /* Idle pass on its OWN connections — run it on a separate queue, never the
-   engine queue. JSON: {ok, outcome_turns, new_drafts:[…], notes, hit_budget}. */
+   engine queue. JSON: {ok, outcome_turns, new_drafts:[…], notes, hit_budget}.
+   cwd may be NULL: the project the ledger belongs to. */
 char *chorus_learn_idle_json(const char *db_path, const char *cwd);
 char *chorus_learn_set_autonomy(const char *mode);
 char *chorus_ask_policy_json(void);

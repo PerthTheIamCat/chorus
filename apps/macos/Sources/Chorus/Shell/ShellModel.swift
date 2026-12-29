@@ -112,18 +112,25 @@ final class ShellModel: ObservableObject {
     @Published var query = ""
     @Published var pendingDelete: Engine.SessionSummary?
     @Published var showSettings = false
+    @Published var showShip = false
 
     // The composer.
-    @Published var text = ""
+    @Published var text = "" {
+        // The first keystroke is the earliest moment we know a turn is
+        // coming: start the bridge now so the turn does not wait for npx.
+        didSet { if oldValue.isEmpty && !text.isEmpty { warmUp() } }
+    }
     @Published var hint: String?
     @Published private(set) var attachments: [DraftAttachment] = []
     @Published private(set) var importing = 0
     struct Queued { let send: PendingSend }
     @Published private(set) var queued: [Queued] = []
     @Published var model = ""
-    /// Auto route, Orchestra, or the model picked by hand.
+    /// Auto route, Orchestra, or the model picked by hand. Defaults to the
+    /// model picked by hand: what the picker shows is what runs, with no
+    /// router round trip before the first token.
     @Published var sessionMode: SessionMode = SessionMode(
-        rawValue: UserDefaults.standard.string(forKey: SettingsKey.defaultMode) ?? "auto") ?? .autoRoute
+        rawValue: UserDefaults.standard.string(forKey: SettingsKey.defaultMode) ?? "manual") ?? .manual
     @Published var routeStatus: RouteStatus?
     @Published var pendingRoute: PendingRoute?
     @Published var reviewModel = ""
@@ -196,7 +203,7 @@ final class ShellModel: ObservableObject {
     // MARK: paths
 
     func dbPath(for folder: String) -> String {
-        (folder as NSString).appendingPathComponent(".chorus/store.db")
+        Engine.storePath(for: folder)
     }
 
     var currentDB: String { dbPath(for: workspace) }
@@ -334,7 +341,14 @@ final class ShellModel: ObservableObject {
         let known = engine.agents.flatMap { $0.models.map(\.id) }
         guard !known.isEmpty else { return }
         if !known.contains(model) {
-            model = engine.agents.first(where: \.ready)?.defaultModel ?? engine.agents[0].defaultModel
+            // The model used last, if its agent can still answer; else the
+            // first ready agent's default.
+            let last = UserDefaults.standard.string(forKey: SettingsKey.lastModel) ?? ""
+            if known.contains(last), agent(for: last)?.ready == true {
+                model = last
+            } else {
+                model = engine.agents.first(where: \.ready)?.defaultModel ?? engine.agents[0].defaultModel
+            }
         }
         applyModel()
     }
@@ -342,6 +356,18 @@ final class ShellModel: ObservableObject {
     func applyModel() {
         guard let a = agent(for: model) else { return }
         engine.setModel(agent: a.id, model: model)
+        UserDefaults.standard.set(model, forKey: SettingsKey.lastModel)
+        warmUp()
+    }
+
+    /// Start the bridge the next turn will use, in the background. Plan and
+    /// Orchestra turns run with other modes, so they start cold as before.
+    func warmUp() {
+        guard mode != .plan, sessionMode != .orchestra,
+              engine.sessionID >= 0 || engine.draft != nil,
+              let a = agent(for: model), a.ready,
+              let name = chain(for: a.id).first else { return }
+        engine.prewarm(agent: name, askFirst: mode == .ask)
     }
 
     /// The person picked a model. Another provider's model prepares the
@@ -349,6 +375,8 @@ final class ShellModel: ObservableObject {
     /// provider's, or going back to whoever is working, cancels it.
     func choose(_ modelID: String) {
         sessionMode = .manual
+        // The Auto card describes a pick the person just overrode.
+        routeStatus = nil
         model = modelID
         applyModel()
         guard engine.sessionID >= 0, let last = engine.lastAnsweringAgent,
@@ -495,6 +523,7 @@ final class ShellModel: ObservableObject {
             model = target
             engine.setModel(agent: agentID, model: target)
         }
+        UserDefaults.standard.set(target, forKey: SettingsKey.lastModel)
         engine.liveAgent = agentID
         engine.consumeHandoffPrep(for: agentID)
         var names = chain(for: agentID)

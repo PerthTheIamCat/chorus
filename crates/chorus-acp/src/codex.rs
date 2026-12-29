@@ -269,6 +269,7 @@ impl PromptUsage {
 pub const STREAM_GAP_MS: u128 = 2_000;
 
 /// How to start the bridge.
+#[derive(Clone)]
 pub struct CodexConfig {
     pub command: Vec<String>,
     /// Written into `session/new`; empty is valid.
@@ -376,7 +377,19 @@ pub struct CodexAgent {
 
 impl CodexAgent {
     /// Start a fresh session: spawn → initialize → `session/new` → pin mode.
+    ///
+    /// Takes a pre-warmed spare (see [`warm`]) when one was started with
+    /// exactly this config; it is a session nobody has prompted yet, so the
+    /// ledger stays the only history either way.
     pub fn start(cwd: &Path, cfg: CodexConfig) -> Result<Self> {
+        if let Some(this) = warm::take(cwd, &cfg) {
+            this.agent.adopt();
+            return Ok(this);
+        }
+        Self::start_cold(cwd, cfg)
+    }
+
+    fn start_cold(cwd: &Path, cfg: CodexConfig) -> Result<Self> {
         let mut this = Self::spawn_and_init(cwd, &cfg)?;
         let new = this.agent.request(
             "session/new",
@@ -1829,5 +1842,152 @@ mod tool_output_tests {
         let big = format!("START{}END", "x".repeat(100_000));
         let out = cap_output(&big);
         assert!(out.len() < 33_000 && out.starts_with("START") && out.ends_with("END"));
+    }
+}
+
+/// Spare bridges, started ahead of the turn that will use them.
+///
+/// Spawning a bridge costs npx resolving the package, node booting, the
+/// `initialize` round trip and `session/new` (which for Claude starts the CLI
+/// underneath) — measured at several seconds before the first token. None of
+/// that depends on the prompt, so it can happen while the user types or while
+/// the previous turn answers.
+///
+/// A spare is keyed by everything that shaped it — command (so the sandbox
+/// profile), environment, MCP servers, mode, model, cwd — and is only handed
+/// to a turn whose config matches exactly. Anything else gets a cold start,
+/// which is what every turn did before this existed. Each spare is a fresh
+/// `session/new` that was never prompted: the ledger remains the only history
+/// (rule 2.2), the provider holds nothing from earlier turns.
+pub mod warm {
+    use super::{CodexAgent, CodexConfig};
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// An idle node process is not free; one spare per config, few configs.
+    const MAX_SPARES: usize = 2;
+    /// A spare unused this long is killed. Long enough to cover reading an
+    /// answer and typing the next message.
+    const IDLE: Duration = Duration::from_secs(10 * 60);
+
+    struct Spare {
+        key: u64,
+        born: Instant,
+        agent: Option<CodexAgent>,
+    }
+
+    static POOL: Mutex<Vec<Spare>> = Mutex::new(Vec::new());
+
+    fn enabled() -> bool {
+        !matches!(
+            std::env::var("CHORUS_BRIDGE_PREWARM").as_deref(),
+            Ok("off" | "0" | "false")
+        )
+    }
+
+    /// `None` when the config must never be shared: a transcript sink is tied
+    /// to the turn that asked for it.
+    fn key(cwd: &Path, cfg: &CodexConfig) -> Option<u64> {
+        if cfg.log.is_some() {
+            return None;
+        }
+        let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let mut h = DefaultHasher::new();
+        cwd.hash(&mut h);
+        cfg.command.hash(&mut h);
+        cfg.env.hash(&mut h);
+        cfg.mcp_servers.to_string().hash(&mut h);
+        cfg.mode.hash(&mut h);
+        cfg.model.hash(&mut h);
+        Some(h.finish())
+    }
+
+    /// Drop spares that are too old. Their `Drop` kills the process group.
+    fn evict(pool: &mut Vec<Spare>) {
+        pool.retain(|s| s.agent.is_none() || s.born.elapsed() < IDLE);
+    }
+
+    /// Start a spare for `cfg` in the background, unless one is already
+    /// there or being started. Never blocks and never fails the caller.
+    pub fn prewarm(cwd: &Path, cfg: &CodexConfig) {
+        if !enabled() {
+            return;
+        }
+        let Some(key) = key(cwd, cfg) else { return };
+        {
+            let Ok(mut pool) = POOL.lock() else { return };
+            evict(&mut pool);
+            if pool.iter().any(|s| s.key == key) {
+                return;
+            }
+            if pool.len() >= MAX_SPARES {
+                // Oldest ready spare goes; one still starting is left alone.
+                if let Some(i) = pool.iter().position(|s| s.agent.is_some()) {
+                    pool.remove(i);
+                } else {
+                    return;
+                }
+            }
+            // Placeholder: a second call for the same key while this one
+            // starts must not spawn a twin.
+            pool.push(Spare { key, born: Instant::now(), agent: None });
+        }
+        let cwd = cwd.to_path_buf();
+        let cfg = cfg.clone();
+        std::thread::spawn(move || {
+            crate::WARMING.with(|w| w.set(true));
+            let started = CodexAgent::start_cold(&cwd, cfg).ok();
+            let Ok(mut pool) = POOL.lock() else { return };
+            match (pool.iter_mut().find(|s| s.key == key && s.agent.is_none()), started) {
+                (Some(slot), Some(agent)) => {
+                    slot.agent = Some(agent);
+                    slot.born = Instant::now();
+                }
+                // Taken out (evicted, or a turn went cold) while starting:
+                // the process is dropped here, which kills it.
+                (None, _) => {}
+                (Some(_), None) => pool.retain(|s| !(s.key == key && s.agent.is_none())),
+            }
+            reap_later();
+        });
+    }
+
+    /// Hand out the spare for `cfg`, if one is ready and still alive.
+    pub(super) fn take(cwd: &Path, cfg: &CodexConfig) -> Option<CodexAgent> {
+        let key = key(cwd, cfg)?;
+        let mut pool = POOL.lock().ok()?;
+        evict(&mut pool);
+        let i = pool.iter().position(|s| s.key == key && s.agent.is_some())?;
+        let mut agent = pool.remove(i).agent?;
+        agent.agent.is_alive().then_some(agent)
+    }
+
+    /// Kill every spare (app quit, tests).
+    pub fn clear() {
+        if let Ok(mut pool) = POOL.lock() {
+            pool.clear();
+        }
+    }
+
+    /// One background sweep per idle period, so a spare nobody takes does not
+    /// outlive `IDLE` by much even when no turn runs.
+    fn reap_later() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        if RUNNING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(60));
+            let Ok(mut pool) = POOL.lock() else { break };
+            evict(&mut pool);
+            if pool.is_empty() {
+                RUNNING.store(false, Ordering::SeqCst);
+                break;
+            }
+        });
     }
 }

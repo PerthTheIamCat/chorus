@@ -314,6 +314,41 @@ fn acp_log() -> Option<chorus_acp::Log> {
     )))
 }
 
+/// `CHORUS_MEMORY_FILES=on` brings back the projected CLAUDE.md / AGENTS.md /
+/// GEMINI.md in the workspace. Off by default (see `Session::project_memory`).
+fn memory_files_enabled() -> bool {
+    matches!(
+        std::env::var("CHORUS_MEMORY_FILES").as_deref(),
+        Ok("on" | "1" | "true")
+    )
+}
+
+/// Does a user message state something to do, rather than only acknowledge?
+fn is_goal_text(body: &str) -> bool {
+    let t = body.trim();
+    if t == PLAN_APPROVED_PROMPT.trim() {
+        return false;
+    }
+    let low = t.to_lowercase();
+    let low = low.trim_end_matches(['.', '!', '?', ' ']);
+    const ACKS: &[&str] = &[
+        "ok", "okay", "yes", "y", "go", "continue", "go on", "next", "thanks", "thank you",
+        "ต่อ", "ทำต่อ", "ทำเลย", "เอาเลย", "ได้", "ได้เลย", "โอเค", "ตกลง", "ใช่", "ครับ", "ค่ะ",
+        "ขอบคุณ", "ลุย", "ตามนั้น",
+    ];
+    !(low.is_empty() || ACKS.contains(&low) || low.chars().count() <= 2)
+}
+
+/// See [`Session::bridge_launch`].
+struct BridgeLaunch {
+    cfg: CodexConfig,
+    free_hand: bool,
+    mode: String,
+    named: Vec<String>,
+    requested: secrets::Requested,
+    project_env: secrets::ProjectEnv,
+}
+
 /// Note, without stopping, that the agent would not confirm the restricted
 /// mode we asked for.
 ///
@@ -2230,15 +2265,38 @@ impl Session {
     fn first_turn_prompt(&self, user_text: &str) -> String {
         let prev = chorus_core::history::previous_sessions(self.store.conn(), self.sess, 3)
             .unwrap_or_default();
+        // What used to reach a first turn only through CLAUDE.md / AGENTS.md
+        // in the user's repo (see `project_memory`).
+        let mut head = String::new();
+        if !memory_files_enabled() {
+            let project = std::fs::read_to_string(self.cwd.join(".chorus/project.md"))
+                .unwrap_or_default();
+            if !project.trim().is_empty() {
+                head.push_str("project:\n");
+                head.push_str(project.trim());
+                head.push_str("\n\n");
+            }
+            let facts = memory::top(self.mem_store().conn(), 1, 24)
+                .map(|f| memory::render(&f))
+                .unwrap_or_default();
+            if !facts.trim().is_empty() {
+                head.push_str("memory:\n");
+                head.push_str(facts.trim());
+                head.push_str("\n\n");
+            }
+        }
         if prev.is_empty() {
-            return user_text.to_string();
+            if head.is_empty() {
+                return user_text.to_string();
+            }
+            return format!("{head}---\nNew instruction:\n{user_text}");
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         format!(
-            "{}\n---\nThe lines above are earlier sessions of this project, from the shared \
+            "{head}{}\n---\nThe lines above are earlier sessions of this project, from the shared \
              ledger. Search them with chorus_search_history if relevant.\n\nNew instruction:\n{user_text}",
             chorus_core::history::render_previous(&prev, now)
         )
@@ -2265,15 +2323,34 @@ impl Session {
         let events = ledger::history(c, self.sess, 400)?;
         let mut ts = TaskState::default();
 
-        for e in &events {
-            if e.kind == EventKind::Msg && e.actor == self.user {
-                ts.goal = clip(&ledger::body(c, e)?, 240);
-                break;
+        // The goal is what the person asked for *last*, not first: after
+        // "list the files" and then "now add a README", an agent taking over
+        // must be told about the README. A bare "ok" / "ต่อ" / plan approval
+        // is not a new goal, so it falls through to the message before it.
+        // The first message stays as one line of context when it differs.
+        let asks: Vec<String> = events
+            .iter()
+            .filter(|e| e.kind == EventKind::Msg && e.actor == self.user)
+            .filter_map(|e| ledger::body(c, e).ok())
+            .collect();
+        // A Chorus child's user messages after the lead's are its own role
+        // preamble and task, not the person's: there the person's goal is
+        // still the lead's first message (the child's own task is set below).
+        let child = is_chorus_child(&self.store, self.sess);
+        let latest = if child {
+            asks.first()
+        } else {
+            asks.iter().rev().find(|b| is_goal_text(b)).or(asks.last())
+        };
+        if let Some(latest) = latest {
+            ts.goal = clip(latest, 240);
+            if let Some(first) = asks.first().filter(|f| !child && *f != latest && is_goal_text(f)) {
+                ts.goal = format!("{}\n(session started with: {})", ts.goal, clip(first, 160));
             }
         }
         // A Chorus child's own goal is what its lead asked of it; the
         // inherited first user message is the lead's, kept as one context line.
-        if is_chorus_child(&self.store, self.sess) {
+        if child {
             let own: Option<String> = c
                 .query_row(
                     "SELECT task FROM subagent WHERE child_sess = ?1 AND kind = 'chorus'",
@@ -3001,108 +3078,22 @@ impl Session {
         decide: &mut dyn FnMut(&PermissionAsk) -> Permission,
     ) -> Result<TurnOutcome> {
         self.project_memory(agent_name);
-        // One MCP list for whoever is answering this turn. ACP lets the client
-        // decide what an agent can reach, so the servers come from
-        // `.chorus/mcp.json` rather than from each CLI's own config — that is
-        // the whole point: declare a server once, and Claude and Codex both
-        // have it, with no per-agent file to keep in step.
-        let catalog_mcp = integration_catalog::project_mcp(&self.cwd)
-            .context("load enabled catalog MCP tools")?;
-        let composed = mcp_config::compose_catalog(&self.cwd, &catalog_mcp);
-        anyhow::ensure!(
-            composed.collisions.is_empty(),
-            "catalog MCP server name conflicts with project configuration: {}",
-            composed.collisions.join(", ")
-        );
-        let mut servers: Vec<serde_json::Value> =
-            composed.servers.into_iter().map(|s| s.entry).collect();
-        if let Some(m) = &self.mcp {
-            // Per-agent bearer secret: scopes the caller to this session and
-            // attributes its control-surface writes to this agent.
-            servers.push(m.mcp_server_entry(agent_name)?);
+        let BridgeLaunch {
+            cfg,
+            free_hand,
+            mode,
+            named,
+            requested,
+            project_env,
+        } = self.bridge_launch(agent_name, bridge, text, mode, profile)?;
+        let mode: &str = &mode;
+        // Warm the next bridge while this one answers, so the next turn skips
+        // npx + initialize + session/new. Only when the environment carries
+        // nothing this prompt asked for: a secret named here may not be named
+        // next turn, and a process holding it would sit idle for nothing.
+        if named.is_empty() {
+            chorus_acp::codex::warm::prewarm(&self.cwd, &cfg);
         }
-        let mcp_servers = serde_json::Value::Array(servers);
-        // Confine the agent's writes with the OS before the turn, not just
-        // revert them after it. The caller picks `profile` separately from
-        // `mode`: an interactive turn asks the agent for its asking mode, but
-        // a write the user allowed must still land.
-        let opts = sandbox::Options {
-            hide_secret_files: self.hide_secret_files,
-            extra_roots: self.project_folders.clone(),
-            // Per project, kept outside the workspace (Settings › ล็อกเทสต์).
-            lock_tests: chorus_core::trust::LockedTests::default_location().is_locked(&self.cwd),
-        };
-        let command = match sandbox::wrap_with(bridge, &self.cwd, profile, opts) {
-            Ok(c) => c,
-            Err(why) => {
-                anyhow::ensure!(
-                    profile != sandbox::Profile::ReadOnly,
-                    "Cannot enforce read-only sandbox: {why}"
-                );
-                if self.log_permissions {
-                    eprintln!("  ⚠  ไม่ได้เปิด sandbox ({why}) — เหลือแค่ย้อนไฟล์หลังเทิร์น");
-                }
-                bridge.to_vec()
-            }
-        };
-
-        // Codex applies its own Seatbelt profile for every mode except
-        // `agent-full-access`, and macOS refuses a sandbox inside a sandbox
-        // (`sandbox_apply: Operation not permitted`) — every shell command it
-        // ran died. When ours is the wall around the bridge, ask Codex not to
-        // build a second one; ours still confines writes.
-        let sandboxed = command.as_slice() != bridge;
-        // "ให้ทำเลย" is the one mode where nobody answers the agent's asks;
-        // a turn that reads something from outside gets asked anyway (E2).
-        let free_hand = mode == "agent";
-        let mode = if sandboxed && crate::accounts::split(agent_name).0 == "codex" {
-            "agent-full-access"
-        } else if crate::accounts::split(agent_name).0.contains("claude") {
-            claude_mode(mode)
-        } else {
-            mode
-        };
-
-        let mut env = crate::accounts::env_for(agent_name);
-        env.extend(provider_browser_env(agent_name, self.claude_chrome));
-        env.extend(provider_memory_env(agent_name, self.claude_auto_memory));
-        // Secrets the prompt names reach the agent's shell as variables; the
-        // model only ever sees `$CHORUS_SECRET_…`.
-        let vault = secrets::user_vault();
-        let named = secrets::referenced(text);
-        env.extend(vault.resolve(&named));
-        // Secrets the agent asked for in an earlier turn (`chorus_request_secret`):
-        // a running bridge's environment cannot change, so they arrive now.
-        let requested = vault.requested(&secrets::project_scope(&self.cwd));
-        env.extend(requested.env.iter().cloned());
-        // Only when the sandbox really hides `.env`: otherwise the agent can
-        // read it anyway and being told it cannot would be a lie.
-        let project_env = if self.hide_secret_files && sandboxed {
-            secrets::project_env(&self.cwd, vault)
-        } else {
-            secrets::ProjectEnv::default()
-        };
-        env.extend(project_env.env.iter().cloned());
-        let cli_paths = integration_catalog::cli_paths_for(&self.cwd)
-            .context("load enabled catalog CLI tools")?;
-        if !cli_paths.is_empty() {
-            let mut paths = cli_paths;
-            if let Some(existing) = std::env::var_os("PATH") {
-                paths.extend(std::env::split_paths(&existing));
-            }
-            let joined = std::env::join_paths(paths).context("compose managed tool PATH")?;
-            env.retain(|(name, _)| name != "PATH");
-            env.push(("PATH".to_string(), joined.to_string_lossy().into_owned()));
-        }
-        let cfg = CodexConfig {
-            command,
-            mcp_servers,
-            mode: Some(mode.to_string()),
-            model: self.model_pin(agent_name),
-            log: acp_log(),
-            // `codex@work` runs the same CLI with its own CODEX_HOME.
-            env,
-        };
         let mut agent =
             CodexAgent::start(&self.cwd, cfg).with_context(|| format!("start {agent_name}"))?;
         note_mode(agent_name, agent.mode(), self.log_permissions);
@@ -3413,6 +3404,146 @@ impl Session {
         out
     }
 
+    /// Everything needed to start the bridge for one turn: the sandboxed
+    /// command, its environment, MCP servers, and the mode the agent is asked
+    /// for. Split out of the turn so [`Self::prewarm`] builds the very same
+    /// config — a warm process is only reused when it matches exactly.
+    fn bridge_launch(
+        &self,
+        agent_name: &str,
+        bridge: &[String],
+        text: &str,
+        mode: &str,
+        profile: sandbox::Profile,
+    ) -> Result<BridgeLaunch> {
+        // One MCP list for whoever is answering this turn. ACP lets the client
+        // decide what an agent can reach, so the servers come from
+        // `.chorus/mcp.json` rather than from each CLI's own config — that is
+        // the whole point: declare a server once, and Claude and Codex both
+        // have it, with no per-agent file to keep in step.
+        let catalog_mcp = integration_catalog::project_mcp(&self.cwd)
+            .context("load enabled catalog MCP tools")?;
+        let composed = mcp_config::compose_catalog(&self.cwd, &catalog_mcp);
+        anyhow::ensure!(
+            composed.collisions.is_empty(),
+            "catalog MCP server name conflicts with project configuration: {}",
+            composed.collisions.join(", ")
+        );
+        let mut servers: Vec<serde_json::Value> =
+            composed.servers.into_iter().map(|s| s.entry).collect();
+        if let Some(m) = &self.mcp {
+            // Per-agent bearer secret: scopes the caller to this session and
+            // attributes its control-surface writes to this agent.
+            servers.push(m.mcp_server_entry(agent_name)?);
+        }
+        let mcp_servers = serde_json::Value::Array(servers);
+        // Confine the agent's writes with the OS before the turn, not just
+        // revert them after it. The caller picks `profile` separately from
+        // `mode`: an interactive turn asks the agent for its asking mode, but
+        // a write the user allowed must still land.
+        let opts = sandbox::Options {
+            hide_secret_files: self.hide_secret_files,
+            extra_roots: self.project_folders.clone(),
+            // Per project, kept outside the workspace (Settings › ล็อกเทสต์).
+            lock_tests: chorus_core::trust::LockedTests::default_location().is_locked(&self.cwd),
+        };
+        let command = match sandbox::wrap_with(bridge, &self.cwd, profile, opts) {
+            Ok(c) => c,
+            Err(why) => {
+                anyhow::ensure!(
+                    profile != sandbox::Profile::ReadOnly,
+                    "Cannot enforce read-only sandbox: {why}"
+                );
+                if self.log_permissions {
+                    eprintln!("  ⚠  ไม่ได้เปิด sandbox ({why}) — เหลือแค่ย้อนไฟล์หลังเทิร์น");
+                }
+                bridge.to_vec()
+            }
+        };
+
+        // Codex applies its own Seatbelt profile for every mode except
+        // `agent-full-access`, and macOS refuses a sandbox inside a sandbox
+        // (`sandbox_apply: Operation not permitted`) — every shell command it
+        // ran died. When ours is the wall around the bridge, ask Codex not to
+        // build a second one; ours still confines writes.
+        let sandboxed = command.as_slice() != bridge;
+        // "ให้ทำเลย" is the one mode where nobody answers the agent's asks;
+        // a turn that reads something from outside gets asked anyway (E2).
+        let free_hand = mode == "agent";
+        let mode = if sandboxed && crate::accounts::split(agent_name).0 == "codex" {
+            "agent-full-access"
+        } else if crate::accounts::split(agent_name).0.contains("claude") {
+            claude_mode(mode)
+        } else {
+            mode
+        };
+
+        let mut env = crate::accounts::env_for(agent_name);
+        env.extend(provider_browser_env(agent_name, self.claude_chrome));
+        env.extend(provider_memory_env(agent_name, self.claude_auto_memory));
+        // Secrets the prompt names reach the agent's shell as variables; the
+        // model only ever sees `$CHORUS_SECRET_…`.
+        let vault = secrets::user_vault();
+        let named = secrets::referenced(text);
+        env.extend(vault.resolve(&named));
+        // Secrets the agent asked for in an earlier turn (`chorus_request_secret`):
+        // a running bridge's environment cannot change, so they arrive now.
+        let requested = vault.requested(&secrets::project_scope(&self.cwd));
+        env.extend(requested.env.iter().cloned());
+        // Only when the sandbox really hides `.env`: otherwise the agent can
+        // read it anyway and being told it cannot would be a lie.
+        let project_env = if self.hide_secret_files && sandboxed {
+            secrets::project_env(&self.cwd, vault)
+        } else {
+            secrets::ProjectEnv::default()
+        };
+        env.extend(project_env.env.iter().cloned());
+        let cli_paths = integration_catalog::cli_paths_for(&self.cwd)
+            .context("load enabled catalog CLI tools")?;
+        if !cli_paths.is_empty() {
+            let mut paths = cli_paths;
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            let joined = std::env::join_paths(paths).context("compose managed tool PATH")?;
+            env.retain(|(name, _)| name != "PATH");
+            env.push(("PATH".to_string(), joined.to_string_lossy().into_owned()));
+        }
+        let cfg = CodexConfig {
+            command,
+            mcp_servers,
+            mode: Some(mode.to_string()),
+            model: self.model_pin(agent_name),
+            log: acp_log(),
+            // `codex@work` runs the same CLI with its own CODEX_HOME.
+            env,
+        };
+        Ok(BridgeLaunch {
+            cfg,
+            free_hand,
+            mode: mode.to_string(),
+            named,
+            requested,
+            project_env,
+        })
+    }
+
+    /// Start the bridge for `agent_name` in the background so the first turn
+    /// does not pay for npx, `initialize` and `session/new`. `ask_first` picks
+    /// the same mode and sandbox as the interactive turn; otherwise the
+    /// "ให้ทำเลย" turn. Best-effort: any failure just means a cold start.
+    pub fn prewarm(&self, agent_name: &str, ask_first: bool) {
+        let bridge = self.resolve_bridge(agent_name, &[]);
+        let (mode, profile) = if ask_first {
+            (Policy::ReadOnly.mode_id(), sandbox::Profile::Workspace)
+        } else {
+            (Policy::AllowAll.mode_id(), Policy::AllowAll.sandbox_profile())
+        };
+        if let Ok(l) = self.bridge_launch(agent_name, &bridge, "", mode, profile) {
+            chorus_acp::codex::warm::prewarm(&self.cwd, &l.cfg);
+        }
+    }
+
     /// Like [`run_turn`], but each permission request is put to `decide`
     /// (the shell shows a dialog and blocks until the user answers). The
     /// history/ledger/persistence path is identical.
@@ -3542,6 +3673,25 @@ impl Session {
             n if n.contains("gemini") => AgentFile::Gemini,
             _ => AgentFile::Codex,
         };
+        // Instruction files in the user's repo are off by default: the agent
+        // listed them as project files, `git status` showed them, and every
+        // fact in them already reaches the agent in the prompt (memory and
+        // task state ride in `assemble_context`; the first turn carries
+        // memory in `first_turn_prompt`). Skills still go where the loaders
+        // look — they cannot reach an agent any other way.
+        if !memory_files_enabled() {
+            self.project_skills(&skills::discover(&self.cwd), target == AgentFile::Claude);
+            // Take back the files Chorus wrote earlier, only while they are
+            // still exactly ours (marker present, hash unchanged).
+            for f in [AgentFile::Claude, AgentFile::Codex, AgentFile::Gemini] {
+                let path = self.cwd.join(f.filename());
+                let existing = std::fs::read_to_string(&path).ok();
+                if matches!(projector::drift(existing.as_deref()), Drift::Untouched) {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            return;
+        }
         let path = self.cwd.join(target.filename());
 
         let existing = std::fs::read_to_string(&path).ok();

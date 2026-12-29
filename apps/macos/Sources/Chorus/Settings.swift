@@ -6,7 +6,8 @@ import SwiftUI
 /// projects, THB rate): they are stored now so those features can read them.
 enum SettingsKey {
     // การส่งงาน
-    static let defaultMode = "chorus.defaultMode"                 // "auto" | "orchestra"
+    static let defaultMode = "chorus.defaultMode"                 // "manual" | "auto" | "orchestra"
+    static let lastModel = "chorus.lastModel"                     // model id used last
     static let defaultRoutePreset = Engine.defaultRoutePresetKey   // "economy" | "balanced" | "max"
     // Orchestra
     static let orchestratorModel = "chorus.orchestratorLeadModel" // "" = Claude Opus 5.5 · medium
@@ -120,7 +121,7 @@ struct GeneralSettings: View {
 struct RoutingSettings: View {
     @EnvironmentObject private var engine: Engine
     let workspace: String
-    @AppStorage(SettingsKey.defaultMode) private var defaultMode = "auto"
+    @AppStorage(SettingsKey.defaultMode) private var defaultMode = "manual"
     @AppStorage(SettingsKey.defaultRoutePreset) private var defaultPreset = "balanced"
     @AppStorage("chorus.autoRoute") private var autoRoute = true
     @AppStorage("chorus.failoverAccounts") private var failoverAccounts = true
@@ -131,12 +132,13 @@ struct RoutingSettings: View {
     var body: some View {
         SettingsGroup(title: "ค่าเริ่มต้นของ session ใหม่") {
             SettingsRow(title: "โหมด",
-                        info: "Auto route: router เลือกโมเดลให้ทุกเทิร์น · Orchestra: โมเดลหลักวางแผนแล้วแจกงานให้ agent ย่อย เปลี่ยนราย session ได้ที่ช่องพิมพ์") {
+                        info: "เลือกเอง: ใช้โมเดลที่ใช้ล่าสุด · Auto route: router เลือกโมเดลให้ทุกเทิร์น · Orchestra: โมเดลหลักวางแผนแล้วแจกงานให้ agent ย่อย เปลี่ยนราย session ได้ที่ช่องพิมพ์") {
                 Picker("โหมด", selection: $defaultMode) {
+                    Text("เลือกเอง").tag("manual")
                     Text("Auto route").tag("auto")
                     Text("Orchestra").tag("orchestra")
                 }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 190)
+                .pickerStyle(.segmented).labelsHidden().frame(width: 270)
             }
             RowDivider()
             SettingsRow(title: "Route preset",
