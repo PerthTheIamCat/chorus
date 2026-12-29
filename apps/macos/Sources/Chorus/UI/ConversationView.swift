@@ -91,6 +91,12 @@ struct ThreadView: View {
             .animation(.easeOut(duration: 0.15), value: engine.switching)
             .onChange(of: engine.events.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
             .onChange(of: engine.sessionID) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+            // An agent is blocked on the card: bring it into view, wherever the
+            // person had scrolled to.
+            .onChange(of: engine.waitingForYou) { old, new in
+                guard new > old else { return }
+                DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) }
+            }
             .overlay { if items.isEmpty && !engine.busy { EmptySession() } }
         }
     }
@@ -387,7 +393,7 @@ private struct LiveTurnView: View {
                     HStack(spacing: 8) {
                         Text(provider.isEmpty ? "agent" : provider.capitalized)
                             .font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.text)
-                        if busy { Tag(text: "กำลังทำ", tone: .accent) }
+                        if busy { Tag(text: "กำลังทำ", tone: .accent).fixedSize() }
                     }
                     .frame(minHeight: Gutter.avatar)
                     if !stream.turn.tools.isEmpty {

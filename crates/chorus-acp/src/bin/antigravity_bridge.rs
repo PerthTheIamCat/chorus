@@ -14,7 +14,8 @@ fn main() -> anyhow::Result<()> {
     let mut out = stdout.lock();
 
     let mut current_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let mut current_model = String::from("gemini-3.8-flash[high]");
+    // Empty = agy's own default, until the probe or Chorus names one.
+    let mut current_model = String::new();
     let mut session_counter = 0;
     // Fail closed: until Chorus says otherwise, agy keeps its headless
     // default, which auto-denies every tool that needs approval.
@@ -77,14 +78,16 @@ fn main() -> anyhow::Result<()> {
                 {
                     current_model = cur.to_string();
                 }
-                let res = json!({
+                let mut res = json!({
                     "sessionId": session_id,
-                    "modes": { "currentModeId": current_mode },
-                    "models": {
+                    "modes": { "currentModeId": current_mode }
+                });
+                if !models.is_empty() {
+                    res["models"] = json!({
                         "availableModels": models,
                         "currentModelId": current_model
-                    }
-                });
+                    });
+                }
                 send_response(&mut out, id, Ok(res))?;
             }
             "session/set_model" => {
@@ -328,12 +331,10 @@ fn probe_models() -> Vec<Value> {
                 }
             }
             if !list.is_empty() {
-                // agy names no default; keep the old one if it is offered,
-                // else the first Gemini, else the first row.
+                // agy names no default: the first Gemini, else the first row.
                 let pick = list
                     .iter()
-                    .position(|m| m["id"] == "gemini-3.8-flash[high]")
-                    .or_else(|| list.iter().position(|m| m["id"].as_str().is_some_and(|i| i.starts_with("gemini"))))
+                    .position(|m| m["id"].as_str().is_some_and(|i| i.starts_with("gemini")))
                     .unwrap_or(0);
                 list[pick]["isCurrent"] = json!(true);
                 return list;
@@ -341,24 +342,9 @@ fn probe_models() -> Vec<Value> {
         }
     }
 
-    // Default fallback if agy models CLI is unreachable
-    vec![
-        json!({ "id": "gemini-3.8-flash[high]", "name": "Gemini 3.8 Flash (High)", "isCurrent": true }),
-        json!({ "id": "gemini-3.8-flash[medium]", "name": "Gemini 3.8 Flash (Medium)", "isCurrent": false }),
-        json!({ "id": "gemini-3.8-flash[low]", "name": "Gemini 3.8 Flash (Low)", "isCurrent": false }),
-        json!({ "id": "gemini-3.7-flash[high]", "name": "Gemini 3.7 Flash (High)", "isCurrent": false }),
-        json!({ "id": "gemini-3.7-flash[medium]", "name": "Gemini 3.7 Flash (Medium)", "isCurrent": false }),
-        json!({ "id": "gemini-3.7-flash[low]", "name": "Gemini 3.7 Flash (Low)", "isCurrent": false }),
-        json!({ "id": "gemini-3.1-pro[high]", "name": "Gemini 3.1 Pro (High)", "isCurrent": false }),
-        json!({ "id": "gemini-3.1-pro[low]", "name": "Gemini 3.1 Pro (Low)", "isCurrent": false }),
-        json!({ "id": "claude-opus-5-5[high]", "name": "Claude Opus 5.5 (High)", "isCurrent": false }),
-        json!({ "id": "claude-opus-5-5[medium]", "name": "Claude Opus 5.5 (Medium)", "isCurrent": false }),
-        json!({ "id": "claude-opus-5-5[low]", "name": "Claude Opus 5.5 (Low)", "isCurrent": false }),
-        json!({ "id": "claude-sonnet-5-5[high]", "name": "Claude Sonnet 5.5 (High)", "isCurrent": false }),
-        json!({ "id": "claude-sonnet-5-5[medium]", "name": "Claude Sonnet 5.5 (Medium)", "isCurrent": false }),
-        json!({ "id": "claude-sonnet-5-5[low]", "name": "Claude Sonnet 5.5 (Low)", "isCurrent": false }),
-        json!({ "id": "gpt-oss-120b[medium]", "name": "GPT-OSS 120B (Medium)", "isCurrent": false }),
-    ]
+    // No list, no guess: agy retires model names (the 3.x Flash ids were gone
+    // by 29 Dec 2026), and without `--model` it picks its own default.
+    Vec::new()
 }
 
 fn extract_prompt(params: &Value) -> String {
@@ -560,6 +546,11 @@ mod tests {
         assert!(!skip("read-only"));
         assert!(!skip("default"), "unknown modes stay read-only");
         assert!(!skip(""));
+    }
+
+    #[test]
+    fn no_known_model_leaves_the_choice_to_agy() {
+        assert!(!agy_args("", AGENT).iter().any(|a| a == "--model" || a == "--effort"));
     }
 
     #[test]

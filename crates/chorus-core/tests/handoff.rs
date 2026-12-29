@@ -301,6 +301,14 @@ fn a_refused_model_is_a_reason_to_move_on_but_a_long_answer_is_not() {
     assert!(is_refused_configuration(
         "The 'gpt-6-astra' model is not supported when using Codex with a ChatGPT account."
     ));
+    // Verbatim head of agy's reply through an old bridge, 29 Dec 2026.
+    let agy = format!(
+        "Antigravity CLI error: error: invalid model selection (--model \"gemini-3.8-flash-high\" --effort \"\"): \
+         model gemini-3.8-flash-high is not recognized as a known model or custom model in settings\nAvailable models:\n{}",
+        "  Gemini Neon (High)\n".repeat(25)
+    );
+    assert!(is_refused_configuration(&agy));
+    assert_eq!(HandoffReason::from_failure(&agy), Some(HandoffReason::Failover));
     assert!(!is_refused_configuration("PONG"));
     assert!(!is_refused_configuration(""));
     let long = format!(

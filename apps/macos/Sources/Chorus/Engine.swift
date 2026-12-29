@@ -631,7 +631,7 @@ final class Engine: ObservableObject {
     nonisolated let variantsGate = PromptGate<VariantChoice>()
     /// How many things in the open session wait for the person (sidebar badge).
     var waitingForYou: Int {
-        (pendingQuestion == nil ? 0 : 1) + (pendingSecret == nil ? 0 : 1) + (pendingVariants == nil ? 0 : 1)
+        (pendingAsk == nil ? 0 : 1) + (pendingQuestion == nil ? 0 : 1) + (pendingSecret == nil ? 0 : 1) + (pendingVariants == nil ? 0 : 1)
     }
     /// Composer hint after a turn (`chorus_suggest_reply`); nil = none.
     @Published var nextHint: String?

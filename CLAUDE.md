@@ -618,6 +618,8 @@ cache ใน `RepoMapCache` (หน่วยความจำ ไม่ลง�
 - **prompt ที่หน้าตาเหมือน marker ของเครื่อง (`CHORUS_MEMORY_WORKER`) ถูก Claude มองเป็น prompt injection แล้วปฏิเสธ** — เขียนเป็นคำขอภาษาคน · ข้อความงานมี `memory_scan::TASK_MARK` เพื่อไม่ให้รอบหน้าสแกนคำขอของเราเองกลับมาเป็นความจำ
 - session id เริ่มที่ 1 ใหม่ในทุก store: state ใน Swift ที่ key ด้วย session id เปล่า ๆ (`sessionStatus`) ใช้ได้เฉพาะ store ที่เปิดอยู่ · งานย่อยอ่านจาก `subagentsByDB` เท่านั้น
 - brief ของการสลับ**อัตโนมัติ** (โควตา/rate limit/context/failover) สั่งให้ทำต่อจนจบ ไม่ echo-back — เคยทำให้ Codex แค่ทวนงานแล้วถามว่าเริ่มไหม · ส่งต่อด้วยมือยัง echo-back
+- **Antigravity เปลี่ยนชื่อโมเดลบ่อย** (`gemini-3.x-flash` หายไปหมดเมื่อ 29 ธ.ค. 2026) — bridge ห้ามมีโมเดลดีฟอลต์ฝังไว้ ถ้าถามรายการไม่ได้ก็ไม่ส่ง `--model` · CLI หา `antigravity-acp` จาก PATH จึงอาจได้ตัวเก่าใน `~/.local/bin` ส่วนแอปใช้ตัวใน bundle
+- ทดสอบสแกน/รวมความจำโดยไม่ส่งประวัติจริงข้ามเจ้า: ตั้ง `CLAUDE_CONFIG_DIR`/`CODEX_HOME` เป็นโฟลเดอร์ปลอม แล้วให้ `CHORUS_*_BRIDGE="env -u … npx -y …"` คืนค่า login จริงให้ bridge
 - `CHORUS_STATE_DIR` ย้าย `~/.chorus` (limits.json, unclassified-failures) — เทสต์ต้องตั้ง ไม่งั้น limit ปลอมของ mock ไปขึ้นในแอปจริงของคนรัน
 - ลองแอปแบบไม่แตะข้อมูลจริง: `CFFIXED_USER_HOME` + `CHORUS_DATA_DIR` + `CHORUS_SECRETS_BACKEND=memory` + `CHORUS_STATE_DIR` แล้วรัน binary ใน bundle ตรง ๆ · `apps/macos/build.sh` ทับ `~/Applications/Chorus.app`
 

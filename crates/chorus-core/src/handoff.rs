@@ -127,6 +127,13 @@ impl HandoffReason {
             return Some(Self::Failover);
         }
 
+        // The provider does not know the model this turn asked for; another
+        // agent can still do the work. agy, 29 Dec 2026, after it retired ids:
+        //   "error: invalid model selection (--model \"gemini-3.8-flash-high\" …"
+        if m.contains("invalid model selection") {
+            return Some(Self::Failover);
+        }
+
         // The window is full.
         if (m.contains("context") || m.contains("token"))
             && (m.contains("exhaust")
@@ -293,6 +300,11 @@ pub fn is_refused_configuration(answer: &str) -> bool {
         "do not have access to the model",
     ];
     let a = answer.trim().to_lowercase();
+    // An older `antigravity-acp` reports agy's refusal as the answer, with the
+    // whole model list after it, so the length rule does not apply.
+    if a.starts_with("antigravity cli error:") {
+        return true;
+    }
     !a.is_empty() && a.chars().count() <= 400 && KEYS.iter().any(|k| a.contains(k))
 }
 

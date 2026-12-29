@@ -289,44 +289,65 @@ fn agy_ids((models, source): (Vec<ModelChoice>, ModelSource)) -> (Vec<ModelChoic
 fn antigravity_models() -> Vec<ModelChoice> {
     parse_models_env("CHORUS_ANTIGRAVITY_MODELS").unwrap_or_else(|| {
         vec![
+            // From `agy models`, 29 Dec 2026; the 3.x ids it replaced are refused.
             ModelChoice {
-                id: "gemini-3.8-flash[high]".into(),
-                label: "Gemini 3.8 Flash (High)".into(),
+                id: "gemini-4-neon[high]".into(),
+                label: "Gemini Neon (High)".into(),
                 is_default: true,
             },
             ModelChoice {
-                id: "gemini-3.8-flash[medium]".into(),
-                label: "Gemini 3.8 Flash (Medium)".into(),
+                id: "gemini-4-neon[medium]".into(),
+                label: "Gemini Neon (Medium)".into(),
                 is_default: false,
             },
             ModelChoice {
-                id: "gemini-3.8-flash[low]".into(),
-                label: "Gemini 3.8 Flash (Low)".into(),
+                id: "gemini-4-neon[low]".into(),
+                label: "Gemini Neon (Low)".into(),
                 is_default: false,
             },
             ModelChoice {
-                id: "gemini-3.7-flash[high]".into(),
-                label: "Gemini 3.7 Flash (High)".into(),
+                id: "gemini-4-carbon[high]".into(),
+                label: "Gemini Carbon (High)".into(),
                 is_default: false,
             },
             ModelChoice {
-                id: "gemini-3.7-flash[medium]".into(),
-                label: "Gemini 3.7 Flash (Medium)".into(),
+                id: "gemini-4-carbon[medium]".into(),
+                label: "Gemini Carbon (Medium)".into(),
                 is_default: false,
             },
             ModelChoice {
-                id: "gemini-3.7-flash[low]".into(),
-                label: "Gemini 3.7 Flash (Low)".into(),
+                id: "gemini-4-carbon[low]".into(),
+                label: "Gemini Carbon (Low)".into(),
                 is_default: false,
             },
             ModelChoice {
-                id: "gemini-3.1-pro[high]".into(),
-                label: "Gemini 3.1 Pro (High)".into(),
+                id: "gemini-helium[high]".into(),
+                label: "Gemini Helium (High)".into(),
                 is_default: false,
             },
             ModelChoice {
-                id: "gemini-3.1-pro[low]".into(),
-                label: "Gemini 3.1 Pro (Low)".into(),
+                id: "gemini-helium[medium]".into(),
+                label: "Gemini Helium (Medium)".into(),
+                is_default: false,
+            },
+            ModelChoice {
+                id: "gemini-helium[low]".into(),
+                label: "Gemini Helium (Low)".into(),
+                is_default: false,
+            },
+            ModelChoice {
+                id: "gemini-4-hydrogen[high]".into(),
+                label: "Gemini Hydrogen (High)".into(),
+                is_default: false,
+            },
+            ModelChoice {
+                id: "gemini-4-hydrogen[medium]".into(),
+                label: "Gemini Hydrogen (Medium)".into(),
+                is_default: false,
+            },
+            ModelChoice {
+                id: "gemini-4-hydrogen[low]".into(),
+                label: "Gemini Hydrogen (Low)".into(),
                 is_default: false,
             },
             ModelChoice {
@@ -357,11 +378,6 @@ fn antigravity_models() -> Vec<ModelChoice> {
             ModelChoice {
                 id: "claude-sonnet-5-5[low]".into(),
                 label: "Claude Sonnet 5.5 (Low)".into(),
-                is_default: false,
-            },
-            ModelChoice {
-                id: "gpt-oss-120b[medium]".into(),
-                label: "GPT-OSS 120B (Medium)".into(),
                 is_default: false,
             },
         ]
