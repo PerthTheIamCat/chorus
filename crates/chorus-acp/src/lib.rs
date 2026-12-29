@@ -12,10 +12,12 @@
 //! object per line, no Content-Length headers.
 
 pub mod agy;
+pub mod bridges;
 pub mod codex;
 pub mod env;
 pub mod pty;
 pub mod registry;
+pub mod strays;
 pub mod sandbox;
 
 use anyhow::{anyhow, Context, Result};
@@ -860,6 +862,28 @@ impl Agent {
         }
     }
 
+    /// The turn that adopted this process is over but the process stays: Stop
+    /// and "is a turn running" must not see it until it is adopted again.
+    pub(crate) fn release(&self) {
+        let pid = self.child.id();
+        let _ = ACTIVE_PID.compare_exchange(
+            pid,
+            0,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        scope::note_exit(pid);
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Everything that arrived while nobody was listening.
+    pub(crate) fn take_queued(&self) -> Vec<Value> {
+        self.rx.try_iter().collect()
+    }
+
     /// Still running? A spare that died while idle must not be handed out.
     pub(crate) fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
@@ -993,6 +1017,16 @@ pub mod mock {
                 .unwrap_or(0)
         };
 
+        // `--serve-mock --prompt-log <file>` appends every prompt received as
+        // one JSON line `{"pid":…,"prompt":…}`: which process got what.
+        let prompt_log: Option<String> = {
+            let a: Vec<String> = std::env::args().collect();
+            a.iter()
+                .position(|x| x == "--prompt-log")
+                .and_then(|i| a.get(i + 1).cloned())
+        };
+        let mut prompts = 0;
+
         while let Some(Ok(line)) = lines.next() {
             if line.trim().is_empty() {
                 continue;
@@ -1106,6 +1140,35 @@ pub mod mock {
                         .flatten()
                         .filter_map(|b| b["text"].as_str())
                         .collect();
+                    if let Some(path) = &prompt_log {
+                        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+                        writeln!(f, "{}", json!({"pid": std::process::id(), "prompt": prompt}))?;
+                    }
+                    prompts += 1;
+                    // Only what is asked now, not what the history repeats.
+                    let asked = prompt.rsplit("New instruction:").next().unwrap_or_default();
+                    // Gone on its second prompt, before a word of it.
+                    if asked.contains("MOCK_DIE") && prompts > 1 {
+                        std::process::exit(3);
+                    }
+                    // Leaves a command running in the project.
+                    if asked.contains("MOCK_LEAVE") {
+                        std::process::Command::new("sh")
+                            .args(["-c", "sleep 5 >/dev/null 2>&1 &"])
+                            .current_dir(&cwd)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .status()?;
+                    }
+                    if asked.contains("MOCK_FETCH") {
+                        update(
+                            session,
+                            json!({
+                                "sessionUpdate": "tool_call", "toolCallId": "web",
+                                "title": "https://example.com", "kind": "fetch", "status": "pending"
+                            }),
+                        )?;
+                    }
                     if prompt.contains("MOCK_ECHO_SECRETS") {
                         let env: String = std::env::vars()
                             .filter(|(k, _)| k.starts_with("CHORUS_SECRET_"))

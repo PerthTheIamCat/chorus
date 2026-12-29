@@ -1343,7 +1343,7 @@ impl Session {
             head(diff, REVIEW_DIFF_CHARS)
         );
         let bridge = self.resolve_bridge(&reviewer.name, &reviewer.bridge);
-        let outcome = match self.one_turn(&reviewer.name, &bridge, &text, review.policy, &[]) {
+        let outcome = match self.one_turn(&reviewer.name, &bridge, TurnText { full: &text, new: None }, review.policy, &[]) {
             Ok(o) => o,
             Err(e) => {
                 return ReviewNote {

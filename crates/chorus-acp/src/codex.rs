@@ -26,13 +26,11 @@ use std::time::Duration;
 /// a local checkout via `CodexConfig::command`.
 pub const DEFAULT_BRIDGE: &[&str] = &["npx", "-y", "@agentclientprotocol/codex-acp"];
 
-/// The Claude bridge. Renamed upstream from `claude-code-acp`, which is
-/// deprecated — kept as the documented fallback because a machine that
-/// hasn't updated still has only the old one on disk.
-pub const CLAUDE_BRIDGE: &[&str] = &["npx", "-y", "@zed-industries/claude-agent-acp"];
-pub const CLAUDE_BRIDGE_LEGACY: &[&str] = &["npx", "-y", "@zed-industries/claude-code-acp"];
+/// The Claude bridge. Moved upstream from `@zed-industries/claude-agent-acp`,
+/// which stopped at 0.23.1 and knows no model after Opus 4.6.
+pub const CLAUDE_BRIDGE: &[&str] = &["npx", "-y", "@agentclientprotocol/claude-agent-acp"];
 
-fn find_binary(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_binary(name: &str) -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         // Relative PATH entries (`.`, `node_modules/.bin`) resolve against the
         // cwd, which may be an untrusted repo.
@@ -47,6 +45,7 @@ fn find_binary(name: &str) -> Option<PathBuf> {
         let candidates = [
             home.join(".local/bin").join(name),
             home.join(".cargo/bin").join(name),
+            home.join(".bun/bin").join(name),
             home.join(".npm-global/bin").join(name),
             PathBuf::from("/opt/homebrew/bin").join(name),
             PathBuf::from("/usr/local/bin").join(name),
@@ -68,7 +67,10 @@ fn find_binary(name: &str) -> Option<PathBuf> {
 /// `CHORUS_CODEX_BRIDGE`, `CHORUS_ANTIGRAVITY_BRIDGE` — so a package rename (which
 /// has already happened once for Claude) or a locally installed binary needs
 /// no rebuild. The value is a whitespace-separated command line, e.g.
-/// `CHORUS_CLAUDE_BRIDGE="npx -y @zed-industries/claude-code-acp"`.
+/// `CHORUS_CLAUDE_BRIDGE="npx -y @agentclientprotocol/claude-agent-acp"`.
+///
+/// After the override: the copy Chorus installed at a pinned version (see
+/// [`crate::bridges`]), one on `PATH`, then `npx`.
 pub fn bridge_for(agent_name: &str) -> Vec<String> {
     let n = agent_name.to_lowercase();
     let (env_key, cmd): (&str, &[&str]) = if n.contains("claude") {
@@ -83,6 +85,9 @@ pub fn bridge_for(agent_name: &str) -> Vec<String> {
         if !parts.is_empty() {
             return parts;
         }
+    }
+    if let Some(cmd) = crate::bridges::package_for(&n).and_then(|p| p.command()) {
+        return cmd;
     }
     if n.contains("claude") {
         for candidate in ["claude-agent-acp", "claude-code-acp"] {
@@ -314,8 +319,8 @@ pub struct ModelInfo {
 /// and a probe against the real bridge showed the hardcoded guesses
 /// (`gpt-5.1-codex`) matching nothing it actually runs. Ask, do not guess.
 pub fn models_from(res: &Value) -> Vec<ModelInfo> {
-    let Some(m) = res.get("models") else {
-        return Vec::new();
+    let Some(m) = res.get("models").filter(|m| !m.is_null()) else {
+        return models_from_options(res);
     };
     let current = m
         .get("currentModelId")
@@ -337,6 +342,29 @@ pub fn models_from(res: &Value) -> Vec<ModelInfo> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The `model` config option, where claude-agent-acp lists its models since it
+/// dropped `models` (seen in 0.120.1).
+fn models_from_options(res: &Value) -> Vec<ModelInfo> {
+    let current = current_config(res, "model").unwrap_or_default();
+    let options = res.get("configOptions").and_then(Value::as_array);
+    let Some(list) = options
+        .and_then(|o| o.iter().find(|c| c["id"] == "model"))
+        .and_then(|c| c["options"].as_array())
+    else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|v| {
+            let id = v["value"].as_str()?;
+            Some(ModelInfo {
+                id: id.to_string(),
+                name: v["name"].as_str().unwrap_or(id).to_string(),
+                is_current: id == current,
+            })
+        })
+        .collect()
 }
 
 /// What actually happened when we tried to pin the session's mode.
@@ -373,6 +401,11 @@ pub struct CodexAgent {
     model: Option<String>,
     image_prompt: bool,
     embedded_context_prompt: bool,
+    /// Dollars reported for this session so far. The bridge sends a running
+    /// total, so a second turn's cost is what was added to it.
+    cost_seen: f64,
+    /// Frames received since the last prompt was sent.
+    frames: usize,
 }
 
 impl CodexAgent {
@@ -382,8 +415,9 @@ impl CodexAgent {
     /// exactly this config; it is a session nobody has prompted yet, so the
     /// ledger stays the only history either way.
     pub fn start(cwd: &Path, cfg: CodexConfig) -> Result<Self> {
-        if let Some(this) = warm::take(cwd, &cfg) {
+        if let Some(mut this) = warm::take(cwd, &cfg) {
             this.agent.adopt();
+            this.use_model(cfg.model.as_deref());
             return Ok(this);
         }
         Self::start_cold(cwd, cfg)
@@ -426,6 +460,53 @@ impl CodexAgent {
         this.mode = this.pin_mode(cfg.mode.as_deref());
         this.model = this.pin_model(cfg.model.as_deref());
         Ok(this)
+    }
+
+    /// Take over a process an earlier turn left with [`Self::release`]. `false`
+    /// when it cannot be trusted with another turn: it died, or it did
+    /// something while nobody was listening.
+    pub fn resume(&mut self) -> bool {
+        let quiet = self.agent.take_queued().iter().all(|f| {
+            let acted = matches!(
+                f["params"]["update"]["sessionUpdate"].as_str(),
+                Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update")
+            );
+            f.get("method").is_none() || (f.get("id").is_none() && !acted)
+        });
+        if !quiet || !self.agent.is_alive() {
+            return false;
+        }
+        self.agent.adopt();
+        true
+    }
+
+    /// Leave the process running, belonging to no turn.
+    pub fn release(&self) {
+        self.agent.release();
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        self.agent.is_alive()
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.agent.pid()
+    }
+
+    /// How many frames the last prompt got back. Zero after a failure means
+    /// the agent never started on it, so sending it again repeats nothing.
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Switch the session to `want`, if it is not there already. `false` when
+    /// the agent would not.
+    pub fn use_model(&mut self, want: Option<&str>) -> bool {
+        if want.is_none() || want == self.model.as_deref() {
+            return true;
+        }
+        self.model = self.pin_model(want);
+        self.model.is_some()
     }
 
     pub fn session_id(&self) -> &str {
@@ -534,6 +615,13 @@ impl CodexAgent {
         };
         let cwd = self.cwd.clone();
 
+        let mut frames = 0usize;
+        self.frames = 0;
+        // Stop pressed while a process that was already running was being
+        // taken over: it was not this turn's yet, so nothing killed it.
+        if crate::scope::current().is_some_and(crate::scope::is_marked) {
+            return Err(anyhow!("cancelled before the agent started"));
+        }
         let id = self.agent.request(
             "session/prompt",
             json!({
@@ -542,7 +630,9 @@ impl CodexAgent {
             }),
         )?;
 
-        let mut handle = |a: &Agent, inbound: Inbound| match inbound {
+        let mut handle = |a: &Agent, inbound: Inbound| {
+            frames += 1;
+            match inbound {
             Inbound::Notification { method, params } => {
                 if method == "session/update" {
                     acc.absorb(&params);
@@ -570,13 +660,15 @@ impl CodexAgent {
                     RequestReply::Error(code, msg) => a.respond_err(&id, code, &msg),
                 };
             }
+            }
         };
 
-        let res = self
-            .agent
-            .wait_for(id, Duration::from_secs(600), &mut handle)
-            .context("session/prompt")?;
-        self.agent.drain(Duration::from_millis(400), &mut handle);
+        let res = self.agent.wait_for(id, Duration::from_secs(600), &mut handle);
+        if res.is_ok() {
+            self.agent.drain(Duration::from_millis(400), &mut handle);
+        }
+        self.frames = frames;
+        let res = res.context("session/prompt")?;
 
         acc.stop_reason = res
             .get("stopReason")
@@ -586,6 +678,10 @@ impl CodexAgent {
         acc.prompt_usage = res.get("usage").and_then(PromptUsage::from_json);
         let mut outcome = acc.finish();
         outcome.model = self.model.clone();
+        if let Some(total) = outcome.cost_usd {
+            let before = std::mem::replace(&mut self.cost_seen, total);
+            outcome.cost_usd = Some(if total >= before { total - before } else { total });
+        }
         Ok(outcome)
     }
 
@@ -608,6 +704,8 @@ impl CodexAgent {
             model: None,
             image_prompt: false,
             embedded_context_prompt: false,
+            cost_seen: 0.0,
+            frames: 0,
         };
 
         let init = this.agent.request(
@@ -1954,9 +2052,9 @@ mod tool_output_tests {
 /// the previous turn answers.
 ///
 /// A spare is keyed by everything that shaped it — command (so the sandbox
-/// profile), environment, MCP servers, mode, model, cwd — and is only handed
-/// to a turn whose config matches exactly. Anything else gets a cold start,
-/// which is what every turn did before this existed. Each spare is a fresh
+/// profile), environment, MCP servers, mode, cwd — and is only handed to a
+/// turn whose config matches exactly. The model is switched when it is taken.
+/// Anything else gets a cold start. Each spare is a fresh
 /// `session/new` that was never prompted: the ledger remains the only history
 /// (rule 2.2), the provider holds nothing from earlier turns.
 pub mod warm {
@@ -1990,7 +2088,7 @@ pub mod warm {
 
     /// `None` when the config must never be shared: a transcript sink is tied
     /// to the turn that asked for it.
-    fn key(cwd: &Path, cfg: &CodexConfig) -> Option<u64> {
+    pub fn key(cwd: &Path, cfg: &CodexConfig) -> Option<u64> {
         if cfg.log.is_some() {
             return None;
         }
@@ -2001,7 +2099,9 @@ pub mod warm {
         cfg.env.hash(&mut h);
         cfg.mcp_servers.to_string().hash(&mut h);
         cfg.mode.hash(&mut h);
-        cfg.model.hash(&mut h);
+        // Which model is switched on a running session; back to "whatever the
+        // account defaults to" is not something that can be asked for.
+        cfg.model.is_some().hash(&mut h);
         Some(h.finish())
     }
 
@@ -2055,14 +2155,26 @@ pub mod warm {
         });
     }
 
-    /// Hand out the spare for `cfg`, if one is ready and still alive.
+    /// Hand out the spare for `cfg`, if there is one and it is still alive.
+    /// One that is still starting is waited for: it has a head start on
+    /// anything started now.
     pub(super) fn take(cwd: &Path, cfg: &CodexConfig) -> Option<CodexAgent> {
         let key = key(cwd, cfg)?;
-        let mut pool = POOL.lock().ok()?;
-        evict(&mut pool);
-        let i = pool.iter().position(|s| s.key == key && s.agent.is_some())?;
-        let mut agent = pool.remove(i).agent?;
-        agent.agent.is_alive().then_some(agent)
+        loop {
+            {
+                let mut pool = POOL.lock().ok()?;
+                evict(&mut pool);
+                let i = pool.iter().position(|s| s.key == key)?;
+                if pool[i].agent.is_some() {
+                    let mut agent = pool.remove(i).agent?;
+                    return agent.agent.is_alive().then_some(agent);
+                }
+            }
+            if crate::was_cancelled() {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Kill every spare (app quit, tests).

@@ -40,7 +40,7 @@ impl Session {
         let outcome = self.one_turn_decide_inner(
             name,
             &bridge,
-            text,
+            TurnText { full: text, new: None },
             "read-only",
             sandbox::Profile::ReadOnly,
             &[],

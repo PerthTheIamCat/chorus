@@ -220,7 +220,8 @@ fn default_turn_limit() {
 }
 
 impl ChorusEngine {
-    fn new(session: Session) -> Self {
+    fn new(mut session: Session) -> Self {
+        session.set_keep_agents(true);
         default_turn_limit();
         let open = OpenBase::new(session.checkpoint_base());
         Self {

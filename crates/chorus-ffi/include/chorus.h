@@ -504,7 +504,9 @@ char *chorus_assembled_context(const ChorusEngine *e, long long budget);
 
 /* Context inspector data (tokens per tier, demoted/dropped turns, memory facts
  * with score, and — for a non-empty `target` agent — a preview of what that
- * agent would get now). Read-only. JSON {"ok":true,"inspection":{...}}. */
+ * agent would get now). Read-only. JSON {"ok":true,"inspection":{...}}.
+ * "live":{agent,text,tokens,sent_tokens} when this session's agent is still
+ * running: `text` is all it would be sent before the next message. */
 char *chorus_context_inspect(const ChorusEngine *e, long long budget, const char *target);
 
 /* Every session in db_path, newest activity first. Does not need a

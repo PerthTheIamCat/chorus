@@ -10,6 +10,16 @@ struct ContextInspection: Codable, Equatable {
     var tokens: Int64
     var report: ContextReportData
     var target: ContextTargetPreview?
+    /// The agent still running for this session, and all it would be sent
+    /// next: it has the rest already.
+    var live: LiveAgentPreview?
+}
+
+struct LiveAgentPreview: Codable, Equatable {
+    var agent: String
+    var text: String
+    var tokens: Int64
+    var sent_tokens: Int64
 }
 
 struct ContextReportData: Codable, Equatable {

@@ -66,7 +66,7 @@ relay auto-failover 429/quota · compare (fork ต่อ agent) · projector เ
 **ยังต้องเพื่อน (แต่ไม่บล็อกอะไร)**:
 - **Gemini CLI — เอาออกแล้ว (20 ต.ค. 2026)** ไม่เคยมีใน `list_agents` ไม่ได้ติดตั้งบนเครื่องเพื่อน และไม่เคยถูกทดสอบ ฝั่ง Google ใช้ **Antigravity (`agy`)** ผ่าน `antigravity-acp` · การนำเข้า transcript ของ Gemini CLI (7.23) ยังอยู่
 - **ทดสอบกับ agent จริงทั้ง flow** — `scripts/smoke-real-agents.sh [claude codex antigravity]` บน Mac ที่ login แล้ว: เขียนไฟล์ได้ · agent ตัวที่สองรู้ว่าตัวแรกทำอะไร (จาก ledger) · relay ข้าม bridge ที่พัง — **ผ่านครบบน Mac ของเพื่อน 20 ต.ค. 2026** (claude/codex/antigravity เขียนไฟล์ได้ · codex รู้ไฟล์ของ claude จาก ledger · claude พัง → relay ไป codex) · ที่เจอระหว่างทาง: `~/.codex/config.toml` ตั้ง `gpt-6-astra` ซึ่งบัญชี ChatGPT ใช้ไม่ได้ (codex ตอบเป็นข้อความ `end_turn` ไม่ใช่ error → เดิม failover ไม่ทำงาน · แก้แล้วด้วย `handoff::is_refused_configuration` เฉพาะคำตอบสั้น ≤ 400 ตัวอักษร) · Antigravity ต้องเขียน `~/.gemini` ได้ และ bridge ต้องรับโหมด (`--dangerously-skip-permissions` เฉพาะโหมด agent) · โหมด "ถามก่อน" Antigravity ยังเขียนไม่ได้ (headless ถามสิทธิ์ไม่ได้)
-- **Claude bridge** — package ถูก rename เป็น `@zed-industries/claude-agent-acp` (ตัวเก่า `claude-code-acp` deprecated) · `bridge_for` ชี้ตัวใหม่แล้ว ถ้าเครื่องยังมีแต่ตัวเก่าให้ตั้ง `CHORUS_CLAUDE_BRIDGE="npx -y @zed-industries/claude-code-acp"` · เครื่องนี้ `claude` OAuth หมดอายุ → login ใหม่
+- **Claude bridge** — `@agentclientprotocol/claude-agent-acp` (เดิมอยู่ใต้ `@zed-industries` รุ่นนั้นหยุดที่ Opus 4.6) · ติดตั้งไว้ใน `~/.chorus/bridges` (7.39) · เปลี่ยนเองได้ด้วย `CHORUS_CLAUDE_BRIDGE`
 - **Ollama compaction** — ใช้ได้จริงแล้วผ่าน `chorus compact` (ไม่อยู่บน turn path อีกต่อไป) · `brew install ollama && ollama pull qwen2.5:3b` แล้วตั้ง `CHORUS_SUMMARY_MODEL`
 - **embedding + sqlite-vec** — ต้องตัดสิน dep (MLX / `NLEmbedding` / sqlite-vec)
 - **Seatbelt sandbox · notarize · .app bundle** — ต้อง Apple Developer account
@@ -125,6 +125,7 @@ cargo run -p chorus-cli -- demo          # เล่าทั้งเรื่�
 scripts/smoke-real-agents.sh            # e2e กับ agent จริงที่ login ไว้ (ส่ง request จริง ไม่กี่ครั้ง)
 python3 evals/handoff/live/eval.py --dry-run   # ตรวจ 16 เคส handoff สด (ไม่เรียก agent) · ไม่มี --dry-run = รันจริงกับ claude/codex ที่ login ไว้ · --matrix = ปิดทีละส่วน (evals/handoff/live/README.md)
 cargo run -p chorus-cli -- secrets [list|forget NAME|scan FILE]   # ชื่อ secret ที่จำไว้ (ไม่มีค่า) · scan บอกแค่บรรทัด+ชนิด
+cargo run -p chorus-cli -- bridges       # ติดตั้ง bridge ของ Codex/Claude ตามเวอร์ชันที่ตรึงไว้ ลง ~/.chorus/bridges (~800 MB)
 cargo run -p chorus-cli -- doctor        # ทำไมเทิร์นถึงรัน/ไม่รัน — agent, login, bridge, env, error ที่ failover ไม่รู้จัก
 cargo run -p chorus-cli -- sessions list                     # session ของ Claude Code / Codex / Gemini CLI ในเครื่อง
 cargo run -p chorus-cli -- sessions search "<คำ>"            # ค้นชื่อ/โฟลเดอร์/เนื้อหา
@@ -683,6 +684,17 @@ cache ใน `RepoMapCache` (หน่วยความจำ ไม่ลง�
 - ข้อความที่มาตอนซ่อนถูกวางทีเดียวตอนกลับมา ดูเหมือนคนเลื่อนขึ้น → `resume` จำไว้ว่าเดิมตามท้ายข้อความอยู่ไหม
 - `ThreadView` วาดแค่แถวท้าย ๆ ที่เต็มจอในเฟรมแรก แล้วค่อยใส่ที่เหลือ (`settled`)
 - ตอนวัด: `sample` และตัวอ่านหน้าจอผ่าน Accessibility ทำให้ตัวเลขสูงขึ้น · `apps/macos/build.sh release no-run` ยังทับ `~/Applications/Chorus.app`
+
+### 7.39 agent เปิดค้างระหว่างเทิร์น — `chorus-cli/src/live.rs` (29 ธ.ค. 2026 · ลองกับ Codex/Claude จริงผ่าน FFI ใต้ Seatbelt)
+
+- หลังเทิร์นที่จบดี โปรเซสของ agent อยู่ต่อ (หนึ่งตัวต่อ session, รวมทั้งแอปไม่เกิน 2, ว่าง 10 นาทีปิด) เทิร์นถัดไปส่งเฉพาะแถว ledger/ความจำ/คำแนะนำที่มันยังไม่เห็น · **ledger ยังเป็นความจริงเดียว: สงสัยเมื่อไหร่ให้ทิ้งแล้วเริ่มจาก context เต็ม** · เปิดเฉพาะแอป (`set_keep_agents` ใน FFI) · ปิดด้วย `CHORUS_LIVE_AGENT=off`
+- ไม่ใช้ตัวเดิมเมื่อ: เปลี่ยน agent/สิทธิ์/env, กดหยุด, ย้อนไฟล์, fact ที่เคยบอกไปถูกลบหรือแก้, context เกิน 70% หรือไม่รู้ขนาด, มีคำสั่งค้างเบื้องหลัง (`strays.rs`), Antigravity (bridge เปิด `agy` ใหม่ทุก prompt)
+- ทางส่งข้อความใหม่ต้องส่ง `TurnText { full, new }`: `new: None` = เริ่มใหม่เสมอ (handoff, reviewer) · ข้อความที่เพิ่มท้าย prompt ต้องอยู่ใน `sections` ไม่งั้นถูกส่งซ้ำทุกเทิร์น
+- taint ติดไปกับโปรเซส ไม่ใช่กับเทิร์น · agent ที่ตายก่อนส่งเฟรมแรกถูกลองใหม่หนึ่งครั้งด้วย context เต็ม
+- bridge: `chorus-acp/src/bridges.rs` ตรึงเวอร์ชันไว้ ติดตั้งเองเบื้องหลังครั้งแรก (`CHORUS_BRIDGE_INSTALL=off` ปิด) · ลำดับที่หา: env, ที่ติดตั้งไว้, PATH, `npx` · **ขยับเวอร์ชันต้องลองกับ agent จริงก่อน** · Claude รุ่นนี้บอกรายชื่อโมเดลทาง `configOptions` เท่านั้น และค่าใช้จ่ายเป็นยอดสะสมของโปรเซส
+- ร่างกลายเป็น session ตั้งแต่ตัวอักษรแรก (`ShellModel.startEarly`) เพราะ agent เปิดให้ session เท่านั้น · ออกไปโดยไม่ส่ง = ถูกลบ (`isAbandoned`) · ถ้ามี session อื่นเขียนโฟลเดอร์นั้นอยู่จะรอจนส่งจริง
+- วัดถึงคำแรก ("ตอบว่า ok", session สั้น, อย่างละครั้ง): ข้อความแรกแบบไม่อุ่น Codex 8.2 / Claude 5.5 วิ, อุ่นแล้ว 3.0 / 1.3 · ข้อความต่อไป Codex 1.8–2.1 (ปิดฟีเจอร์ 3.4–4.1), Claude 1.2–1.4 (ปิด 1.5–3.2) · สลับ agent ไปมายัง 5–7 วิ เพราะเริ่มใหม่
+- `cargo test -p chorus-cli` ใช้ `acp-probe` ที่ build ไว้ — แก้ mock แล้วต้อง `cargo build -p chorus-acp --bins` ก่อน (7.8)
 
 ### 7.2c ตัวตรวจ context ต้องอ่านอย่างเดียว (21 ต.ค. 2026 → 18 พ.ย. 2026)
 `Session::assemble_report` / `inspector::inspect` ประกอบ context เหมือนเทิร์นจริงแต่ **ไม่นับ `hits` ของความจำ** (`memory::ranked_with` แยกจาก `relevant_with` ที่นับ) — ถ้านับ ทุกครั้งที่เปิดแผงจะเปลี่ยนอันดับความจำของเทิร์นถัดไป · ผล `ContextReport` มาจาก bookkeeping ของ assembler เอง ไม่มี model call · ตัวเลข cache hit มาจาก `usage` ใน reply ของ `session/prompt` (bridge ทั้งสอง `inputTokens` **ไม่รวม** cache) ไม่ใช่ `usage_update` · preview "ถ้าส่งให้ agent อื่น" ใช้ `brief_for` ตัวเดียวกับ `handoff()` จึงเพี้ยนจากของจริงไม่ได้ · ขนาดหน้าต่างของ agent ที่ยังไม่เคยรันไม่มีทางรู้ (ACP ไม่ให้ถามก่อนเปิด session) → ใช้ budget เดิมและบอกผู้ใช้ ห้ามเดาเลข

@@ -302,12 +302,28 @@ private struct MemoryTab: View {
 
 private struct ContextTab: View {
     @EnvironmentObject private var engine: Engine
+    @EnvironmentObject private var shell: ShellModel
     @State private var inspection: ContextInspection?
     @State private var showRaw = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if let live = inspection?.live {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(shell.agentLabel(live.agent)) ยังเปิดอยู่และจำบทสนทนาได้")
+                            .font(Typo.ui).foregroundStyle(Palette.text)
+                        Text(live.tokens > 0
+                             ? "ข้อความถัดไปส่งเฉพาะของใหม่ \(live.tokens.formatted()) token รวมกับที่พิมพ์"
+                             : "ข้อความถัดไปส่งแค่สิ่งที่พิมพ์")
+                            .font(Typo.caption).foregroundStyle(Palette.text2)
+                        Text("ตัวเลขด้านล่างคือ context เต็ม ใช้เมื่อเปิด agent ใหม่หรือเปลี่ยนตัว")
+                            .font(Typo.caption).foregroundStyle(Palette.text3)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Palette.hover, in: RoundedRectangle(cornerRadius: 8))
+                }
                 if let r = inspection?.report {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(r.total_tokens.formatted()).font(.system(size: 22, weight: .medium, design: .monospaced))
@@ -412,10 +428,19 @@ struct ContextRawSheet: View {
     let inspection: ContextInspection?
     @Environment(\.dismiss) private var dismiss
 
+    private var shown: String {
+        let full = inspection?.text ?? ""
+        guard let live = inspection?.live else { return full }
+        let new = live.text.isEmpty ? "(ไม่มีอะไรใหม่ ส่งแค่สิ่งที่พิมพ์)" : live.text
+        return "── ส่งในข้อความถัดไป ──\n\(new)\n\n── context เต็ม ใช้เมื่อเปิด agent ใหม่ ──\n\(full)"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             SheetHeader(title: "สิ่งที่ agent จะเห็นในเทิร์นถัดไป",
-                        subtitle: "ประกอบใหม่ทุกเทิร์นจาก ledger · ไม่เขียนกลับลงดิสก์") { dismiss() }
+                        subtitle: inspection?.live == nil
+                            ? "ประกอบใหม่จาก ledger · ไม่เขียนกลับลงดิสก์"
+                            : "agent ตัวเดิมยังเปิดอยู่ จึงส่งเฉพาะของใหม่ · context เต็มอยู่ด้านล่าง") { dismiss() }
             Hairline()
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -434,7 +459,7 @@ struct ContextRawSheet: View {
                     Spacer()
                     Button("คัดลอกทั้งหมด") {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(inspection?.text ?? "", forType: .string)
+                        NSPasteboard.general.setString(shown, forType: .string)
                     }
                     .buttonStyle(SecondaryButtonStyle())
                 }
@@ -443,7 +468,7 @@ struct ContextRawSheet: View {
                 .background(Palette.sidebar)
                 Hairline(vertical: true)
                 ScrollView {
-                    Text(inspection?.text ?? "").font(Typo.mono).foregroundStyle(Palette.text).lineSpacing(3)
+                    Text(shown).font(Typo.mono).foregroundStyle(Palette.text).lineSpacing(3)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(20)
                 }

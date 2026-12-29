@@ -183,6 +183,10 @@ final class ShellModel: ObservableObject {
         let goal = s.goal.isEmpty
             ? engine.runtimes.first { $0.sessionID == s.id && $0.workdir == s.cwd }?.composer.lastPrompt ?? "" : s.goal
         let short = Self.shortTitle(goal)
+        // Same name as the draft it was a moment ago (`startEarly`).
+        if short.isEmpty, engine.runtimes.contains(where: { $0.isAbandoned && $0.sessionID == s.id && $0.workdir == s.cwd }) {
+            return "session ใหม่"
+        }
         return short.isEmpty ? "session #\(s.id)" : short
     }
 
@@ -324,6 +328,11 @@ final class ShellModel: ObservableObject {
         select(rt)
         syncModel()
         rt.refreshMetrics(db: rt.db)
+        // Not for a session only passed on the way to another.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self, weak rt] in
+            guard let self, let rt, rt === self.engine.current, !rt.busy else { return }
+            self.warmUp(rt)
+        }
     }
 
     private func select(_ rt: SessionRuntime) {
@@ -393,10 +402,32 @@ final class ShellModel: ObservableObject {
     /// Orchestra turns run with other modes, so they start cold as before.
     func warmUp(_ rt: SessionRuntime) {
         let c = rt.composer
+        if rt.draft != nil { return startEarly(rt) }
         guard !c.planNext, c.memoryChatRequest == nil, c.sessionMode != .orchestra, rt.isOpen,
               let a = agent(for: c.model), a.ready,
               let name = chain(for: a.id).first else { return }
         rt.prewarm(agent: name)
+    }
+
+    /// An agent is started for a session, and a draft is not one yet. Typing in
+    /// it means a message is coming, so create the session now; `Engine` deletes
+    /// it if it is left without one. Not while another session writes here:
+    /// whether this one needs its own copy is decided when it is created.
+    private func startEarly(_ rt: SessionRuntime) {
+        let c = rt.composer
+        guard !rt.opening, !c.text.isEmpty, c.memoryChatRequest == nil,
+              !engine.runtimes.contains(where: { $0.busy && $0.folder == rt.folder }) else { return }
+        rt.startedEarly = true
+        c.sendWhenOpen = nil
+        rt.commitDraft { [weak self] in
+            guard let self else { return }
+            if let thenNew = c.sendWhenOpen, rt === self.engine.current {
+                c.sendWhenOpen = nil
+                self.send(thenNew: thenNew)
+            } else {
+                self.warmUp(rt)
+            }
+        }
     }
 
     /// The person picked a model. Another provider's model prepares the
@@ -453,7 +484,11 @@ final class ShellModel: ObservableObject {
     func send(thenNew: Bool = false) {
         let rt = engine.current, c = rt.composer
         // The sidebar already shows the next session: this text is not for it.
-        guard !engine.switching, !rt.opening else { return }
+        guard !engine.switching else { return }
+        guard !rt.opening else {
+            if rt.startedEarly { c.sendWhenOpen = thenNew }
+            return
+        }
         let raw = c.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty || !c.attachments.isEmpty else { return }
         guard c.importing == 0 else { c.hint = "รอแนบไฟล์ให้เสร็จก่อนส่ง"; return }

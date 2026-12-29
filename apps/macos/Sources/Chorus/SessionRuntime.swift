@@ -117,6 +117,12 @@ final class SessionRuntime: ObservableObject, CoreJSON {
 
     private var ioQueue: DispatchQueue { Engine.ioQueue }
 
+    /// Created while its first message was still being typed, so the agent
+    /// could start meanwhile (`ShellModel.warmUp`).
+    var startedEarly = false
+    /// Created early and never used: nothing to keep once it is left.
+    var isAbandoned: Bool { startedEarly && events.isEmpty && canClose }
+
     /// The Rust handle is open.
     var isOpen: Bool { handle != nil }
 

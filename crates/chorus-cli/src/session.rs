@@ -25,7 +25,7 @@ use chorus_core::projector::{self, AgentFile, Drift, Projection};
 use chorus_core::render::ContextItem;
 use chorus_core::secrets;
 use chorus_core::skills;
-use chorus_core::tokens::{CachedCounter, HeuristicCounter};
+use chorus_core::tokens::{CachedCounter, HeuristicCounter, TokenCounter};
 use chorus_core::{actor, ledger, memory, usage, Event, EventKind, NewEvent, Store};
 use std::path::{Path, PathBuf};
 
@@ -1015,6 +1015,31 @@ pub struct Session {
     /// (`account_memory`) is what writes the counters (7.2b: assembling makes
     /// nothing).
     injected_facts: std::sync::Mutex<Vec<i64>>,
+    /// Keep the agent running between this session's turns (`crate::live`).
+    /// Off for whoever runs one turn and leaves: the CLI, children, lanes.
+    keep_agents: bool,
+    /// Names this handle in the idle-agent registry.
+    live_owner: u64,
+    /// The agent of the turn in flight, until the ledger has the turn.
+    /// Anything that fails in between drops it.
+    held_agent: std::sync::Mutex<Option<crate::live::Live>>,
+}
+
+/// What a turn sends. `full` stands on its own: the session as the ledger has
+/// it, plus the message. `new` is what an agent that already has the
+/// conversation needs instead; turns without it always start a fresh agent and
+/// never leave one running.
+struct TurnText<'a> {
+    full: &'a str,
+    new: Option<&'a NewText>,
+}
+
+struct NewText {
+    instruction: String,
+    /// The prepared handoff brief riding with the message.
+    brief: Option<String>,
+    /// Newest ledger row before this turn wrote anything.
+    known_to: i64,
 }
 
 /// What an agent is told about the rest of its project. Names and absolute
@@ -1291,8 +1316,50 @@ pub const PLAN_APPROVED_PROMPT: &str =
 /// symbols are ones the agent would look up itself anyway (Aider's default).
 const REPO_MAP_MAX_TOKENS: i64 = 1024;
 
+/// Ledger rows a turn looks back over.
+const HISTORY: usize = 400;
+
+/// News for a running agent beyond this is a sign to start afresh.
+const DELTA_MAX_TOKENS: i64 = 30_000;
+
+fn tool_refs_on() -> bool {
+    !std::env::var("CHORUS_R1_TOOL_REFS").is_ok_and(|v| v == "off")
+}
+
+/// Rows that tell an agent nothing: a call that only reports it finished, and
+/// Chorus's own bookkeeping.
+fn worth_sending(e: &Event, body: &str) -> bool {
+    match e.kind {
+        EventKind::ToolResult => !is_bare_success(body),
+        EventKind::Decision => !chorus_core::journal::is_marker(body),
+        _ => true,
+    }
+}
+
+/// The tool calls of a turn, its provider subagents' included.
+fn calls(outcome: &TurnOutcome) -> Vec<(&str, &str)> {
+    let all = outcome.children.iter().flat_map(|c| &c.events).chain(&outcome.events);
+    all.filter_map(|e| match e {
+        AgentEvent::ToolCall { title, kind } => Some((title.as_str(), kind.as_str())),
+        _ => None,
+    })
+    .collect()
+}
+
+/// What the agent already running for this session would be sent next.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LivePreview {
+    pub agent: String,
+    /// The new part, without the message still to be typed.
+    pub text: String,
+    pub tokens: i64,
+    /// What Chorus has sent it so far.
+    pub sent_tokens: i64,
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
+        crate::live::forget_owner(self.live_owner);
         chorus_core::agent_control::unregister_child_runner(
             self.store.conn(),
             self.sess,
@@ -1470,6 +1537,9 @@ impl Session {
             hide_secret_files: true,
             project_folders: Vec::new(),
             injected_facts: std::sync::Mutex::new(Vec::new()),
+            keep_agents: false,
+            live_owner: crate::live::next_owner(),
+            held_agent: std::sync::Mutex::new(None),
         })
     }
 
@@ -1536,6 +1606,9 @@ impl Session {
             hide_secret_files: true,
             project_folders: Vec::new(),
             injected_facts: std::sync::Mutex::new(Vec::new()),
+            keep_agents: false,
+            live_owner: crate::live::next_owner(),
+            held_agent: std::sync::Mutex::new(None),
         })
     }
 
@@ -1886,6 +1959,9 @@ impl Session {
         anyhow::ensure!(!target.is_empty(), "no checkpoint to restore to");
         let _folder = crate::turns::hold(&self.store_key(), self.sess, &[&self.cwd])?;
         ck.restore(target)?;
+        // Nothing in the ledger says the files went back, so an agent that
+        // remembers them must not go on from what it remembers.
+        crate::live::forget(&self.store_key(), self.sess);
         Ok(())
     }
 
@@ -1950,6 +2026,11 @@ impl Session {
         // the Handoff event first (so the thread draws the divider), the brief
         // ahead of the instruction (first message carries the handoff).
         let mut prompt = prompt;
+        let mut new = NewText {
+            instruction: user_text.to_string(),
+            brief: None,
+            known_to: self.head_seq(),
+        };
         if let Some((to, brief)) = self.prepared_handoff.take() {
             let base = |n: &str| n.split('@').next().unwrap_or(n).to_string();
             if base(&to) == base(agent_name) {
@@ -1958,7 +2039,9 @@ impl Session {
                     &NewEvent::new(self.sess, EventKind::Handoff, agent_actor, brief.to_json()),
                 )?;
                 self.announce(seq);
-                prompt = format!("{}\n\n---\n{prompt}", brief.render_markdown());
+                let brief = brief.render_markdown();
+                prompt = format!("{brief}\n\n---\n{prompt}");
+                new.brief = Some(brief);
             }
         }
 
@@ -1971,8 +2054,9 @@ impl Session {
         self.announce(user_seq);
         self.mark_rewind_point(user_seq, user_text);
         let bridge = self.resolve_bridge(agent_name, &[]);
-        let outcome = self.one_turn(agent_name, &bridge, &prompt, policy, attachment_ids)?;
-        let agent_seqs = self.persist_outcome(&outcome, agent_actor, user_seq)?;
+        let text = TurnText { full: &prompt, new: Some(&new) };
+        let outcome = self.one_turn(agent_name, &bridge, text, policy, attachment_ids);
+        let (outcome, agent_seqs) = self.settle(outcome, agent_actor, user_seq)?;
         self.turn_end_git_head = real_git_head(&self.cwd);
 
         Ok(TurnReport {
@@ -2019,7 +2103,7 @@ impl Session {
         // Verify + Resume: the incoming agent's first turn is the brief.
         let bridge = self.resolve_bridge(to, &[]);
         let prompt = self.with_global_memory(brief.render_markdown())?;
-        let outcome = self.one_turn(to, &bridge, &prompt, policy, &[])?;
+        let outcome = self.one_turn(to, &bridge, TurnText { full: &prompt, new: None }, policy, &[])?;
         let agent_seqs = self.persist_outcome(&outcome, to_actor, handoff_seq)?;
 
         Ok(HandoffResult {
@@ -2865,7 +2949,7 @@ impl Session {
         touch: bool,
     ) -> Result<chorus_core::context::Assembled> {
         let c = self.store.conn();
-        let events = ledger::history(c, self.sess, 400)?;
+        let events = ledger::history(c, self.sess, HISTORY)?;
         let bodies: Vec<(Event, String)> = events
             .into_iter()
             .map(|e| {
@@ -2887,59 +2971,16 @@ impl Session {
         // Failures stay: those change what the next agent should do.
         let bodies: Vec<(Event, String)> = bodies
             .into_iter()
-            .filter(|(e, body)| e.kind != EventKind::ToolResult || !is_bare_success(body))
-            .filter(|(e, body)| e.kind != EventKind::Decision || !chorus_core::journal::is_marker(body))
+            .filter(|(e, body)| worth_sending(e, body))
             .collect();
 
         let n = bodies.len();
-        let tool_refs = !std::env::var("CHORUS_R1_TOOL_REFS").is_ok_and(|v| v == "off");
+        let tool_refs = tool_refs_on();
         let turns: Vec<TurnItem> = bodies
             .iter()
             .enumerate()
             .map(|(i, (e, body))| {
-                // Storage ≠ context (rule 2.1): a handoff is stored as the full
-                // brief but costs one line here, on every rung.
-                if e.kind == EventKind::Handoff {
-                    if let Some(line) = chorus_core::handoff::context_line(body) {
-                        return TurnItem {
-                            text_l1: Some(line.clone()),
-                            text_l2: Some(line.clone()),
-                            text_l0: line,
-                            age: n - 1 - i,
-                            key: None,
-                        };
-                    }
-                }
-                let who = actor::name(c, e.actor).unwrap_or_else(|_| "?".into());
-                // A tool result that printed something: recent ones keep an
-                // excerpt, older ones become one line with a blob reference.
-                // The compacted rungs are for prose; they would only cut the
-                // output mid-line.
-                if tool_refs && e.kind == EventKind::ToolResult {
-                    if let Some((l0, older)) = chorus_core::render::tool_result_rungs(
-                        body,
-                        e.blob.as_ref().map(|b| b.0.as_str()),
-                    ) {
-                        return TurnItem {
-                            text_l0: format!("{who}: {l0}"),
-                            text_l1: Some(format!("{who}: {older}")),
-                            text_l2: Some(format!("{who}: {older}")),
-                            age: n - 1 - i,
-                            key: None,
-                        };
-                    }
-                }
-                let r = match rungs.get(&e.seq) {
-                    Some(r) => r.clone(),
-                    None => compaction::rungs_for(&compaction::Extractive, body),
-                };
-                TurnItem {
-                    text_l1: Some(format!("{who}: {}", r.l1)),
-                    text_l2: Some(format!("{who}: {}", r.l2)),
-                    text_l0: format!("{who}: {body}"),
-                    age: n - 1 - i,
-                    key: e.blob.as_ref().map(|b| b.0.clone()),
-                }
+                self.turn_item(e, body, rungs.get(&e.seq), n - 1 - i, tool_refs)
             })
             .collect();
 
@@ -3053,6 +3094,61 @@ impl Session {
         Ok(assembled)
     }
 
+    /// One ledger row as the model reads it, on each rung.
+    fn turn_item(
+        &self,
+        e: &Event,
+        body: &str,
+        rungs: Option<&compaction::Rungs>,
+        age: usize,
+        tool_refs: bool,
+    ) -> TurnItem {
+        let c = self.store.conn();
+        // Storage ≠ context (rule 2.1): a handoff is stored as the full
+        // brief but costs one line here, on every rung.
+        if e.kind == EventKind::Handoff {
+            if let Some(line) = chorus_core::handoff::context_line(body) {
+                return TurnItem {
+                    text_l1: Some(line.clone()),
+                    text_l2: Some(line.clone()),
+                    text_l0: line,
+                    age,
+                    key: None,
+                };
+            }
+        }
+        let who = actor::name(c, e.actor).unwrap_or_else(|_| "?".into());
+        // A tool result that printed something: recent ones keep an
+        // excerpt, older ones become one line with a blob reference.
+        // The compacted rungs are for prose; they would only cut the
+        // output mid-line.
+        if tool_refs && e.kind == EventKind::ToolResult {
+            if let Some((l0, older)) = chorus_core::render::tool_result_rungs(
+                body,
+                e.blob.as_ref().map(|b| b.0.as_str()),
+            ) {
+                return TurnItem {
+                    text_l0: format!("{who}: {l0}"),
+                    text_l1: Some(format!("{who}: {older}")),
+                    text_l2: Some(format!("{who}: {older}")),
+                    age,
+                    key: None,
+                };
+            }
+        }
+        let r = match rungs {
+            Some(r) => r.clone(),
+            None => compaction::rungs_for(&compaction::Extractive, body),
+        };
+        TurnItem {
+            text_l1: Some(format!("{who}: {}", r.l1)),
+            text_l2: Some(format!("{who}: {}", r.l2)),
+            text_l0: format!("{who}: {body}"),
+            age,
+            key: e.blob.as_ref().map(|b| b.0.clone()),
+        }
+    }
+
     /// The turn's epilogue for memory: count the facts this turn's context
     /// carried as injected, and those the agent's output then touched as
     /// referenced (schema v9). Best effort — a counter that cannot be written
@@ -3112,7 +3208,7 @@ impl Session {
         &self,
         agent_name: &str,
         bridge: &[String],
-        text: &str,
+        text: TurnText<'_>,
         policy: Policy,
         attachment_ids: &[i64],
     ) -> Result<TurnOutcome> {
@@ -3369,7 +3465,7 @@ impl Session {
         &self,
         agent_name: &str,
         bridge: &[String],
-        text: &str,
+        text: TurnText<'_>,
         mode: &str,
         profile: sandbox::Profile,
         attachment_ids: &[i64],
@@ -3392,7 +3488,7 @@ impl Session {
         &self,
         agent_name: &str,
         bridge: &[String],
-        text: &str,
+        text: TurnText<'_>,
         mode: &str,
         profile: sandbox::Profile,
         attachment_ids: &[i64],
@@ -3408,22 +3504,37 @@ impl Session {
             named,
             requested,
             project_env,
-        } = self.bridge_launch(agent_name, bridge, text, mode, profile)?;
+        } = self.bridge_launch(agent_name, bridge, text.full, mode, profile)?;
         let mode: &str = &mode;
         if self.memory_review_turn {
             // Text in, text out: no tools, no project prompt additions.
             let mut agent = CodexAgent::start(&self.cwd, cfg)?;
-            return agent.prompt(text, &mut |_| Permission::Deny);
+            return agent.prompt(text.full, &mut |_| Permission::Deny);
         }
-        // Warm the next bridge while this one answers, so the next turn skips
-        // npx + initialize + session/new. Only when the environment carries
-        // nothing this prompt asked for: a secret named here may not be named
-        // next turn, and a process holding it would sit idle for nothing.
-        if named.is_empty() {
+        // The agent stays for the next turn when nothing speaks against it: no
+        // secret of this message in its environment, and a bridge that keeps
+        // a conversation.
+        let key = chorus_acp::codex::warm::key(&self.cwd, &cfg)
+            .filter(|_| self.keep_agents && named.is_empty())
+            .filter(|_| crate::live::enabled() && crate::live::remembers(agent_name));
+        let kept = match (key, text.new) {
+            (Some(key), Some(new)) => self.take_live(agent_name, key, cfg.model.as_deref(), new)?,
+            _ => None,
+        };
+        let start = || CodexAgent::start(&self.cwd, cfg.clone()).with_context(|| format!("start {agent_name}"));
+        let continues = kept.is_some();
+        let (mut agent, mut book, body) = match kept {
+            Some((agent, book, delta)) => (agent, book, delta),
+            None => (start()?, crate::live::Book::default(), text.full.to_string()),
+        };
+        // One that will not stay: warm the next bridge while this one answers,
+        // so the next turn skips starting it. After `start`, which would take
+        // it. Only when the environment carries nothing this prompt asked for:
+        // a secret named here may not be named next turn, and a process
+        // holding it would sit idle for nothing.
+        if key.is_none() && named.is_empty() {
             chorus_acp::codex::warm::prewarm(&self.cwd, &cfg);
         }
-        let mut agent =
-            CodexAgent::start(&self.cwd, cfg).with_context(|| format!("start {agent_name}"))?;
         note_mode(agent_name, agent.mode(), self.log_permissions);
         if self.log_permissions {
             match (self.model_pin(agent_name).as_ref(), agent.model()) {
@@ -3441,30 +3552,31 @@ impl Session {
                 (None, None) => {}
             }
         }
-        let mut prompt_text = text.to_string();
+        // What Chorus adds to the message. An agent that already has a section
+        // word for word is not sent it again.
+        let mut sections: Vec<String> = Vec::new();
         let instructions = integration_catalog::project_instructions(self.project_dir())
             .context("load enabled catalog instructions")?;
         if !instructions.is_empty() {
-            prompt_text.push_str("\n\nEnabled Chorus tool guidance:\n");
+            let mut s = String::from("\n\nEnabled Chorus tool guidance:\n");
             for instruction in instructions {
-                prompt_text.push_str("- ");
-                prompt_text.push_str(&instruction);
-                prompt_text.push('\n');
+                s.push_str(&format!("- {instruction}\n"));
             }
+            sections.push(s);
         }
         // Agents skip a tool they were only told about at connect time and
         // answer "remembered" from their own head, so the rule rides with
-        // every turn. Costs one line; the fact then reaches the Memory pane.
+        // the message. Costs one line; the fact then reaches the Memory pane.
         if self.mcp.is_some() {
-            prompt_text.push_str(
+            sections.push(
                 "\n\n(Chorus: if the user asks you to remember something, or states a durable \
                  project fact, call the `memory_propose` tool with it. Do not just say you \
-                 remembered it.)\n",
+                 remembered it.)\n".into(),
             );
             if chorus_core::orchestra_plan::child_of(self.store.conn(), self.sess).is_some() {
-                prompt_text.push_str(CHILD_AGENT_HINT);
+                sections.push(CHILD_AGENT_HINT.into());
             } else {
-                prompt_text.push_str(
+                sections.push(
                     "(Chorus: Multi-agent orchestration is enabled, but split only when it pays off: \
                      spawn with `chorus_spawn_agent` only if there are at least two parts that do not \
                      depend on each other and do not touch the same files. Sequential coding, or work \
@@ -3478,59 +3590,67 @@ impl Session {
                      `chorus_ask_provider`. Coordinate with `chorus_wait_agent` and \
                      `chorus_collect_results`, and track progress with `chorus_update_checklist`. \
                      Questions from your agents arrive as messages; answer with \
-                     `chorus_send_message`.)\n",
+                     `chorus_send_message`.)\n".into(),
                 );
-                prompt_text.push_str(&chorus_core::orchestra_plan::lead_digest(
+                sections.push(chorus_core::orchestra_plan::lead_digest(
                     self.store.conn(),
                     self.sess,
                 ));
             }
         }
-        if self.plan_turn {
-            prompt_text.push_str(PLAN_MODE_GUIDANCE);
-        }
-        prompt_text.push_str(honesty_guidance());
+        // About this turn, so it is said every time.
+        let plan = if self.plan_turn { PLAN_MODE_GUIDANCE } else { "" };
+        sections.push(honesty_guidance().into());
         if chorus_core::ask_user::available(self.store.conn(), self.sess) {
-            prompt_text.push_str(ASK_USER_HINT);
+            sections.push(ASK_USER_HINT.into());
         }
         if chorus_core::request_secret::available(self.store.conn(), self.sess) {
-            prompt_text.push_str(REQUEST_SECRET_HINT);
+            sections.push(REQUEST_SECRET_HINT.into());
         }
         if chorus_core::variants::available(self.store.conn(), self.sess) {
-            prompt_text.push_str(VARIANTS_HINT);
+            sections.push(VARIANTS_HINT.into());
         }
         if !named.is_empty() {
-            prompt_text.push_str(secrets::AGENT_GUIDANCE);
+            sections.push(secrets::AGENT_GUIDANCE.into());
         }
-        prompt_text.push_str(&secrets::project_env_guidance(&project_env.names));
-        prompt_text.push_str(&secrets::requested_guidance(&requested.names));
+        sections.push(secrets::project_env_guidance(&project_env.names));
+        sections.push(secrets::requested_guidance(&requested.names));
         // Without the sandbox nothing stops writes there anyway, so "edit" is
         // true whenever the mode lets the agent write at all.
-        prompt_text.push_str(&project_folders_guidance(
+        sections.push(project_folders_guidance(
             &self.project_folders,
             mode != "read-only",
         ));
         if let Some(project) = &self.copy_of {
-            prompt_text.push_str(&copy_guidance(&self.cwd, project, &self.read_folders));
+            sections.push(copy_guidance(&self.cwd, project, &self.read_folders));
         }
         let available: Vec<_> = attachments::list(self.store.conn(), self.sess)?
             .into_iter()
             .filter(|a| a.status == "sent")
             .collect();
         if !available.is_empty() {
-            prompt_text.push_str("\n\nSession files available through Chorus MCP tools attachment_list and attachment_read:\n");
+            let mut s = String::from("\n\nSession files available through Chorus MCP tools attachment_list and attachment_read:\n");
             for a in &available {
                 let safe_name: String = a.name.chars().filter(|c| !c.is_control()).collect();
-                prompt_text.push_str(&format!(
+                s.push_str(&format!(
                     "- id {}: {} ({}, {} bytes)\n",
                     a.id, safe_name, a.media_type, a.size
                 ));
             }
-            prompt_text.push_str(
+            s.push_str(
                 "Open older files only when needed; a listed name is not the file content.\n",
             );
+            sections.push(s);
         }
-        let mut blocks = vec![serde_json::json!({ "type": "text", "text": prompt_text })];
+        let compose = |body: &str, sent: &str| {
+            let mut text = body.to_string();
+            for s in sections.iter().filter(|s| !sent.contains(s.as_str())) {
+                text.push_str(s);
+            }
+            text.push_str(plan);
+            text
+        };
+        let mut files = Vec::new();
         for id in attachment_ids {
             let (meta, bytes, mime) =
                 attachments::get_for_agent(self.store.conn(), self.sess, *id)?;
@@ -3540,7 +3660,7 @@ impl Session {
                     "{agent_name} does not advertise image input for {}",
                     meta.name
                 );
-                blocks.push(serde_json::json!({
+                files.push(serde_json::json!({
                     "type": "image",
                     "mimeType": mime,
                     "data": attachments::encode_base64(&bytes),
@@ -3554,7 +3674,7 @@ impl Session {
                     .with_context(|| format!("attachment {} is not valid UTF-8", meta.name))?;
                 let content = mask_secrets(&content);
                 if content.chars().count() <= 12_000 && agent.supports_embedded_context() {
-                    blocks.push(serde_json::json!({
+                    files.push(serde_json::json!({
                         "type": "resource",
                         "resource": {
                             "uri": format!("chorus://attachment/{}", meta.id),
@@ -3569,7 +3689,7 @@ impl Session {
                     } else {
                         ""
                     };
-                    blocks.push(serde_json::json!({
+                    files.push(serde_json::json!({
                         "type": "text",
                         "text": format!("Attachment {} (id {}):\n{}{}", meta.name, meta.id, excerpt, suffix),
                     }));
@@ -3679,6 +3799,7 @@ impl Session {
         // to the person. See `taint_gate`.
         let gate = crate::taint_gate::Gate {
             judge: self.taint_judge(),
+            carried: book.taint.clone(),
             free_hand,
             asker: chorus_core::ask_user::asker(self.store.conn(), self.sess),
             agent: agent_name.to_string(),
@@ -3686,6 +3807,11 @@ impl Session {
         };
         if let Some(asker) = gate.computer_asker() {
             computer::set_asker_default(self.store.conn(), self.sess, asker);
+        }
+        // The gate was opened clean for this turn; what the agent remembers
+        // is not.
+        if book.taint.is_some() {
+            computer::taint(&computer::gate_key(self.store.conn()), self.sess);
         }
         let taint_judge = gate.judge.clone();
         let (gate_db, gate_sess) = (computer::gate_key(self.store.conn()), self.sess);
@@ -3697,7 +3823,38 @@ impl Session {
             },
         )));
         let mut gated = |ask: &PermissionAsk| gate.decide(ask, &mut *decide);
-        let out = agent.prompt_blocks(blocks, &mut gated).context("agent turn");
+        let mut send = |agent: &mut CodexAgent, prompt: &str| {
+            let mut blocks = vec![serde_json::json!({ "type": "text", "text": prompt })];
+            blocks.extend(files.iter().cloned());
+            // Listing processes takes a moment; the prompt does not wait for
+            // it, and the agent runs nothing that soon.
+            let before = key.map(|_| std::thread::spawn(chorus_acp::strays::before));
+            let out = agent.prompt_blocks(blocks, &mut gated).context("agent turn");
+            (out, before.and_then(|b| b.join().ok()))
+        };
+        let mut prompt = compose(&body, &book.sent);
+        let (mut out, mut before) = send(&mut agent, &prompt);
+        // It went away between turns and did nothing with this message, so the
+        // person need not know: a new one gets the whole session. Once, and
+        // never after a sign of work or for a limit, which a new one meets too.
+        if let Err(e) = &out {
+            let msg = format!("{e:#}");
+            if continues
+                && agent.frames() == 0
+                && !chorus_acp::was_cancelled()
+                && !matches!(
+                    HandoffReason::from_failure(&msg),
+                    Some(HandoffReason::RateLimit | HandoffReason::QuotaExhausted)
+                )
+                && !crate::limits::is_auth_failure(&msg)
+            {
+                drop(agent);
+                agent = start()?;
+                book = crate::live::Book::default();
+                prompt = compose(text.full, "");
+                (out, before) = send(&mut agent, &prompt);
+            }
+        }
         chorus_acp::set_tool_kind_observer(previous_kind);
         chorus_acp::set_tool_observer(previous_tool);
         chorus_acp::set_usage_observer(previous);
@@ -3719,7 +3876,200 @@ impl Session {
             // A failed turn never reaches `persist_outcome`.
             self.flush_loop_notes();
         }
+        if let (Ok(outcome), Some(key), Some(new)) = (&out, key, text.new) {
+            let mut roots = vec![self.cwd.clone()];
+            roots.extend(self.project_folders.iter().cloned());
+            let keep = outcome.stop_reason == "end_turn"
+                && !refused(&outcome.message)
+                && !chorus_acp::was_cancelled()
+                && crate::live::has_room(outcome.context_used, outcome.context_window)
+                && agent.is_alive()
+                && before.is_some_and(|b| !b.left_something(agent.pid(), &roots));
+            if keep {
+                agent.release();
+                book.agent = agent_name.to_string();
+                book.seen_seq = new.known_to;
+                book.sent.push_str(&prompt);
+                book.facts = self.active_facts()?;
+                book.facts.retain(|f| book.sent.contains(f.as_str()));
+                book.taint = gate.judge.taint_of(calls(outcome)).or(book.taint);
+                if let Ok(mut held) = self.held_agent.lock() {
+                    *held = Some(crate::live::Live { agent, book, key });
+                }
+            } else {
+                chorus_acp::codex::warm::prewarm(&self.cwd, &cfg);
+            }
+        }
         out
+    }
+
+    /// Record a finished turn, and only then let its agent wait for the next
+    /// one: an agent that knows of a turn the ledger lost would be a second
+    /// source of truth.
+    fn settle(
+        &self,
+        outcome: Result<TurnOutcome>,
+        agent_actor: i64,
+        parent: i64,
+    ) -> Result<(TurnOutcome, Vec<i64>)> {
+        let held = self.held_agent.lock().ok().and_then(|mut h| h.take());
+        let outcome = outcome?;
+        let seqs = self.persist_outcome(&outcome, agent_actor, parent)?;
+        if let Some(mut live) = held {
+            // Rows other people and agents wrote meanwhile are news to it. Its
+            // own are not: this turn's message and events, and what its tool
+            // calls recorded on the way.
+            let rows = ledger::history(self.store.conn(), self.sess, HISTORY)?;
+            live.book.unseen = rows
+                .iter()
+                .filter(|e| e.seq > live.book.seen_seq && e.seq != parent)
+                .filter(|e| e.kind != EventKind::Handoff)
+                .filter(|e| {
+                    e.actor != agent_actor
+                        || (e.kind != EventKind::ToolCall && !seqs.contains(&e.seq))
+                })
+                .map(|e| e.seq)
+                .collect();
+            live.book.seen_seq = rows.last().map_or(live.book.seen_seq, |e| e.seq);
+            crate::live::put(self.live_owner, &self.store_key(), self.sess, live);
+        }
+        Ok((outcome, seqs))
+    }
+
+    /// This session's running agent and what to tell it, when the turn can go
+    /// on in it. Whatever does not fit is stopped here.
+    fn take_live(
+        &self,
+        agent_name: &str,
+        key: u64,
+        model: Option<&str>,
+        new: &NewText,
+    ) -> Result<Option<(CodexAgent, crate::live::Book, String)>> {
+        let Some(live) = crate::live::take(&self.store_key(), self.sess) else {
+            return Ok(None);
+        };
+        let crate::live::Live { mut agent, book, key: had } = live;
+        if book.agent != agent_name || had != key {
+            return Ok(None);
+        }
+        // The full context was just assembled for the same message, so the
+        // facts that go with it are known without ranking them again.
+        let ids = self.injected_facts.lock().map(|h| h.clone()).unwrap_or_default();
+        let facts = memory::fact_texts(self.mem_store().conn(), &ids)?
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        let Some(delta) = self.delta(&book, new, facts)? else {
+            return Ok(None);
+        };
+        if !agent.resume() || !agent.use_model(model) {
+            return Ok(None);
+        }
+        Ok(Some((agent, book, delta)))
+    }
+
+    /// What an agent with `book` has not been told. `None` when it is better
+    /// started afresh: a fact it was given no longer holds, or so much
+    /// happened without it that the assembled context is shorter.
+    fn delta(
+        &self,
+        book: &crate::live::Book,
+        new: &NewText,
+        mut facts: Vec<String>,
+    ) -> Result<Option<String>> {
+        let active = self.active_facts()?;
+        if book.facts.iter().any(|f| !active.contains(f)) {
+            return Ok(None);
+        }
+        let c = self.store.conn();
+        let rows = ledger::history(c, self.sess, HISTORY)?;
+        if rows.len() == HISTORY && rows.first().is_some_and(|e| e.seq > book.seen_seq) {
+            return Ok(None);
+        }
+        let mut lines = Vec::new();
+        for e in rows.iter().filter(|e| {
+            e.seq <= new.known_to && (e.seq > book.seen_seq || book.unseen.contains(&e.seq))
+        }) {
+            let body = ledger::body(c, e)?;
+            if worth_sending(e, &body) {
+                lines.push(self.turn_item(e, &body, None, 0, tool_refs_on()).text_l0);
+            }
+        }
+        facts.extend(self.global_facts(&new.instruction)?.into_iter().map(|f| f.text));
+        facts.retain(|f| !book.sent.contains(f.as_str()));
+        facts.dedup();
+
+        let mut text = String::new();
+        if !lines.is_empty() {
+            text.push_str("Since your last turn in this session:\n");
+            text.push_str(&lines.join("\n"));
+            text.push_str("\n\n");
+        }
+        if !facts.is_empty() {
+            text.push_str("Also remembered for this project:\n");
+            for f in &facts {
+                text.push_str(&format!("- {f}\n"));
+            }
+            text.push('\n');
+        }
+        if let Some(brief) = &new.brief {
+            text.push_str(brief);
+            text.push_str("\n\n");
+        }
+        if HeuristicCounter.count(&text) > DELTA_MAX_TOKENS {
+            return Ok(None);
+        }
+        if text.is_empty() {
+            return Ok(Some(new.instruction.clone()));
+        }
+        Ok(Some(format!("{text}---\nNew instruction:\n{}", new.instruction)))
+    }
+
+    /// The agent waiting for this session's next message and what it would be
+    /// sent, for the inspector. Looks only.
+    pub fn live_preview(&self, instruction: Option<&str>) -> Result<Option<LivePreview>> {
+        let Some((book, _)) = crate::live::peek(&self.store_key(), self.sess) else {
+            return Ok(None);
+        };
+        let new = NewText {
+            instruction: instruction.unwrap_or("").to_string(),
+            brief: None,
+            known_to: self.head_seq(),
+        };
+        let embedder = chorus_core::embedding::from_env();
+        let facts = memory::ranked_with(
+            self.mem_store().conn(),
+            1,
+            &new.instruction,
+            12,
+            embedder.as_deref(),
+        )?;
+        let facts = if new.instruction.is_empty() {
+            Vec::new()
+        } else {
+            facts.into_iter().map(|(f, _)| f.text).collect()
+        };
+        Ok(self.delta(&book, &new, facts)?.map(|text| LivePreview {
+            agent: book.agent.clone(),
+            tokens: HeuristicCounter.count(&text),
+            sent_tokens: HeuristicCounter.count(&book.sent),
+            text,
+        }))
+    }
+
+    /// Every memory fact that holds now, without counting any as used.
+    fn active_facts(&self) -> Result<Vec<String>> {
+        let mut all = memory::ranked_with(self.mem_store().conn(), 1, "", 1000, None)?;
+        if let Some(global) = &self.global_memory {
+            all.extend(memory::ranked_with(global.conn(), 0, "", 1000, None)?);
+        }
+        Ok(all.into_iter().map(|(f, _)| f.text).collect())
+    }
+
+    /// Keep agents running between this session's turns. For hosts that stay
+    /// open, like the app.
+    pub fn set_keep_agents(&mut self, on: bool) {
+        self.keep_agents = on;
     }
 
     /// Everything needed to start the bridge for one turn: the sandboxed
@@ -3879,9 +4229,17 @@ impl Session {
     /// sandbox as [`Session::run_auto`], or the warm bridge would not match.
     /// Best-effort: any failure just means a cold start.
     pub fn prewarm(&self, agent_name: &str) {
+        if self.forced_bridge.is_none() {
+            chorus_acp::bridges::install_in_background(agent_name);
+        }
         let bridge = self.resolve_bridge(agent_name, &[]);
         let (mode, profile) = (AUTO_MODE, Policy::AllowAll.sandbox_profile());
         if let Ok(l) = self.bridge_launch(agent_name, &bridge, "", mode, profile) {
+            let key = chorus_acp::codex::warm::key(&self.cwd, &l.cfg);
+            let waiting = crate::live::peek(&self.store_key(), self.sess);
+            if waiting.is_some_and(|(b, k)| b.agent == agent_name && Some(k) == key) {
+                return;
+            }
             chorus_acp::codex::warm::prewarm(&self.cwd, &l.cfg);
         }
     }
@@ -3921,6 +4279,11 @@ impl Session {
         self.check_user_commit().ok();
         let agent_actor = actor::intern(self.store.conn(), agent_name, provider)?;
         let has_history = !ledger::history(self.store.conn(), self.sess, 1)?.is_empty();
+        let new = NewText {
+            instruction: user_text.to_string(),
+            brief: None,
+            known_to: self.head_seq(),
+        };
         let prompt = if has_history {
             let ctx = self.assemble_context_for(120_000, Some(user_text))?;
             format!(
@@ -3969,18 +4332,21 @@ impl Session {
         let outcome = self.one_turn_decide(
             agent_name,
             &bridge,
-            &prompt,
+            TurnText { full: &prompt, new: Some(&new) },
             Policy::ReadOnly.mode_id(),
             sandbox::Profile::Workspace,
             attachment_ids,
             &mut watch,
-        )?;
-        if denied.get() || !asked.get() {
-            if let Some(base) = guard.as_deref() {
-                self.revert_if_touched(agent_name, base, denied.get())?;
+        );
+        let outcome = outcome.and_then(|o| {
+            if denied.get() || !asked.get() {
+                if let Some(base) = guard.as_deref() {
+                    self.revert_if_touched(agent_name, base, denied.get())?;
+                }
             }
-        }
-        let agent_seqs = self.persist_outcome(&outcome, agent_actor, user_seq)?;
+            Ok(o)
+        });
+        let (outcome, agent_seqs) = self.settle(outcome, agent_actor, user_seq)?;
         self.turn_end_git_head = real_git_head(&self.cwd);
         Ok(TurnReport {
             user_seq,

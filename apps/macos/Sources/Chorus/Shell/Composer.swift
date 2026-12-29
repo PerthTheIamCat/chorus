@@ -11,6 +11,8 @@ final class Composer: ObservableObject {
     }
     /// The earliest moment we know a turn is coming (`ShellModel.warmUp`).
     var onFirstKeystroke: () -> Void = {}
+    /// ⏎ came while the session was being created; the value is `thenNew`.
+    var sendWhenOpen: Bool?
     @Published var hint: String?
     @Published var attachments: [DraftAttachment] = []
     @Published var importing = 0

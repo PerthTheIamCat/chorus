@@ -60,13 +60,14 @@ fn main() -> Result<()> {
             Ok(())
         }
         "doctor" => doctor_cmd(),
+        "bridges" => bridges_cmd(),
         "demo" => demo_cmd(&args[1..]),
         "agent" => agent_cmd(&args[1..]),
         "sessions" => sessions_cmd(&args[1..]),
         "secrets" => secrets_cmd(&args[1..]),
         other => {
             eprintln!(
-                "unknown command {other:?}; try: chorus agent | demo | doctor | bench | run | handoff | memory | compare | compact | context | skills | mcp | models | sessions | secrets"
+                "unknown command {other:?}; try: chorus agent | demo | doctor | bridges | bench | run | handoff | memory | compare | compact | context | skills | mcp | models | sessions | secrets"
             );
             std::process::exit(2);
         }
@@ -1780,6 +1781,16 @@ fn doctor_cmd() -> Result<()> {
             Ok(v) if !v.trim().is_empty() => println!("  {key:<26} = {v}"),
             _ => println!("  {key:<26}   (ไม่ได้ตั้ง — {what})"),
         }
+    }
+    Ok(())
+}
+
+/// `chorus bridges`: install the pinned Codex and Claude bridges, so a turn
+/// starts them directly instead of through `npx`.
+fn bridges_cmd() -> Result<()> {
+    for p in chorus_acp::bridges::ALL {
+        println!("{}@{} …", p.npm, p.version);
+        println!("  {}", p.install()?.display());
     }
     Ok(())
 }

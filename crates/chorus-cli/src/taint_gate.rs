@@ -31,6 +31,8 @@ const OWN_GATED_TOOLS: [&str; 2] = ["mcp__chorus__computer", "mcp__chorus__app"]
 
 pub struct Gate {
     pub judge: Judge,
+    /// What the agent read from outside in earlier turns it still remembers.
+    pub carried: Option<taint::Taint>,
     /// The turn runs on "ให้ทำเลย": nobody answers its asks.
     pub free_hand: bool,
     pub asker: Option<Asker>,
@@ -53,7 +55,8 @@ impl Gate {
         }
         let taint = self
             .judge
-            .taint_of(ask.prior_tools.iter().map(|(t, k)| (t.as_str(), k.as_str())));
+            .taint_of(ask.prior_tools.iter().map(|(t, k)| (t.as_str(), k.as_str())))
+            .or_else(|| self.carried.clone());
         let hit = taint.and_then(|t| {
             taint::outbound(&ask.tool, &ask.kind, &ask.detail).map(|what| (t.label(), what))
         });
@@ -136,6 +139,7 @@ mod tests {
     fn gate(free_hand: bool, asker: Option<Asker>) -> Gate {
         Gate {
             judge: Judge::new([PathBuf::from("/work/app")], false),
+            carried: None,
             free_hand,
             asker,
             agent: "claude".into(),

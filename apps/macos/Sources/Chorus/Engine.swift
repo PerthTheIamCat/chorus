@@ -300,6 +300,9 @@ final class Engine: ObservableObject, CoreJSON {
 
     /// Close idle sessions past the last few used, and forget empty drafts.
     private func trim() {
+        for rt in runtimes where rt !== current && rt.isOpen && rt.isAbandoned && rt.composer.isEmpty {
+            deleteSession(db: rt.db, id: rt.sessionID)
+        }
         for rt in runtimes where rt !== current && !rt.isOpen && !rt.opening && (rt.draft == nil || rt.composer.isEmpty) {
             drop(rt)
         }

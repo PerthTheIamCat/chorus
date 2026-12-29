@@ -6,7 +6,7 @@
 //! opening the inspector can never change what the next turn sees. Swift only
 //! draws the JSON this becomes (2.3).
 
-use crate::session::Session;
+use crate::session::{LivePreview, Session};
 use anyhow::Result;
 use chorus_core::context_report::ContextReport;
 use chorus_core::tokens::{CachedCounter, HeuristicCounter, TokenCounter};
@@ -40,6 +40,9 @@ pub struct Inspection {
     pub tokens: i64,
     pub report: ContextReport,
     pub target: Option<TargetPreview>,
+    /// Set when an agent is still running for this session: it has the
+    /// conversation, so the next message to it carries only this.
+    pub live: Option<LivePreview>,
 }
 
 /// `CHORUS_CONTEXT_WINDOW_CODEX=258000`: the window to assume for an agent
@@ -88,6 +91,7 @@ pub fn inspect(
         tokens,
         report,
         target,
+        live: session.live_preview(instruction)?,
     })
 }
 
