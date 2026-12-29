@@ -696,6 +696,15 @@ cache ใน `RepoMapCache` (หน่วยความจำ ไม่ลง�
 - วัดถึงคำแรก ("ตอบว่า ok", session สั้น, อย่างละครั้ง): ข้อความแรกแบบไม่อุ่น Codex 8.2 / Claude 5.5 วิ, อุ่นแล้ว 3.0 / 1.3 · ข้อความต่อไป Codex 1.8–2.1 (ปิดฟีเจอร์ 3.4–4.1), Claude 1.2–1.4 (ปิด 1.5–3.2) · สลับ agent ไปมายัง 5–7 วิ เพราะเริ่มใหม่
 - `cargo test -p chorus-cli` ใช้ `acp-probe` ที่ build ไว้ — แก้ mock แล้วต้อง `cargo build -p chorus-acp --bins` ก่อน (7.8)
 
+### 7.40 login ในแอป — `chorus-cli/src/login.rs` (29 ธ.ค. 2026 · CLI จริงลองถึงขั้นเปิดหน้า login · จบ login จริงยังไม่ได้ลอง)
+
+- CLI ของแต่ละเจ้าเป็นคน login และเก็บ token เอง Chorus แค่รันมันและดูว่าเสร็จไหม (`chorus_login` start/status/code/cancel, หน้าจอ `UI/LoginView.swift`) · Claude = `claude auth login --claudeai` · Antigravity = `agy login` · Codex = `codex app-server` + `account/login/start`
+- **ห้ามใช้ `codex login`**: มันลบ `auth.json` เดิมตั้งแต่เริ่ม ปิดเบราว์เซอร์กลางคัน = หลุด login · app-server ไม่ลบ แต่ไม่เปิดเบราว์เซอร์ให้ เราจึง `open` เอง
+- รหัสที่หน้าเว็บให้ (Claude) ไหล Swift → stdin ของ CLI เท่านั้น ห้าม log และห้ามใส่ใน error · error ที่โชว์มาจากบรรทัดสุดท้ายของ CLI
+- login เสร็จ = ทิ้ง agent ที่เปิดค้างของบัญชีนั้นกับตัวที่อุ่นไว้ทั้งหมด (ยังถือ login เก่าอยู่)
+- login ที่ถูกปฏิเสธจำแยกตามบัญชี (`claude@work` ไม่ใช่ `claude`) · Antigravity ไม่มีทางรู้ว่า login อยู่ไหม จึงขึ้น "พร้อม" จนกว่าเทิร์นจะล้ม
+- โปรเซสลูกใหม่ทุกตัวต้องผ่าน `chorus_acp::own_group` (กลุ่มของตัวเอง + ล้าง signal mask) ไม่งั้นปุ่มยกเลิกไม่ถึง
+
 ### 7.2c ตัวตรวจ context ต้องอ่านอย่างเดียว (21 ต.ค. 2026 → 18 พ.ย. 2026)
 `Session::assemble_report` / `inspector::inspect` ประกอบ context เหมือนเทิร์นจริงแต่ **ไม่นับ `hits` ของความจำ** (`memory::ranked_with` แยกจาก `relevant_with` ที่นับ) — ถ้านับ ทุกครั้งที่เปิดแผงจะเปลี่ยนอันดับความจำของเทิร์นถัดไป · ผล `ContextReport` มาจาก bookkeeping ของ assembler เอง ไม่มี model call · ตัวเลข cache hit มาจาก `usage` ใน reply ของ `session/prompt` (bridge ทั้งสอง `inputTokens` **ไม่รวม** cache) ไม่ใช่ `usage_update` · preview "ถ้าส่งให้ agent อื่น" ใช้ `brief_for` ตัวเดียวกับ `handoff()` จึงเพี้ยนจากของจริงไม่ได้ · ขนาดหน้าต่างของ agent ที่ยังไม่เคยรันไม่มีทางรู้ (ACP ไม่ให้ถามก่อนเปิด session) → ใช้ budget เดิมและบอกผู้ใช้ ห้ามเดาเลข
 

@@ -160,7 +160,7 @@ struct AccountEditorSheet: View {
             }
 
             if creating {
-                Text("Chorus จะสร้างโฟลเดอร์ login แยกให้บัญชีนี้แล้วเปิด Terminal ให้ login — ไม่เก็บรหัสหรือ token เอง")
+                Text("Chorus จะสร้างโฟลเดอร์ login แยกให้บัญชีนี้ แล้วเปิดหน้า login ในเบราว์เซอร์ ถ้าเบราว์เซอร์ login บัญชีอื่นค้างอยู่ ให้สลับบัญชีในหน้านั้นก่อน")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {

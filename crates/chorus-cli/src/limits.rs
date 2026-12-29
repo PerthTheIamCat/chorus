@@ -132,15 +132,18 @@ fn auth_path() -> Option<PathBuf> {
 }
 
 /// "claude-opus" and "claude" are the same login; so are the codex names.
+/// `claude@work` is another one.
 fn login_key(agent: &str) -> String {
-    let a = agent.to_lowercase();
-    if a.contains("claude") {
+    let (base, account) = crate::accounts::split(agent);
+    let base = base.to_lowercase();
+    let base = if base.contains("claude") {
         "claude".into()
-    } else if a.contains("codex") || a.contains("gpt") {
+    } else if base.contains("codex") || base.contains("gpt") {
         "codex".into()
     } else {
-        a
-    }
+        base
+    };
+    account.map_or_else(|| base.clone(), |a| format!("{base}@{a}"))
 }
 
 fn now_ms() -> i64 {
@@ -773,12 +776,20 @@ pub fn antigravity_rate_limits(dir: &Path) -> Option<RateLimits> {
         .find_map(|p| fresh_antigravity_snapshot(p, now))
 }
 
+/// Whether this account can answer a turn now, as far as can be told locally.
+pub fn is_ready(agent: &str, account: Option<&str>) -> bool {
+    crate::accounts::dir(agent, account).is_some_and(|d| account_ready(agent, account, &d))
+}
+
 fn account_ready(agent: &str, account: Option<&str>, dir: &Path) -> bool {
     if account.is_none() {
         return matches!(
             crate::agents::auth_status(agent).auth,
             crate::agents::AuthState::Ok
         );
+    }
+    if account.is_some_and(|a| auth_failed(&format!("{agent}@{a}"))) {
+        return false;
     }
     if agent.contains("claude") {
         crate::agents::claude_auth_status(Some(dir)).unwrap_or_else(|| dir.join(".credentials.json").exists())
@@ -991,6 +1002,7 @@ mod auth_tests {
         record_auth_failure("claude-opus");
         assert!(auth_failed("claude"));
         assert!(!auth_failed("codex"));
+        assert!(!auth_failed("claude@work"), "another account's login");
         clear("claude");
         assert!(!auth_failed("claude-opus"));
         if let Some(h) = old_home {

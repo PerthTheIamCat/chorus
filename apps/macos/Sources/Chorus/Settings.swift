@@ -721,8 +721,10 @@ struct AccountRow: View {
                         .background(Color.accentColor.opacity(0.15), in: Capsule())
                 }
                 Spacer()
-                if !account.ready {
-                    Button("Login") { engine.runLoginCommand(account.login) }
+                if engine.agents.first(where: { $0.id == account.agent })?.auth == "missing_cli" {
+                    Text("ยังไม่ได้ติดตั้ง CLI").font(.caption).foregroundStyle(.secondary)
+                } else if !account.ready || engine.logins[account.name] != nil {
+                    LoginControl(agent: account.agent, account: account.account, terminal: account.login)
                 } else if preferred != account.name {
                     Button("ใช้บัญชีนี้ก่อน") { preferred = account.name }
                         .buttonStyle(.link).font(.caption)
@@ -731,6 +733,14 @@ struct AccountRow: View {
                     .buttonStyle(.bordered)
                     .help("เปลี่ยนชื่อและไอคอน")
                     .accessibilityLabel("แก้ไขบัญชี \(account.title)")
+                if account.ready, engine.logins[account.name] == nil {
+                    Button { engine.startLogin(agent: account.agent, account: account.account) } label: {
+                        Image(systemName: "person.badge.key")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("login ใหม่หรือเปลี่ยนเป็นบัญชีอื่น")
+                    .accessibilityLabel("login ใหม่ \(account.title)")
+                }
                 if !account.account.isEmpty {
                     Button(role: .destructive, action: onRemove) { Image(systemName: "trash") }
                         .buttonStyle(.bordered)
@@ -780,7 +790,7 @@ struct AccountRow: View {
             } else if account.ready {
                 Text("ยังไม่ติดลิมิต").font(.caption).foregroundStyle(.secondary)
             } else {
-                Text("ยังไม่ได้ login — กด Login แล้วทำตามใน Terminal").font(.caption).foregroundStyle(.secondary)
+                Text("ยังไม่ได้ login").font(.caption).foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
@@ -822,11 +832,11 @@ struct AgentsSettings: View {
             SettingsGroup(title: a.label) {
                 SettingsRow(title: a.ready ? "พร้อมใช้" : (a.auth == "needs_login" ? "ยังไม่ได้ login" : "ยังไม่ได้ติดตั้ง CLI"),
                             detail: a.detail) {
-                    if !a.ready {
-                        Button(a.auth == "needs_login" ? "เริ่มเข้าสู่ระบบ" : "เริ่มติดตั้ง") {
-                            engine.runLoginCommand(a.hint)
-                        }
-                        .help("เปิด Terminal พร้อมคำสั่งที่ต้องใช้ — ขั้นตอนเข้าสู่ระบบยังต้องทำด้วยตัวเอง")
+                    if a.auth == "needs_login" || engine.logins[a.id] != nil {
+                        LoginControl(agent: a.id, terminal: a.hint)
+                    } else if !a.ready {
+                        Button("เริ่มติดตั้ง") { engine.runLoginCommand(a.hint) }
+                            .help("เปิด Terminal พร้อมคำสั่งติดตั้ง")
                     }
                 }
                 Divider().padding(.leading, 12)
@@ -841,7 +851,7 @@ struct AgentsSettings: View {
                 }
             }
         }
-        Text("Chorus เรียก CLI ของแต่ละเจ้าผ่าน ACP — login ทำที่ CLI นั้น ไม่ใช่ในแอป")
+        Text("CLI ของแต่ละเจ้าเป็นคน login และเก็บ token เอง Chorus แค่เปิดหน้า login ให้")
             .font(.caption).foregroundStyle(.secondary)
     }
 }

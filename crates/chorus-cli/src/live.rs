@@ -112,6 +112,11 @@ pub fn forget(store: &str, sess: i64) {
     remove(|e| e.store == store && e.sess == sess);
 }
 
+/// Every idle process running as `agent` (`codex@work`), whatever its session.
+pub fn forget_agent(agent: &str) {
+    remove(|e| e.live.book.agent == agent);
+}
+
 /// A closing session takes its own agent with it, not one a second handle on
 /// the same session has put there.
 pub fn forget_owner(owner: u64) {

@@ -487,7 +487,10 @@ struct AgentsPopover: View {
                         }
                         .padding(.leading, 30)
                     }
-                    if !a.ready, !a.hint.isEmpty {
+                    if a.auth == "needs_login" || engine.logins[a.id] != nil {
+                        LoginControl(agent: a.id, terminal: a.hint).buttonStyle(SecondaryButtonStyle(small: true))
+                            .padding(.leading, 30)
+                    } else if !a.ready, !a.hint.isEmpty {
                         Text(a.hint).font(Typo.monoSmall).foregroundStyle(Palette.text3).textSelection(.enabled)
                             .padding(.leading, 30)
                     }

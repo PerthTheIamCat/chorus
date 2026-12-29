@@ -662,7 +662,7 @@ final class ShellModel: ObservableObject {
             if let next = names.first {
                 notice = "\(label) ยังไม่ได้ login หรือติดลิมิตทุกบัญชี ส่งให้ \(next) แทน"
             } else {
-                notice = "\(label) ยังไม่ได้ login ไปที่ ตั้งค่า แล้วกด Login"
+                notice = "\(label) ยังไม่ได้ login กด Login แล้วส่งใหม่อีกครั้ง"
                 names = [agentID]
             }
         }

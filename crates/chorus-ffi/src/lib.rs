@@ -3341,6 +3341,43 @@ pub unsafe extern "C" fn chorus_create_account(
     }
 }
 
+/// The app's Login button. `action` = `start` (the CLI opens the provider's
+/// page), `status`, `code` (`code` = what the page showed; it goes to the CLI
+/// only) or `cancel`. `name` is empty for the CLI's own login.
+/// JSON: {"ok":true,"login":null|{"phase":"starting"|"waiting"|"done"|"failed",
+/// "url","wants_code","error"}}
+///
+/// # Safety
+/// Every pointer must be a valid NUL-terminated UTF-8 string; `code` may be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_login(
+    agent: *const c_char,
+    name: *const c_char,
+    action: *const c_char,
+    code: *const c_char,
+) -> *mut c_char {
+    use chorus_cli::login;
+    let (Some(agent), Some(name), Some(action)) = (borrow(agent), borrow(name), borrow(action)) else {
+        return err("agent/name/action must be valid UTF-8");
+    };
+    let account = (!name.is_empty()).then_some(name);
+    let code = if code.is_null() { None } else { borrow(code) };
+    match catch_unwind(AssertUnwindSafe(|| -> Result<Option<login::Status>, String> {
+        match action {
+            "start" => login::start(agent, account).map_err(|e| format!("{e:#}"))?,
+            "status" => {}
+            "code" => login::submit_code(agent, account, code.unwrap_or_default()).map_err(|e| format!("{e:#}"))?,
+            "cancel" => login::cancel(agent, account),
+            other => return Err(format!("unknown login action {other}")),
+        }
+        Ok(login::status(agent, account))
+    })) {
+        Ok(Ok(status)) => out(serde_json::json!({ "ok": true, "login": status }).to_string()),
+        Ok(Err(e)) => err(e),
+        Err(_) => err("panic in login"),
+    }
+}
+
 /// Change an account's name / icon / colour. `name` is the directory name
 /// (`work`), or empty for the CLI's own login. `look` = {"label","icon",
 /// "color"}; missing fields are cleared. JSON: {"ok":true}

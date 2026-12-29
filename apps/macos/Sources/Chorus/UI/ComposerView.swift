@@ -438,6 +438,14 @@ private struct Notices: View {
                         .buttonStyle(IconButtonStyle()).accessibilityLabel("ปิด")
                 }
             }
+            if let a = shell.agent(for: shell.model), a.auth == "needs_login" || engine.logins[a.id] != nil {
+                Strip(tone: a.ready ? .neutral : .warn) {
+                    ProviderIcon(provider: a.id, size: 13)
+                    Text(a.ready ? a.label : "\(a.label) ยังไม่ได้ login")
+                    Spacer()
+                    LoginControl(agent: a.id, terminal: a.hint).buttonStyle(SecondaryButtonStyle(small: true))
+                }
+            }
             if let hint = shell.hint {
                 Strip(tone: .neutral) { Image(systemName: "info.circle"); Text(hint) }
             }

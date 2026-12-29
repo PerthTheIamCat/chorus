@@ -445,6 +445,41 @@ fn kill_group(pid: u32, sig: i32) {
     }
 }
 
+/// End the process group led by `pid`, which must be a child spawned through
+/// [`own_group`] and not yet reaped.
+pub fn end_group(pid: u32) {
+    kill_group(pid, SIGTERM);
+}
+
+/// Prepare `command` to be a child Chorus can stop: a group of its own that
+/// hears signals, and a pipe that errors instead of ending the app.
+pub fn own_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // Rust ignores SIGPIPE only in its own `main`. In the Mac app, writing to
+    // an agent that has died (a late answer to its question) would end the app
+    // without a crash report instead of returning an error. The child gets the
+    // default back from `Command`.
+    // SAFETY: only sets a disposition.
+    static NO_SIGPIPE: std::sync::Once = std::sync::Once::new();
+    NO_SIGPIPE.call_once(|| unsafe {
+        signal(SIGPIPE, SIG_IGN);
+    });
+    // Own process group, so teardown can signal the whole tree.
+    command.process_group(0);
+    // The Mac app runs turns on dispatch threads, which block nearly every
+    // signal, and a child inherits that: Stop would signal an agent that never
+    // hears it. SAFETY: async-signal-safe calls only.
+    unsafe {
+        command.pre_exec(|| {
+            let mut none = SigSet([0; 16]);
+            sigemptyset(&mut none);
+            sigprocmask(SIG_SETMASK, &none, std::ptr::null_mut());
+            signal(SIGTERM, SIG_DFL);
+            Ok(())
+        });
+    }
+}
+
 /// Kill all spawned agent process groups tracked by the registry and mark cancelled.
 pub fn cancel_all() -> usize {
     CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -574,32 +609,7 @@ impl Agent {
         ] {
             command.env_remove(var);
         }
-        // Rust ignores SIGPIPE only in its own `main`. In the Mac app, writing
-        // to an agent that has died (a late answer to its question) would end
-        // the app without a crash report instead of returning an error. The
-        // child gets the default back from `Command`.
-        // SAFETY: only sets a disposition.
-        static NO_SIGPIPE: std::sync::Once = std::sync::Once::new();
-        NO_SIGPIPE.call_once(|| unsafe {
-            signal(SIGPIPE, SIG_IGN);
-        });
-        // Own process group, so teardown can signal the whole tree.
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-            // The Mac app runs turns on dispatch threads, which block nearly
-            // every signal, and a child inherits that: Stop would signal an
-            // agent that never hears it. SAFETY: async-signal-safe calls only.
-            unsafe {
-                command.pre_exec(|| {
-                    let mut none = SigSet([0; 16]);
-                    sigemptyset(&mut none);
-                    sigprocmask(SIG_SETMASK, &none, std::ptr::null_mut());
-                    signal(SIGTERM, SIG_DFL);
-                    Ok(())
-                });
-            }
-        }
+        own_group(&mut command);
         let mut child = command.spawn().with_context(|| format!("spawn {cmd:?}"))?;
         // A pre-warmed bridge belongs to no turn yet: pointing the Stop button
         // at it would kill the idle spare instead of the turn that is running.

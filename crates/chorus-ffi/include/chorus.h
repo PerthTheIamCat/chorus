@@ -188,6 +188,10 @@ char *chorus_add_account(const char *agent, const char *name);
 char *chorus_remove_account(const char *agent, const char *name);
 /* spec = {"label","icon","color","slug"?} -> {"ok":true,"name","dir","login"} */
 char *chorus_create_account(const char *agent, const char *spec);
+/* The Login button. action = "start" | "status" | "code" | "cancel"; name "" = the
+   CLI's own login; code NULL unless action is "code" (goes to the CLI only).
+   {"ok":true,"login":null|{"phase":"starting"|"waiting"|"done"|"failed","url","wants_code","error"}} */
+char *chorus_login(const char *agent, const char *name, const char *action, const char *code);
 /* name "" = the CLI's own login; look = {"label","icon","color"} (missing = cleared) */
 char *chorus_set_account_look(const char *agent, const char *name, const char *look);
 

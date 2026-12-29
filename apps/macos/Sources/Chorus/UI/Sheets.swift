@@ -199,13 +199,15 @@ struct WelcomeView: View {
                                 HStack(spacing: 12) {
                                     ProviderAvatar(provider: a.id, size: 26)
                                     Text(a.label).font(.system(size: 13, weight: .medium)).frame(width: 110, alignment: .leading)
-                                    Text(a.ready ? a.detail : (a.hint.isEmpty ? a.detail : a.hint))
+                                    Text(a.ready ? a.detail : a.auth == "needs_login" ? "ยังไม่ได้ login" : (a.hint.isEmpty ? a.detail : a.hint))
                                         .font(Typo.caption).foregroundStyle(Palette.text3).lineLimit(1)
                                     Spacer()
                                     if a.ready { Tag(text: "พร้อม", tone: .ok, symbol: "checkmark") }
-                                    else { Tag(text: a.auth == "needs_login" ? "ต้อง login" : "ไม่พบ CLI", tone: .warn) }
+                                    else if a.auth == "needs_login" {
+                                        LoginControl(agent: a.id, terminal: a.hint).buttonStyle(SecondaryButtonStyle(small: true))
+                                    } else { Tag(text: "ไม่พบ CLI", tone: .warn) }
                                 }
-                                .padding(.horizontal, 14).frame(height: 50)
+                                .padding(.horizontal, 14).padding(.vertical, 8).frame(minHeight: 50)
                             }
                         }
                         .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))

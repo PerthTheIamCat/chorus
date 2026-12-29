@@ -1344,15 +1344,15 @@ final class Engine: ObservableObject, CoreJSON {
         }
     }
 
-    /// Create an account dir, then open Terminal on its login command.
+    /// Create an account dir, then start its login.
     func addAccount(agent: String, name: String) {
         ioQueue.async { [weak self] in
             let json = agent.withCString { a in name.withCString { Self.string(from: chorus_add_account(a, $0)) } }
-            struct R: Codable { let ok: Bool?; let login: String?; let error: String? }
+            struct R: Codable { let ok: Bool?; let error: String? }
             let r = Self.decode(R.self, json)
             DispatchQueue.main.async {
                 guard let self else { return }
-                if let login = r?.login, r?.ok == true { self.runLoginCommand(login) }
+                if r?.ok == true { self.startLogin(agent: agent, account: name) }
                 else { self.lastError = "เพิ่มบัญชีไม่ได้: \(r?.error ?? "unknown")" }
                 self.loadUsage()
             }
@@ -1360,7 +1360,7 @@ final class Engine: ObservableObject, CoreJSON {
     }
 
     /// New account from a look: Rust derives a unique folder name (from
-    /// `slug`, else the label), saves the look, then Terminal opens on login.
+    /// `slug`, else the label), saves the look, then its login starts.
     func createAccount(agent: String, label: String, slug: String?, icon: String?, color: String?) {
         var spec: [String: String] = ["label": label]
         if let slug { spec["slug"] = slug }
@@ -1370,11 +1370,11 @@ final class Engine: ObservableObject, CoreJSON {
               let json = String(data: data, encoding: .utf8) else { return }
         ioQueue.async { [weak self] in
             let reply = agent.withCString { a in json.withCString { Self.string(from: chorus_create_account(a, $0)) } }
-            struct R: Codable { let ok: Bool?; let login: String?; let error: String? }
+            struct R: Codable { let ok: Bool?; let name: String?; let error: String? }
             let r = Self.decode(R.self, reply)
             DispatchQueue.main.async {
                 guard let self else { return }
-                if let login = r?.login, r?.ok == true { self.runLoginCommand(login) }
+                if let name = r?.name, r?.ok == true { self.startLogin(agent: agent, account: name) }
                 else { self.lastError = "เพิ่มบัญชีไม่ได้: \(r?.error ?? "unknown")" }
                 self.loadUsage()
             }
@@ -1485,9 +1485,11 @@ final class Engine: ObservableObject, CoreJSON {
         }
     }
 
-    /// Open Terminal on the command that fixes an agent's login. The app can
-    /// not complete an OAuth flow itself, and pretending otherwise would just
-    /// hide the one step the user has to take.
+    /// Logins being done from the app, by account name (`claude@work`).
+    @Published var logins: [String: LoginAttempt] = [:]
+
+    /// Open Terminal on a command: installing a CLI, or logging in when the
+    /// login the app starts does not work.
     func runLoginCommand(_ command: String) {
         // Account logins carry a quoted path (CODEX_HOME="…"); escape it for
         // the AppleScript string it is embedded in.

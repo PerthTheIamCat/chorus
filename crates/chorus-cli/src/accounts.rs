@@ -224,6 +224,8 @@ pub fn add(agent: &str, account: &str) -> anyhow::Result<PathBuf> {
 /// Delete an extra account's config dir — its login and local history.
 pub fn remove(agent: &str, account: &str) -> anyhow::Result<()> {
     anyhow::ensure!(valid_name(account), "invalid account name");
+    // It would write its login into the folder that is going away.
+    crate::login::cancel(agent, Some(account));
     let d = dir(agent, Some(account)).ok_or_else(|| anyhow::anyhow!("no HOME"))?;
     if d.exists() {
         std::fs::remove_dir_all(d)?;
