@@ -6,36 +6,6 @@ import SwiftUI
 // Rust's, reached through `Engine`. This only remembers what the person is
 // looking at and what they have typed (CLAUDE.md 2.3).
 
-/// How the agent may act. One switch, three values (board 1).
-enum ActMode: String, CaseIterable, Identifiable {
-    case ask, plan, allow
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .ask: "ถามก่อน"
-        case .plan: "วางแผนก่อน"
-        case .allow: "ให้ทำเลย"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .ask: "hand.raised"
-        case .plan: "list.bullet.clipboard"
-        case .allow: "bolt.fill"
-        }
-    }
-
-    var detail: String {
-        switch self {
-        case .ask: "ถามก่อนเขียนไฟล์หรือรันคำสั่ง"
-        case .plan: "อ่านอย่างเดียว แล้วตอบเป็นแผนให้อนุมัติ"
-        case .allow: "ทำได้ทุกอย่างโดยไม่ถาม ใช้กับโฟลเดอร์ที่ลบทิ้งได้"
-        }
-    }
-}
-
 /// One row of the sidebar: a session inside one project folder.
 struct SessionKey: Hashable {
     let folder: String
@@ -126,6 +96,9 @@ final class ShellModel: ObservableObject {
     struct Queued { let send: PendingSend }
     @Published private(set) var queued: [Queued] = []
     @Published var model = ""
+    @Published private var memoryChatRequest: MemoryChatRequest?
+    var memoryChatTarget: MemoryChatModel? { memoryChatRequest?.target }
+    private var memoryChatDraftID: UInt64?
     /// Auto route, Orchestra, or the model picked by hand. Defaults to the
     /// model picked by hand: what the picker shows is what runs, with no
     /// router round trip before the first token.
@@ -171,33 +144,10 @@ final class ShellModel: ObservableObject {
         let route: Route?
         let error: String?
     }
-    /// The ABI's permission numbers (`ChorusPermission` in chorus.h).
-    enum Level { static let ask: Int32 = -1; static let allow: Int32 = 2 }
-    /// What "ask" or "allow" was last picked, so a plan runs with it.
-    private var lastActing: ActMode = .ask
-    @Published var mode: ActMode {
-        didSet {
-            let d = UserDefaults.standard
-            d.set(mode == .plan, forKey: "chorus.planFirst")
-            if mode != .plan {
-                lastActing = mode
-                d.set(Int(mode == .ask ? Level.ask : Level.allow), forKey: "chorus.defaultPermission")
-            }
-        }
-    }
+    @Published var planNext = false
 
     init(engine: Engine) {
         self.engine = engine
-        let d = UserDefaults.standard
-        if d.bool(forKey: "chorus.planFirst") {
-            mode = .plan
-        } else if let raw = d.object(forKey: "chorus.defaultPermission") as? Int,
-                  Int32(raw) == Level.allow {
-            mode = .allow
-        } else {
-            mode = .ask
-        }
-        lastActing = mode == .plan ? .ask : mode
     }
 
     // MARK: paths
@@ -264,6 +214,8 @@ final class ShellModel: ObservableObject {
         }
         if key.id != engine.sessionID {
             // Highlight the row now; the transcript follows a beat later.
+            memoryChatRequest = nil
+            memoryChatDraftID = nil
             selection = key
             engine.reopen(db: dbPath(for: key.folder), sessionID: key.id)
         }
@@ -274,12 +226,41 @@ final class ShellModel: ObservableObject {
         guard !engine.busy, !engine.switching else { return }
         let f = folder ?? workspace
         guard !f.isEmpty else { addProject(); return }
+        memoryChatRequest = nil
+        memoryChatDraftID = nil
         workspace = f
         let db = dbPath(for: f)
         try? FileManager.default.createDirectory(
             atPath: (db as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         selection = nil
         engine.openDraft(db: db, cwd: f)
+    }
+
+    func openMemoryChat(_ request: MemoryChatRequest, notes: [MemoryDraft]) -> String? {
+        guard !engine.busy, !engine.switching, !routingInProgress, pendingRoute == nil, queued.isEmpty else {
+            return "รอให้แชตปัจจุบันทำงานเสร็จก่อน"
+        }
+        guard text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, attachments.isEmpty, importing == 0 else {
+            return "ช่องพิมพ์มีข้อความหรือไฟล์ที่ยังไม่ได้ส่ง กรุณาจัดการก่อนเปิดแชตดึงความจำ"
+        }
+        guard MemoryChatModel.choices(engine.agents).contains(request.target) else {
+            return "AI ที่เลือกไม่พร้อมใช้งาน กรุณาเลือกใหม่"
+        }
+        let folder = request.global || workspace.isEmpty ? ProjectStore.memoryChatFolder : workspace
+        newSession(in: folder)
+        guard let draft = engine.draft, draft.db == dbPath(for: folder), engine.sessionID < 0 else {
+            return engine.lastError ?? "เปิดแชตดึงความจำไม่ได้"
+        }
+        if projects.project(containing: folder) == nil {
+            projects.upsert(ChorusProject(name: "นำเข้าความจำ", folders: [folder]))
+        }
+        stage = .conversation
+        routeStatus = nil
+        choose(request.target.model)
+        memoryChatRequest = request
+        memoryChatDraftID = draft.id
+        text = request.prompt(notes: notes)
+        return nil
     }
 
     func addProject() {
@@ -363,11 +344,11 @@ final class ShellModel: ObservableObject {
     /// Start the bridge the next turn will use, in the background. Plan and
     /// Orchestra turns run with other modes, so they start cold as before.
     func warmUp() {
-        guard mode != .plan, sessionMode != .orchestra,
+        guard !planNext, memoryChatRequest == nil, sessionMode != .orchestra,
               engine.sessionID >= 0 || engine.draft != nil,
               let a = agent(for: model), a.ready,
               let name = chain(for: a.id).first else { return }
-        engine.prewarm(agent: name, askFirst: mode == .ask)
+        engine.prewarm(agent: name)
     }
 
     /// The person picked a model. Another provider's model prepares the
@@ -420,6 +401,35 @@ final class ShellModel: ObservableObject {
         }
         guard engine.sessionID >= 0 || engine.draft != nil else {
             hint = "เปิดโปรเจกต์ก่อนส่งข้อความ"
+            return
+        }
+        if let request = memoryChatRequest, engine.draft?.id == memoryChatDraftID {
+            let target = request.target
+            guard MemoryChatModel.choices(engine.agents).contains(target) else {
+                hint = "โมเดลที่เลือกไม่พร้อมใช้งาน"
+                return
+            }
+            guard request.accounts.isEmpty || (request.accounts == engine.memoryAccounts && raw.contains(request.teamLine)) else {
+                hint = "รายชื่อบัญชีเปลี่ยนไป กรุณาเปิดคำขอใหม่"
+                return
+            }
+            guard attachments.isEmpty else {
+                hint = "แชตดึงความจำส่งได้เฉพาะข้อความ กรุณานำไฟล์แนบออก"
+                return
+            }
+            guard MemoryChatRequest.scope(in: raw) == request.global else {
+                hint = "กรุณาคงบรรทัดแรกของคำขอไว้ เพื่อให้ Chorus เปิดผลตรวจทานได้"
+                return
+            }
+            engine.commitDraft(title: "นำเข้าความจำ") { [weak self] in
+                guard let self else { return }
+                self.text = ""
+                self.hint = nil
+                self.memoryChatRequest = nil
+                self.memoryChatDraftID = nil
+                self.engine.setModel(agent: target.agent, model: target.model)
+                self.engine.sendRelay(raw, agents: target.agent, level: 1, memoryReview: true, memoryAccounts: request.accounts)
+            }
             return
         }
         let routed = route(raw)
@@ -538,26 +548,19 @@ final class ShellModel: ObservableObject {
             }
         }
         defer { if let notice { engine.lastError = notice } }
-        switch mode {
-        case .plan:
+        if planNext {
+            planNext = false
             engine.sendPlan(prompt, agents: names.joined(separator: ","), attachments: attachments)
-        case .ask:
-            engine.sendInteractive(prompt, agent: names.first ?? agentID, attachments: attachments)
-        case .allow:
-            engine.sendRelay(prompt, agents: names.joined(separator: ","), level: Level.allow, attachments: attachments)
+        } else {
+            engine.sendAuto(prompt, agents: names.joined(separator: ","), attachments: attachments)
         }
     }
 
-    /// After a plan: carry it out with the permission picked before planning.
     func approvePlan(agents: String) {
         let go = engine.planApprovedPrompt
         guard !go.isEmpty else { return }
         engine.pendingPlanAgents = nil
-        if lastActing == .ask {
-            engine.sendInteractive(go, agent: agents.split(separator: ",").first.map(String.init) ?? agents)
-        } else {
-            engine.sendRelay(go, agents: agents, level: Level.allow)
-        }
+        engine.sendAuto(go, agents: agents)
     }
 
     // MARK: waiting on the person

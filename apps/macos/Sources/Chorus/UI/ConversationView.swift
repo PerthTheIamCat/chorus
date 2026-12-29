@@ -202,6 +202,7 @@ private struct UserBubble: View {
 private struct AgentTurn: View {
     @EnvironmentObject private var engine: Engine
     let event: LedgerEvent
+    @State private var memoryReview: MemoryChatReview?
     @State private var hover = false
 
     var body: some View {
@@ -218,11 +219,22 @@ private struct AgentTurn: View {
                 }
                 .frame(minHeight: Gutter.avatar)
                 MarkdownBody(text: event.body)
+                if event.body.contains("chorus_memory"),
+                   let request = engine.events.first(where: { $0.kind == "msg" && $0.actor == "user" }),
+                   let reply = MemoryChatReview(event: event, request: request.body) {
+                    Button("ตรวจทานข้อเสนอความจำ", systemImage: "brain") { memoryReview = reply }
+                        .buttonStyle(.bordered)
+                        .disabled(engine.busy || engine.switching)
+                }
+
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .onHover { hover = $0 }
+        .sheet(item: $memoryReview) { reply in
+            MemoryChatReviewView(review: reply, provider: label)
+        }
     }
 
     private var meta: String {

@@ -44,6 +44,8 @@ pub mod mcp_host;
 pub mod embedding;
 pub mod lessons;
 pub mod memory;
+pub mod memory_center;
+pub mod memory_scan;
 pub mod merge_specialist;
 pub mod mlx_runtime;
 pub mod model_manager;

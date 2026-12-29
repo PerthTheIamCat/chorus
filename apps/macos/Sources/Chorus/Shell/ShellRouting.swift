@@ -13,10 +13,9 @@ extension ShellModel {
     // MARK: Auto route and Orchestra
 
     func routeOrDispatch(_ send: PendingSend) {
-        if sessionMode == .orchestra && !send.explicitAgent {
+        if !planNext && sessionMode == .orchestra && !send.explicitAgent {
             // Rust picks the lead and its backup, and runs it read-only.
             lastPrompt = send.text
-            let level: Int32 = mode == .allow ? Level.allow : Level.ask
             engine.sendOrchestra(
                 send.text,
                 primary: defaults.string(forKey: SettingsKey.orchestratorModel) ?? "",
@@ -24,7 +23,7 @@ extension ShellModel {
                 concurrency: defaults.object(forKey: SettingsKey.orchestraConcurrency) as? Int ?? 3,
                 maxChildren: defaults.object(forKey: SettingsKey.orchestraMaxChildren) as? Int ?? 10,
                 maxMinutes: defaults.object(forKey: SettingsKey.orchestraMaxMinutes) as? Int ?? 30,
-                level: level,
+                level: 2,
                 attachments: send.attachments)
             return
         }
@@ -145,12 +144,11 @@ extension ShellModel {
         if source.fromComposer { lastPrompt = source.text; text = "" }
         var lanes = ready
         if compareOrchestra, let first = ready.first { lanes.append(first + "+orchestra") }
-        let options: String? = compareJudge ? "{\"judge\":true}" : nil
-        let level: Int32 = mode == .allow ? Level.allow : 0
+        let options = "{\"judge\":\(compareJudge),\"shared_read_only\":true}"
         let start = { [weak self] in
             guard let self else { return }
             self.comparing = true
-            self.engine.compare(source.text, agents: lanes.joined(separator: ","), level: level, options: options) {
+            self.engine.compare(source.text, agents: lanes.joined(separator: ","), level: 2, options: options) {
                 self.comparing = false
                 self.compareOutput = $0
             }
@@ -232,7 +230,7 @@ extension ShellModel {
         for a in engine.agents where a.ready && a.id != current && engine.sessionID >= 0 {
             out.append(.init(title: "/handoff \(a.id)", detail: "ส่งงานต่อให้ \(a.label) พร้อม brief",
                              icon: "arrowshape.turn.up.right.fill") {
-                self.engine.handoffAuto(to: a.id, level: self.mode == .allow ? Level.allow : 0)
+                self.engine.handoffAuto(to: a.id, level: 2)
             })
         }
         for a in engine.agents where a.ready {
@@ -253,9 +251,7 @@ extension ShellModel {
         out.append(.init(title: "/new", detail: "session ใหม่ในโฟลเดอร์นี้", icon: "square.and.pencil") { self.newSession() })
         out.append(.init(title: "/compare", detail: "ถามทุก agent แล้วเทียบ", icon: "square.split.2x1") { self.runCompare() })
         out.append(.init(title: "/snapshot", detail: "บันทึกจุดย้อนกลับตอนนี้", icon: "camera") { self.engine.snapshot() })
-        out.append(.init(title: "/ask", detail: "ถามก่อนเขียนไฟล์", icon: "hand.raised") { self.mode = .ask })
-        out.append(.init(title: "/auto", detail: "ให้ทำเลยไม่ต้องถาม", icon: "bolt.fill") { self.mode = .allow })
-        out.append(.init(title: "/plan", detail: "วางแผนก่อนลงมือ (อ่านอย่างเดียว)", icon: "list.bullet.clipboard") { self.mode = .plan })
+        out.append(.init(title: "/plan", detail: "วางแผนก่อนลงมือ (อ่านอย่างเดียว)", icon: "list.bullet.clipboard") { self.planNext.toggle() })
         out.append(.init(title: "/settings", detail: "ตั้งค่าและ skills", icon: "gearshape") { ShellRoot.openSettings() })
         // Skills go in as text: Claude loads them by name, the others are told
         // where they live by the projected AGENTS.md index.

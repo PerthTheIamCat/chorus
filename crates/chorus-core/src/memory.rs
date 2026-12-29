@@ -364,7 +364,7 @@ pub fn backfill(c: &Connection, embedder: &dyn Embedder, limit: usize) -> Result
     let mut stmt = c.prepare(
         "SELECT f.id, f.text FROM fact f
          LEFT JOIN fact_embedding e ON e.fact = f.id AND e.model = ?1
-         WHERE e.fact IS NULL ORDER BY f.id ASC LIMIT ?2",
+         WHERE e.fact IS NULL AND f.scope >= 0 ORDER BY f.id ASC LIMIT ?2",
     )?;
     let todo = stmt
         .query_map((&model, limit as i64), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
@@ -801,7 +801,7 @@ fn dead_path(text: &str, root: &std::path::Path) -> Option<String> {
 /// `cap` per call, never twice for the same fact. Returns the proposal ids.
 pub fn suggest_retirements(c: &Connection, root: &std::path::Path, cap: usize) -> Result<Vec<i64>> {
     let mut stmt = c.prepare(
-        "SELECT id, scope, text, injected, referenced FROM fact WHERE pinned = 0
+        "SELECT id, scope, text, injected, referenced FROM fact WHERE pinned = 0 AND scope >= 0
            AND id NOT IN (SELECT replaces FROM fact_proposal WHERE replaces IS NOT NULL)
          ORDER BY injected DESC, id ASC",
     )?;

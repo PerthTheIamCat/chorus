@@ -351,6 +351,8 @@ final class Engine: ObservableObject {
         switching = true
         lastError = nil
         pendingPlanAgents = nil
+        showMemoryCenter = false
+        let personalPath = ProjectStore.globalMemoryPath
         let askCtx = CallbackContext(raw: Unmanaged.passUnretained(self).toOpaque())
         queue.async { [weak self] in
             let h = make()
@@ -374,6 +376,11 @@ final class Engine: ObservableObject {
                 chorus_set_claude_chrome(h, UserDefaults.standard.bool(forKey: Self.claudeChromeKey) ? 1 : 0)
                 chorus_set_claude_auto_memory(h, UserDefaults.standard.bool(forKey: Self.claudeAutoMemoryKey) ? 1 : 0)
                 chorus_set_hide_secret_files(h, Self.hideSecretFiles ? 1 : 0)
+            }
+            let personalResult = h.flatMap { handle in
+                personalPath.withCString { path in
+                    Self.decode(SimpleResult.self, Self.string(from: chorus_set_global_memory(handle, path)))
+                }
             }
             let eventsJSON = h.map { Self.string(from: chorus_transcript_json($0)) } ?? ""
             let presetJSON = h.map { Self.initialRoutePreset($0) } ?? ""
@@ -402,6 +409,9 @@ final class Engine: ObservableObject {
                     self.lastError = "เปิด session ไม่ได้ (โฟลเดอร์ยังอยู่ไหม?)"
                     return
                 }
+                if personalResult?.ok != true {
+                    self.lastError = personalResult?.error ?? "เปิดความจำกลางไม่ได้"
+                }
                 self.handle = Handle(raw: h)
                 self.reader = r
                 self.draft = nil
@@ -426,6 +436,7 @@ final class Engine: ObservableObject {
     struct SessionUsageResult: Codable { let ok: Bool; let usage: SessionUsage? }
 
     func close() {
+        showMemoryCenter = false
         memoryScope = nil
         pendingPlanAgents = nil
         sessionCostUSD = nil
@@ -1594,11 +1605,13 @@ final class Engine: ObservableObject {
         }
     }
 
-    /// Run a turn where every permission request pops a dialog.
-    func sendInteractive(_ prompt: String, agent: String, attachments: [Int64] = []) {
+    /// The normal turn. What the agent asks pops a dialog; `agents` is the
+    /// relay chain, so a provider at its limit hands over to the next one.
+    func sendAuto(_ prompt: String, agents: String, attachments: [Int64] = []) {
         guard let h = handle, !busy else { return }
         busy = true; lastError = nil
-        let clean = agent.split(separator: "@", maxSplits: 1).first.map(String.init) ?? agent
+        let first = agents.split(separator: ",").first.map(String.init) ?? agents
+        let clean = first.split(separator: "@", maxSplits: 1).first.map(String.init) ?? first
         liveAgent = clean
         PowerManager.shared.beginActivity(reason: "Chorus Interactive Turn (\(clean))")
         echoUser(prompt)
@@ -1611,9 +1624,9 @@ final class Engine: ObservableObject {
         }
         queue.async { [weak self] in
             let json = prompt.withCString { p in
-                agent.withCString { a in
+                agents.withCString { a in
                     idsJSON.withCString { ids in
-                        Self.string(from: chorus_run_turn_interactive_with_attachments(h.raw, a, p, ids, cb, ctx.raw))
+                        Self.string(from: chorus_run_turn_auto(h.raw, a, p, ids, cb, ctx.raw))
                     }
                 }
             }
@@ -1623,8 +1636,9 @@ final class Engine: ObservableObject {
                 self?.busy = false
                 self?.endLive()
                 if let r, r.ok {
-                    self?.contextUsed = r.context_used
-                    self?.contextWindow = r.context_window
+                    // A handoff reports no usage; keep the last known numbers.
+                    if let u = r.context_used { self?.contextUsed = u }
+                    if let w = r.context_window { self?.contextWindow = w }
                 } else if !Self.isStop(r?.error) {
                     self?.lastError = r?.error ?? "turn failed"
                 }
@@ -1672,7 +1686,10 @@ final class Engine: ObservableObject {
     }
 
     /// Run one turn against a relay chain (comma-separated agent names).
-    func sendRelay(_ prompt: String, agents: String, level: Int32, attachments: [Int64] = []) {
+    func sendRelay(
+        _ prompt: String, agents: String, level: Int32, attachments: [Int64] = [], memoryReview: Bool = false,
+        memoryAccounts: [String] = []
+    ) {
         guard let h = handle, !busy else { return }
         busy = true; lastError = nil
         let first = agents.split(separator: ",").first.map(String.init) ?? agents
@@ -1684,7 +1701,13 @@ final class Engine: ObservableObject {
         queue.async { [weak self] in
             let json = prompt.withCString { p in
                 agents.withCString { a in
-                    idsJSON.withCString { ids in
+                    if memoryReview {
+                        guard let data = try? JSONEncoder().encode(memoryAccounts) else { return "" }
+                        return String(decoding: data, as: UTF8.self).withCString {
+                            Self.string(from: chorus_run_memory_team(h.raw, a, p, $0))
+                        }
+                    }
+                    return idsJSON.withCString { ids in
                         Self.string(from: chorus_run_relay_with_attachments(h.raw, a, p, ids, level))
                     }
                 }
@@ -1701,7 +1724,7 @@ final class Engine: ObservableObject {
                     if let w = r.context_window { self?.contextWindow = w }
                 } else if !Self.isStop(obj?.error) { self?.lastError = obj?.error ?? "relay failed" }
                 self?.refresh()
-                self?.compactIfIdle()
+                if !memoryReview { self?.compactIfIdle() }
             }
         }
     }
@@ -2068,11 +2091,11 @@ final class Engine: ObservableObject {
     }
 
     /// Start `agent`'s bridge ahead of the turn (see `chorus_prewarm`).
-    func prewarm(agent: String, askFirst: Bool) {
+    func prewarm(agent: String) {
         guard let h = handle else { return }
         queue.async {
             agent.withCString { a in
-                _ = Self.string(from: chorus_prewarm(h.raw, a, askFirst ? 1 : 0))
+                _ = Self.string(from: chorus_prewarm(h.raw, a))
             }
         }
     }
@@ -2182,6 +2205,14 @@ final class Engine: ObservableObject {
         }
     }
     @Published var accounts: [Account] = []
+
+    var memoryAccounts: [String] {
+        ["claude", "codex", "gemini"].flatMap { id -> [String] in
+            let matches = accounts.filter { $0.agent == id }
+            if matches.isEmpty { return agents.contains { $0.id == id && $0.ready } ? [id] : [] }
+            return matches.filter { $0.ready && !$0.limited }.map(\.name).sorted()
+        }
+    }
 
     func loadUsage() {
         ioQueue.async { [weak self] in
@@ -2603,6 +2634,41 @@ final class Engine: ObservableObject {
     /// froze the window while it waited.
     /// Which project's memory this session shares, for the Memory pane label.
     @Published var memoryScope: String?
+    @Published var showMemoryCenter = false
+
+    func manageMemory(_ action: MemoryAction, global: Bool, completion: @escaping (MemoryReply) -> Void) {
+        let h = handle
+        let path = ProjectStore.globalMemoryPath
+        guard (global || h != nil), !switching else {
+            completion(MemoryReply(error: "เปิดแชตก่อนจัดการความจำ"))
+            return
+        }
+        guard let data = try? JSONEncoder().encode(action),
+              let json = String(data: data, encoding: .utf8) else {
+            completion(MemoryReply(error: "เตรียมข้อมูลไม่ได้"))
+            return
+        }
+        queue.async { [weak self] in
+            let raw = path.withCString { personal in
+                json.withCString { Self.string(from: chorus_memory_center(h?.raw, global ? personal : nil, $0)) }
+            }
+            let reply = Self.decode(MemoryReply.self, raw) ?? MemoryReply(error: "อ่านความจำไม่ได้")
+            DispatchQueue.main.async {
+                guard let self, self.handle?.raw == h?.raw else { return }
+                completion(reply)
+                if !global && reply.ok == true && action.action != .list { self.refreshMemory() }
+            }
+        }
+    }
+
+    func scanMemory(t3Path: String, completion: @escaping (MemoryScanReply) -> Void) {
+        ioQueue.async {
+            let json = t3Path.withCString { Self.string(from: chorus_memory_scan(t3Path.isEmpty ? nil : $0)) }
+            let reply = Self.decode(MemoryScanReply.self, json)
+                ?? MemoryScanReply(scan: nil, error: "อ่านผลจากแหล่งข้อมูลไม่ได้")
+            DispatchQueue.main.async { completion(reply) }
+        }
+    }
 
     /// Share facts/approve queue with every folder in the project. Queued
     /// right after open, so it lands before the first turn can.

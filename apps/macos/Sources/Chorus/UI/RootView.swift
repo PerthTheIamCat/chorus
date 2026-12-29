@@ -66,6 +66,7 @@ struct RootView: View {
                 CommandPalette { shell.showPalette = false } openTool: { tool = $0 }
             }
         }
+        .sheet(isPresented: $engine.showMemoryCenter) { MemoryCenterView() }
         .sheet(isPresented: $shell.showHandoff) { HandoffSheet() }
         .sheet(isPresented: $shell.showSearch) { SearchSheet() }
         .sheet(isPresented: $shell.showShip) { ShipSheet() }
@@ -95,7 +96,7 @@ struct RootView: View {
 
     @ViewBuilder
     private var stage: some View {
-        if shell.projects.projects.isEmpty {
+        if shell.workspace.isEmpty && shell.projects.projects.isEmpty {
             WelcomeView()
         } else {
             switch shell.stage {
@@ -173,6 +174,12 @@ struct RootView: View {
                 Label("เพิ่มเติม", systemImage: "ellipsis.circle")
             }
             .help("Commit & PR · ค้นทุก session · System Monitor")
+
+            Button { engine.showMemoryCenter = true } label: {
+                Label("ความจำ", systemImage: "brain")
+            }
+            .help("จัดการและนำเข้าความจำ")
+            .disabled(engine.switching)
 
             Button { shell.showInspector.toggle() } label: {
                 Label("แผงข้อมูล", systemImage: "sidebar.right")

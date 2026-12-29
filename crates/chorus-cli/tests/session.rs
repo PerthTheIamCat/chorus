@@ -1262,6 +1262,52 @@ fn denying_in_the_dialog_leaves_no_unauthorized_workspace_write() {
     );
 }
 
+/// The app's normal turn has no permission level to pick, so it must keep what
+/// the old "just do it" setting gave: an agent that asks nothing keeps its
+/// edits, a No undoes them, and a provider at its limit hands over.
+#[test]
+fn an_auto_turn_keeps_edits_undoes_a_denied_one_and_fails_over() {
+    use std::sync::{Arc, Mutex};
+    let dir = ShortDir::new("auto");
+    let db = dir.path().join("s.db");
+    let cwd = dir.path().join("w");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let spec = |name: &str, provider: &str, bridge: Vec<String>| AgentSpec {
+        name: name.into(),
+        provider: provider.into(),
+        bridge,
+    };
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let answer = |p: Permission| {
+        let asked = asked.clone();
+        Arc::new(move |agent: &str, _: &chorus_cli::session::PermissionAsk| {
+            asked.lock().unwrap().push(agent.to_string());
+            p
+        })
+    };
+
+    let mut s = Session::create(&db, &cwd, "auto").unwrap();
+    let chain = [
+        spec("claude", "anthropic", failing_bridge("Error: 429 rate limit exceeded")),
+        spec("codex", "openai", rogue_bridge("KEPT.txt")),
+    ];
+    let r = s.run_auto(&chain, "write it", &[], answer(Permission::Allow)).unwrap();
+    assert_eq!(r.answered_by, "codex");
+    assert_eq!(r.handoffs.len(), 1, "the limit must hand over to the next agent");
+    assert!(cwd.join("KEPT.txt").exists(), "an edit nobody refused must stay");
+    assert!(asked.lock().unwrap().iter().all(|a| a == "codex"), "{asked:?}");
+    assert!(!asked.lock().unwrap().is_empty(), "asks must reach the person, not be answered yes");
+
+    let _ = s.run_auto(
+        &[spec("codex", "openai", rogue_bridge("REFUSED.txt"))],
+        "again",
+        &[],
+        answer(Permission::Deny),
+    );
+    assert!(!cwd.join("REFUSED.txt").exists(), "a refused edit survived the turn");
+    assert!(cwd.join("KEPT.txt").exists(), "undo must not reach the turn before");
+}
+
 /// The model pin is a per-agent statement that survives a handoff: "use the
 /// cheap model" is about the task, not about one provider, and a failover that
 /// silently upgrades is a surprise on the bill.

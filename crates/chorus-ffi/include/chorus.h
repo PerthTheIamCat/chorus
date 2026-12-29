@@ -124,6 +124,12 @@ char *chorus_run_turn_interactive_with_attachments(
     ChorusEngine *e, const char *agent, const char *prompt,
     const char *attachment_ids_json,
     ChorusPermissionCallback callback, void *ctx);
+/* The normal turn: `agents` is a relay chain (csv), asks go to `callback`,
+ * a provider at its limit hands over to the next. JSON as chorus_run_relay. */
+char *chorus_run_turn_auto(
+    ChorusEngine *e, const char *agents, const char *prompt,
+    const char *attachment_ids_json,
+    ChorusPermissionCallback callback, void *ctx);
 
 /* The whole session as a JSON array:
  * [{"seq":N,"kind":"msg","actor":"...","body":"...",
@@ -133,6 +139,14 @@ char *chorus_transcript_json(const ChorusEngine *e);
 /* Only events with seq > `after` (0 = whole session). Same JSON shape.
  * A UI polls this with the highest seq it has rendered. */
 char *chorus_events_since(const ChorusEngine *e, int64_t after);
+
+/* A non-null personal_path targets the app-wide store and also works
+ * before opening a session. NULL targets the current project. */
+char *chorus_set_global_memory(ChorusEngine *e, const char *path);
+char *chorus_memory_center(const ChorusEngine *e, const char *personal_path, const char *action_json);
+char *chorus_memory_scan(const char *t3_path);
+char *chorus_run_memory_team(ChorusEngine *e, const char *agent, const char *prompt, const char *accounts_json);
+char *chorus_run_memory_review(ChorusEngine *e, const char *agent, const char *prompt);
 
 /* Memory inspector data: approved facts + the pending proposal queue.
  * JSON: {"ok":true,"facts":["...",...],
@@ -478,8 +492,8 @@ char *chorus_list_agents(void);
 char *chorus_set_model(ChorusEngine *e, const char *agent, const char *model);
 
 /* Start an agent's bridge in the background so the next turn starts fast.
- * ask_first != 0 = "ถามก่อน" mode, 0 = "ให้ทำเลย". Best-effort, returns {"ok":true}. */
-char *chorus_prewarm(ChorusEngine *e, const char *agent, int ask_first);
+ * Best-effort, returns {"ok":true}. */
+char *chorus_prewarm(ChorusEngine *e, const char *agent);
 
 /* Where the ledger for project `folder` lives (~/Library/Application Support/Chorus/projects/<name>-<hash>/store.db),
  * moving an old <folder>/.chorus/store.db there on first call. {"ok":true,"path":"..."} */

@@ -444,6 +444,52 @@ pub fn read_turns(s: &ExternalSession) -> Result<Vec<ExternalTurn>> {
     Ok(merge(raw_turns(s)?))
 }
 
+/// Bounded preview for memory extraction. Avoid peeking at titles, retain
+/// only user messages, and cap decompressed size as well as on-disk size.
+pub(crate) fn recent_user_messages(
+    roots: &[Root], limit: usize, max_bytes: u64,
+) -> impl Iterator<Item = Result<Vec<String>>> {
+    candidates(roots).into_iter().take(limit).map(move |candidate| {
+        if candidate.size_bytes > max_bytes {
+            return Err(crate::ChorusError::Invalid("session exceeds scan size".into()));
+        }
+        let file = std::fs::File::open(&candidate.path)?;
+        let reader: Box<dyn Read> = if candidate.path.extension().is_some_and(|e| e == "zst") {
+            Box::new(zstd::stream::read::Decoder::new(file)?)
+        } else {
+            Box::new(file)
+        };
+        let mut bytes = Vec::new();
+        reader.take(max_bytes + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(crate::ChorusError::Invalid("session exceeds scan size".into()));
+        }
+
+        let mut user = Vec::new();
+        let mut push_user = |record: &Value| {
+            user.extend(turns_of(candidate.provider, record).into_iter()
+                .filter(|turn| turn.role == TurnRole::User)
+                .map(|turn| turn.text));
+        };
+        if candidate.provider == Provider::Gemini {
+            let records = if is_legacy_gemini(&candidate.path) {
+                let document: Value = serde_json::from_slice(&bytes)?;
+                document.get("messages").and_then(Value::as_array).cloned().unwrap_or_default()
+            } else {
+                bytes.split(|byte| *byte == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect()
+            };
+            for record in fold_gemini_messages(records) {
+                push_user(&record);
+            }
+        } else {
+            for record in bytes.split(|byte| *byte == b'\n').filter_map(|line| serde_json::from_slice(line).ok()) {
+                push_user(&record);
+            }
+        }
+        Ok(user)
+    })
+}
+
 /// One entry per content block, empty ones dropped. Import counts these:
 /// merged turns are not stable as a file grows (a new user line merges into
 /// the previous one), so a count of them cannot say what is new.
@@ -595,6 +641,10 @@ fn gemini_messages(path: &Path) -> Result<Vec<Value>> {
     } else {
         json_lines(path)?.collect()
     };
+    Ok(fold_gemini_messages(records))
+}
+
+fn fold_gemini_messages(records: Vec<Value>) -> Vec<Value> {
     let mut msgs: Vec<Value> = Vec::new();
     for r in records {
         if let Some(id) = r["$rewindTo"].as_str() {
@@ -624,7 +674,7 @@ fn gemini_messages(path: &Path) -> Result<Vec<Value>> {
             msgs.push(r);
         }
     }
-    Ok(msgs)
+    msgs
 }
 
 /// A legacy `.json` chat: one `ConversationRecord`, flattened to the same

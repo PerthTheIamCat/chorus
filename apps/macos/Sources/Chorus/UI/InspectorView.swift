@@ -315,6 +315,10 @@ private struct MemoryTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                Button { engine.showMemoryCenter = true } label: {
+                    Label("จัดการและนำเข้าความจำ", systemImage: "brain")
+                }
+                .disabled(engine.switching)
                 if !engine.pending.isEmpty {
                     SectionTitle("agent เสนอให้จำ · \(engine.pending.count)")
                     ForEach(engine.pending) { p in
@@ -347,7 +351,7 @@ private struct MemoryTab: View {
                     Text(f).font(Typo.ui).foregroundStyle(Palette.text2).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text("ฉายลง CLAUDE.md · AGENTS.md ให้อัตโนมัติ\(engine.memoryScope.map { " · โปรเจกต์ \($0)" } ?? "")")
+                Text("ส่งให้ agent ทุกตัวในข้อความอัตโนมัติ\(engine.memoryScope.map { " · โปรเจกต์ \($0)" } ?? "")")
                     .font(Typo.tiny).foregroundStyle(Palette.text3)
             }
             .padding(16)

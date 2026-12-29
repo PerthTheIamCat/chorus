@@ -1034,6 +1034,64 @@ pub unsafe extern "C" fn chorus_run_turn_interactive_with_attachments(
     }
 }
 
+/// The app's normal turn (see `Session::run_auto`): `agents` is a relay chain
+/// (comma-separated names), whatever the agent asks goes to `callback`, and a
+/// provider at its limit hands over to the next name. JSON as
+/// [`chorus_run_relay`].
+///
+/// # Safety
+/// Same input and callback lifetime requirements as
+/// [`chorus_run_turn_interactive_with_attachments`].
+#[no_mangle]
+pub unsafe extern "C" fn chorus_run_turn_auto(
+    e: *mut ChorusEngine,
+    agents: *const c_char,
+    prompt: *const c_char,
+    attachment_ids_json: *const c_char,
+    callback: Option<PermissionCallback>,
+    ctx: *mut std::ffi::c_void,
+) -> *mut c_char {
+    let Some(engine) = e.as_mut() else {
+        return err("null engine");
+    };
+    let (Some(agents), Some(prompt)) = (borrow(agents), borrow(prompt)) else {
+        return err("agents/prompt must be valid UTF-8");
+    };
+    let attachment_ids = match borrow_attachment_ids(attachment_ids_json) {
+        Ok(ids) => ids,
+        Err(e) => return err(e),
+    };
+    let Some(callback) = callback else {
+        return err("null permission callback");
+    };
+    let specs = specs_from_csv(agents);
+    let Some(first) = specs.first() else {
+        return err("relay needs at least one agent");
+    };
+    let ctx_usize = ctx as usize;
+    engine
+        .session
+        .set_computer_asker(Some(computer_asker(&first.name, callback, ctx_usize)));
+    // The asker outlives this borrow of the engine, so the session's grants
+    // move into it for the turn and come back after.
+    let grants = std::sync::Arc::new(std::sync::Mutex::new(std::mem::take(&mut engine.grants)));
+    let held = grants.clone();
+    let ask: chorus_cli::session::AutoAsker = std::sync::Arc::new(move |agent, ask| {
+        let mut grants = held.lock().unwrap_or_else(|e| e.into_inner());
+        ask_with_grants(&mut grants, agent, ask, callback, ctx_usize)
+    });
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        engine.session.run_auto(&specs, prompt, &attachment_ids, ask)
+    }));
+    engine.grants = std::mem::take(&mut *grants.lock().unwrap_or_else(|e| e.into_inner()));
+    engine.session.set_computer_asker(None);
+    match r {
+        Ok(Ok(rr)) => out(serde_json::to_string(&relay_json(rr)).unwrap()),
+        Ok(Err(e)) => err(format!("{e:#}")),
+        Err(_) => err("panic in run_turn_auto"),
+    }
+}
+
 // ---- transcript --------------------------------------------------
 
 #[derive(Serialize)]
@@ -1243,6 +1301,98 @@ pub unsafe extern "C" fn chorus_memory_review(
     }
 }
 
+/// # Safety
+/// Live engine and a NUL-terminated UTF-8 database path, on the engine queue.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_set_global_memory(e: *mut ChorusEngine, path: *const c_char) -> *mut c_char {
+    let (Some(engine), Some(path)) = (e.as_mut(), borrow(path)) else {
+        return err("invalid engine or path");
+    };
+    match catch_unwind(AssertUnwindSafe(|| engine.session.set_global_memory(std::path::Path::new(path)))) {
+        Ok(Ok(())) => out(r#"{"ok":true}"#.into()),
+        Ok(Err(error)) => err(error),
+        Err(_) => err("panic in set_global_memory"),
+    }
+}
+
+/// # Safety
+/// Called on the engine queue. A live engine is required for project actions.
+/// The optional personal path and required JSON must be valid C strings.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_memory_center(
+    e: *const ChorusEngine,
+    personal_path: *const c_char,
+    action_json: *const c_char,
+) -> *mut c_char {
+    let Some(json) = borrow(action_json) else { return err("invalid action") };
+    match catch_unwind(AssertUnwindSafe(|| {
+        let Ok(action) = serde_json::from_str(json) else { return err("invalid memory action") };
+        let global = !personal_path.is_null();
+        let change = if let Some(engine) = e.as_ref() {
+            engine.session.memory_center(global, action).map_err(|error| error.to_string())
+        } else if let Some(path) = borrow(personal_path) {
+            chorus_core::Store::open(std::path::Path::new(path))
+                .and_then(|store| chorus_core::memory_center::apply(store.conn(), 0, action))
+                .map_err(|error| error.to_string())
+        } else {
+            return err("no active project");
+        };
+        match change {
+            Ok(change) => out(serde_json::json!({"ok": true, "entries": change.entries, "added": change.added}).to_string()),
+            Err(error) => err(error),
+        }
+    })) {
+        Ok(result) => result,
+        Err(_) => err("panic in memory_center"),
+    }
+}
+
+/// # Safety
+/// The optional T3 database path must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_memory_scan(t3_path: *const c_char) -> *mut c_char {
+    let path = borrow(t3_path).map(std::path::Path::new);
+    match catch_unwind(|| chorus_core::memory_scan::scan(&chorus_cli::accounts::session_roots(), path)) {
+        Ok(scan) => out(serde_json::json!({"ok": true, "scan": scan}).to_string()),
+        Err(_) => err("อ่านประวัติแชตไม่ได้"),
+    }
+}
+
+/// # Safety
+/// Live engine, with an agent ID and prompt as NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_run_memory_review(
+    e: *mut ChorusEngine,
+    agent: *const c_char,
+    prompt: *const c_char,
+) -> *mut c_char {
+    chorus_run_memory_team(e, agent, prompt, c"[]".as_ptr())
+}
+
+/// # Safety
+/// Live engine and NUL-terminated UTF-8 strings, including a JSON array of account ids.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_run_memory_team(
+    e: *mut ChorusEngine,
+    agent: *const c_char,
+    prompt: *const c_char,
+    accounts: *const c_char,
+) -> *mut c_char {
+    let Some(workers) = borrow(accounts).and_then(|v| serde_json::from_str::<Vec<String>>(v).ok()) else {
+        return err("invalid memory accounts");
+    };
+    let (Some(engine), Some(agent), Some(prompt)) = (e.as_mut(), borrow(agent), borrow(prompt)) else {
+        return err("invalid memory review request");
+    };
+    let specs = specs_from_csv(agent);
+    let [spec] = specs.as_slice() else { return err("memory review requires one agent") };
+    match catch_unwind(AssertUnwindSafe(|| engine.session.run_memory_team(spec, prompt, &workers))) {
+        Ok(Ok(turn)) => out(serde_json::to_string(&turn_json(turn)).unwrap()),
+        Ok(Err(error)) => err(format!("{error:#}")),
+        Err(_) => err("panic in memory review"),
+    }
+}
+
 // ---- handoff ----------------------------------------------------
 
 #[derive(Serialize)]
@@ -1346,6 +1496,22 @@ struct RelayJson {
     handoffs: Vec<[String; 3]>,
 }
 
+fn relay_json(rr: chorus_cli::session::RelayReport) -> RelayJson {
+    RelayJson {
+        ok: true,
+        answered_by: rr.answered_by,
+        message: rr.turn.message,
+        context_used: rr.turn.context_used,
+        context_window: rr.turn.context_window,
+        stop_reason: rr.turn.stop_reason,
+        handoffs: rr
+            .handoffs
+            .into_iter()
+            .map(|(f, t, why)| [f, t, why.as_phrase().to_string()])
+            .collect(),
+    }
+}
+
 /// Run one turn against a relay chain (`agents` = comma-separated names).
 ///
 /// # Safety
@@ -1373,20 +1539,7 @@ pub unsafe extern "C" fn chorus_run_relay(
         engine.session.run_relay(&specs, prompt, policy)
     }));
     match r {
-        Ok(Ok(rr)) => out(serde_json::to_string(&RelayJson {
-            ok: true,
-            answered_by: rr.answered_by,
-            message: rr.turn.message,
-            context_used: rr.turn.context_used,
-            context_window: rr.turn.context_window,
-            stop_reason: rr.turn.stop_reason,
-            handoffs: rr
-                .handoffs
-                .into_iter()
-                .map(|(f, t, why)| [f, t, why.as_phrase().to_string()])
-                .collect(),
-        })
-        .unwrap()),
+        Ok(Ok(rr)) => out(serde_json::to_string(&relay_json(rr)).unwrap()),
         Ok(Err(e)) => err(format!("{e:#}")),
         Err(_) => err("panic in run_relay"),
     }
@@ -1425,20 +1578,7 @@ pub unsafe extern "C" fn chorus_run_relay_with_attachments(
             .session
             .run_relay_with_attachments(&specs, prompt, policy, &attachment_ids)
     })) {
-        Ok(Ok(rr)) => out(serde_json::to_string(&RelayJson {
-            ok: true,
-            answered_by: rr.answered_by,
-            message: rr.turn.message,
-            context_used: rr.turn.context_used,
-            context_window: rr.turn.context_window,
-            stop_reason: rr.turn.stop_reason,
-            handoffs: rr
-                .handoffs
-                .into_iter()
-                .map(|(f, t, why)| [f, t, why.as_phrase().to_string()])
-                .collect(),
-        })
-        .unwrap()),
+        Ok(Ok(rr)) => out(serde_json::to_string(&relay_json(rr)).unwrap()),
         Ok(Err(e)) => err(format!("{e:#}")),
         Err(_) => err("panic in run_relay_with_attachments"),
     }
@@ -1478,20 +1618,7 @@ pub unsafe extern "C" fn chorus_run_plan_with_attachments(
             .session
             .run_plan_with_attachments(&specs, prompt, &attachment_ids)
     })) {
-        Ok(Ok(rr)) => out(serde_json::to_string(&RelayJson {
-            ok: true,
-            answered_by: rr.answered_by,
-            message: rr.turn.message,
-            context_used: rr.turn.context_used,
-            context_window: rr.turn.context_window,
-            stop_reason: rr.turn.stop_reason,
-            handoffs: rr
-                .handoffs
-                .into_iter()
-                .map(|(f, t, why)| [f, t, why.as_phrase().to_string()])
-                .collect(),
-        })
-        .unwrap()),
+        Ok(Ok(rr)) => out(serde_json::to_string(&relay_json(rr)).unwrap()),
         Ok(Err(e)) => err(format!("{e:#}")),
         Err(_) => err("panic in run_plan_with_attachments"),
     }
@@ -2780,8 +2907,7 @@ pub unsafe extern "C" fn chorus_set_model(
 }
 
 /// Start `agent`'s bridge in the background so the next turn skips npx,
-/// `initialize` and `session/new`. `ask_first` != 0 warms the "ถามก่อน"
-/// mode/sandbox, 0 the "ให้ทำเลย" one. Cheap and best-effort: call it when a
+/// `initialize` and `session/new`, in the mode `chorus_run_turn_auto` uses. Cheap and best-effort: call it when a
 /// session opens, the model picker changes, or the user starts typing.
 ///
 /// # Safety
@@ -2790,7 +2916,6 @@ pub unsafe extern "C" fn chorus_set_model(
 pub unsafe extern "C" fn chorus_prewarm(
     e: *mut ChorusEngine,
     agent: *const c_char,
-    ask_first: i32,
 ) -> *mut c_char {
     let Some(engine) = e.as_mut() else {
         return err("null engine");
@@ -2799,7 +2924,7 @@ pub unsafe extern "C" fn chorus_prewarm(
         return err("agent must be valid UTF-8");
     };
     let r = catch_unwind(AssertUnwindSafe(|| {
-        engine.session.prewarm(agent, ask_first != 0);
+        engine.session.prewarm(agent);
     }));
     match r {
         Ok(()) => out(serde_json::json!({ "ok": true }).to_string()),

@@ -3,8 +3,7 @@ import UniformTypeIdentifiers
 
 // Design board "Session" — the composer: a status line while an agent works
 // (with ⌘. to stop), notices and the prepared handoff, then one card holding the
-// field and a single row of choices: attach · Auto→model · คิดลึก · ถามก่อน/ให้ทำเลย
-// · วางแผนก่อน · context ring · mic · send. Picking another provider's model
+// field and a single row of choices: attach · Auto→model · คิดลึก · context ring · mic · send. Picking another provider's model
 // prepares the handoff; sending carries it (Rust decides all of it).
 
 struct ComposerView: View {
@@ -97,14 +96,20 @@ struct ComposerView: View {
                     }
                 }
             HStack(spacing: 6) {
-                Button { picking = true } label: { Image(systemName: "plus") }
-                    .buttonStyle(IconButtonStyle()).help("แนบไฟล์หรือรูป").accessibilityLabel("แนบไฟล์")
-                RouteChip()
-                EffortChip()
-                PermissionSwitch()
-                Button { shell.mode = shell.mode == .plan ? .ask : .plan } label: { Text("วางแผนก่อน") }
-                    .buttonStyle(ChipStyle(on: shell.mode == .plan))
-                    .help(ActMode.plan.detail)
+                if let target = shell.memoryChatTarget {
+                    Label(target.label, systemImage: "sparkles")
+                        .font(Typo.caption)
+                    Text("ใช้เพื่อเสนอความจำ").font(Typo.caption).foregroundStyle(.secondary)
+                } else {
+                    Button { picking = true } label: { Image(systemName: "plus") }
+                        .buttonStyle(IconButtonStyle()).help("แนบไฟล์หรือรูป").accessibilityLabel("แนบไฟล์")
+                    RouteChip()
+                    EffortChip()
+                    if shell.planNext {
+                        Button("ยกเลิกแผนครั้งถัดไป") { shell.planNext = false }
+                            .buttonStyle(ChipStyle(on: true))
+                    }
+                }
                 Spacer(minLength: 4)
                 ContextRing(pct: engine.metrics?.context_pct)
                 Button {
@@ -334,38 +339,6 @@ private struct EffortChip: View {
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
             .help("ระดับการคิด (⇧⌘E)")
         }
-    }
-}
-
-/// "ถามก่อน | ให้ทำเลย" — a two-segment pill.
-private struct PermissionSwitch: View {
-    @EnvironmentObject private var shell: ShellModel
-
-    var body: some View {
-        HStack(spacing: 0) {
-            segment(.ask)
-            segment(.allow)
-        }
-        .padding(2)
-        .background(Palette.hover, in: Capsule())
-        .overlay(Capsule().strokeBorder(Palette.line))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("สิทธิ์ของ agent")
-    }
-
-    private func segment(_ m: ActMode) -> some View {
-        let on = shell.mode == m || (m == .ask && shell.mode == .plan)
-        return Button { shell.mode = m } label: {
-            Text(m.label)
-                .font(.system(size: 12, weight: on ? .medium : .regular))
-                .foregroundStyle(on ? Palette.text : Palette.text3)
-                .padding(.horizontal, 10).frame(height: 22)
-                .background(on ? Palette.elevated : .clear, in: Capsule())
-                .shadow(color: .black.opacity(on ? 0.15 : 0), radius: 1, y: 1)
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .help(m.detail)
     }
 }
 

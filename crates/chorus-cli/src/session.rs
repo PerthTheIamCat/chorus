@@ -30,6 +30,7 @@ use chorus_core::{actor, ledger, memory, usage, Event, EventKind, NewEvent, Stor
 use std::path::{Path, PathBuf};
 
 pub mod judge;
+mod memory_team;
 pub use judge::{CompareOptions, CrossReview, Lane};
 
 /// Wraps a command in the sandbox a scored compare's checks run under.
@@ -339,6 +340,14 @@ fn is_goal_text(body: &str) -> bool {
     !(low.is_empty() || ACKS.contains(&low) || low.chars().count() <= 2)
 }
 
+/// The interactive turn without a permission level: the agent works, and asks
+/// when it wants to. Resolved to a real mode in `bridge_launch`.
+const AUTO_MODE: &str = "auto";
+
+/// Answers one permission request; called with the agent that is asking,
+/// which changes when a turn fails over.
+pub type AutoAsker = std::sync::Arc<dyn Fn(&str, &PermissionAsk) -> Permission + Send + Sync>;
+
 /// See [`Session::bridge_launch`].
 struct BridgeLaunch {
     cfg: CodexConfig,
@@ -347,6 +356,22 @@ struct BridgeLaunch {
     named: Vec<String>,
     requested: secrets::Requested,
     project_env: secrets::ProjectEnv,
+}
+
+/// claude-agent-acp only knows Claude Code's own modes and rejects ours
+/// ("Invalid Mode"), which left the session on `permissions.defaultMode` from
+/// the account's settings. With `dontAsk` or `plan` there, every Write was
+/// refused without one request reaching Chorus — no dialog, whatever the
+/// app's switch said (seen 26 Oct 2026, claude-agent-acp 0.23.1).
+/// `default` asks Chorus about everything; `acceptEdits` takes edits and
+/// still asks about commands, which `AllowAll` answers yes. Never
+/// `bypassPermissions`: Chorus would stop seeing requests at all.
+fn claude_mode(mode: &str) -> &'static str {
+    if mode == "agent" {
+        "acceptEdits"
+    } else {
+        "default"
+    }
 }
 
 /// Note, without stopping, that the agent would not confirm the restricted
@@ -364,22 +389,6 @@ struct BridgeLaunch {
 /// turn, which needs no cooperation from the agent. So the mode request stays
 /// (free, and correct the day a bridge honours it), the outcome is reported,
 /// and the guard does the work.
-/// claude-agent-acp only knows Claude Code's own modes and rejects ours
-/// ("Invalid Mode"), which left the session on `permissions.defaultMode` from
-/// the account's settings. With `dontAsk` or `plan` there, every Write was
-/// refused without one request reaching Chorus — no dialog, whatever the
-/// app's switch said (seen 26 Oct 2026, claude-agent-acp 0.23.1).
-/// `default` asks Chorus about everything; `acceptEdits` takes edits and
-/// still asks about commands, which `AllowAll` answers yes. Never
-/// `bypassPermissions`: Chorus would stop seeing requests at all.
-fn claude_mode(mode: &str) -> &'static str {
-    if mode == "agent" {
-        "acceptEdits"
-    } else {
-        "default"
-    }
-}
-
 fn note_mode(agent_name: &str, outcome: &chorus_acp::codex::ModeOutcome, log: bool) {
     if !log || outcome.requested.is_empty() || outcome.confirmed() {
         return;
@@ -956,6 +965,7 @@ pub struct Session {
     /// project: one store shared by every folder in it. `None` = the
     /// session's own store, as before projects existed.
     memory: Option<Store>,
+    global_memory: Option<Store>,
     runner_state: RunnerState,
     /// This session's entry in the child-runner registry, removed on drop.
     runner: std::sync::Arc<dyn chorus_core::agent_control::ChildRunner>,
@@ -968,6 +978,8 @@ pub struct Session {
     /// Set while a plan turn runs (`run_plan_with_attachments`): the prompt
     /// carries `PLAN_MODE_GUIDANCE`, the ledger keeps only what the user typed.
     plan_turn: bool,
+    /// Set while [`Session::run_auto`] runs: who answers the agent's asks.
+    auto_asker: Option<AutoAsker>,
     /// Loop-guard notices from the turn in flight, written to the ledger after
     /// the agent's own events so the thread reads in the order things happened.
     loop_notes: std::sync::Mutex<Vec<String>>,
@@ -990,6 +1002,7 @@ pub struct Session {
     /// memory that other agents never see is turned off for Claude's turns
     /// (Settings › off by default). See `provider_memory_env`.
     claude_auto_memory: bool,
+    memory_review_turn: bool,
     /// The agent sandbox denies reading `.env*` and key files; Chorus reads
     /// the project `.env` itself and passes its variables as environment
     /// (Settings › on by default).
@@ -1319,11 +1332,13 @@ impl Session {
             prepared_handoff: None,
             mcp,
             memory: None,
+            global_memory: None,
             runner_state,
             runner,
             lead_policy: None,
             repo_map: Default::default(),
             plan_turn: false,
+            auto_asker: None,
             loop_notes: std::sync::Mutex::new(Vec::new()),
             open_intents: std::sync::Mutex::new(Vec::new()),
             cross_review: None,
@@ -1331,6 +1346,7 @@ impl Session {
             computer_use: false,
             claude_chrome: false,
             claude_auto_memory: false,
+            memory_review_turn: false,
             hide_secret_files: true,
             project_folders: Vec::new(),
             injected_facts: std::sync::Mutex::new(Vec::new()),
@@ -1380,11 +1396,13 @@ impl Session {
             prepared_handoff: None,
             mcp,
             memory: None,
+            global_memory: None,
             runner_state,
             runner,
             lead_policy: None,
             repo_map: Default::default(),
             plan_turn: false,
+            auto_asker: None,
             loop_notes: std::sync::Mutex::new(Vec::new()),
             open_intents: std::sync::Mutex::new(Vec::new()),
             cross_review: None,
@@ -1392,6 +1410,7 @@ impl Session {
             computer_use: false,
             claude_chrome: false,
             claude_auto_memory: false,
+            memory_review_turn: false,
             hide_secret_files: true,
             project_folders: Vec::new(),
             injected_facts: std::sync::Mutex::new(Vec::new()),
@@ -1598,6 +1617,49 @@ impl Session {
         self.memory.as_ref().unwrap_or(&self.store)
     }
 
+    /// Dedicated user store. Never promote legacy scope-0 rows or project
+    /// proposals into this database. It is deliberately absent from projection.
+    pub fn set_global_memory(&mut self, path: &Path) -> Result<()> {
+        self.global_memory = Some(Store::open(path)?);
+        Ok(())
+    }
+
+    pub fn memory_center(
+        &self,
+        global: bool,
+        action: chorus_core::memory_center::Action,
+    ) -> Result<chorus_core::memory_center::Change> {
+        let (store, scope) = if global {
+            (self.global_memory.as_ref().context("เปิดความจำกลางไม่ได้")?, 0)
+        } else {
+            (self.mem_store(), 1)
+        };
+        Ok(chorus_core::memory_center::apply(store.conn(), scope, action)?)
+    }
+
+    fn global_facts(&self, query: &str) -> Result<Vec<memory::Fact>> {
+        let Some(store) = &self.global_memory else { return Ok(Vec::new()) };
+        // Personal preferences often share no words with the task. Fill any
+        // remaining slots with recent defaults, without touching hit counters.
+        let mut facts: Vec<_> = memory::ranked_with(store.conn(), 0, query, 6, None)?
+            .into_iter().map(|(fact, _)| fact).collect();
+        if facts.len() < 6 && !query.is_empty() {
+            for (fact, _) in memory::ranked_with(store.conn(), 0, "", 6, None)? {
+                if !facts.iter().any(|f| f.id == fact.id) {
+                    facts.push(fact);
+                }
+                if facts.len() == 6 { break; }
+            }
+        }
+        Ok(facts)
+    }
+
+    fn with_global_memory(&self, prompt: String) -> Result<String> {
+        let facts = self.global_facts(&prompt)?;
+        if facts.is_empty() { return Ok(prompt); }
+        Ok(format!("Personal preferences (project rules and the current request take precedence):\n{}\n\n{prompt}", memory::render(&facts)))
+    }
+
     /// Share memory with the rest of a project: facts and the approve queue
     /// move to `path` (created on first use), and the MCP `memory_propose`
     /// tool writes there too. This folder's existing facts are copied in once,
@@ -1610,7 +1672,9 @@ impl Session {
         // Every scope this folder's reader can see (project, global, legacy
         // session rows) moves along under its own scope.
         for f in memory::top(self.store.conn(), 1, 1000)? {
-            memory::add(shared.conn(), f.scope, &f.text)?;
+            if !chorus_core::memory_center::archived(shared.conn(), f.scope, &f.text)? {
+                memory::add(shared.conn(), f.scope, &f.text)?;
+            }
         }
         self.mcp = McpServer::start(&path.to_string_lossy()).ok();
         self.memory = Some(shared);
@@ -1732,14 +1796,16 @@ impl Session {
 
         // Assemble history from the ledger *before* adding this turn, so the
         // new instruction isn't also fed back as the last thing said.
-        let prompt = if has_history {
+        let prompt = if self.memory_review_turn {
+            user_text.to_string()
+        } else if has_history {
             let ctx = self.assemble_context_for(120_000, Some(user_text))?;
             format!(
                 "{ctx}\n\n---\nThat is the session so far, reconstructed from the shared \
                  ledger. Continue from here.\n\nNew instruction:\n{user_text}"
             )
         } else {
-            self.first_turn_prompt(user_text)
+            self.with_global_memory(self.first_turn_prompt(user_text))?
         };
 
         // A handoff prepared for exactly this agent rides with this message:
@@ -1813,7 +1879,8 @@ impl Session {
 
         // Verify + Resume: the incoming agent's first turn is the brief.
         let bridge = self.resolve_bridge(to, &[]);
-        let outcome = self.one_turn(to, &bridge, &brief.render_markdown(), policy, &[])?;
+        let prompt = self.with_global_memory(brief.render_markdown())?;
+        let outcome = self.one_turn(to, &bridge, &prompt, policy, &[])?;
         let agent_seqs = self.persist_outcome(&outcome, to_actor, handoff_seq)?;
 
         Ok(HandoffResult {
@@ -2003,6 +2070,45 @@ impl Session {
         let r = self.run_relay_with_attachments(chain, user_text, Policy::ReadOnly, attachment_ids);
         self.plan_turn = false;
         r
+    }
+
+    /// The app's normal turn: the agent works without a permission level to
+    /// pick, whatever it does ask goes to `ask`, and the chain takes over when
+    /// a provider hits its limit. Same path as every relay turn, so prepared
+    /// handoffs, children and failover all apply.
+    pub fn run_auto(
+        &mut self,
+        chain: &[AgentSpec],
+        user_text: &str,
+        attachment_ids: &[i64],
+        ask: AutoAsker,
+    ) -> Result<RelayReport> {
+        self.auto_asker = Some(ask);
+        let r = self.run_relay_with_attachments(chain, user_text, Policy::AllowAll, attachment_ids);
+        self.auto_asker = None;
+        r
+    }
+
+    /// Produce a chat reply for human review without exposing Chorus write
+    /// tools or enabling provider auto-memory during the turn.
+    pub fn run_memory_review(&mut self, agent: &AgentSpec, prompt: &str) -> Result<TurnReport> {
+        self.run_memory_team(agent, prompt, &[])
+    }
+
+    pub fn run_memory_team(&mut self, agent: &AgentSpec, prompt: &str, workers: &[String]) -> Result<TurnReport> {
+        let mcp = self.mcp.take();
+        let was_memory_review = std::mem::replace(&mut self.memory_review_turn, true);
+        let computer = std::mem::replace(&mut self.computer_use, false);
+        let auto_memory = std::mem::replace(&mut self.claude_auto_memory, false);
+        chorus_acp::reset_cancel();
+        let result = self.collect_memory_team(agent, prompt, workers).and_then(|merged| {
+            self.run_turn(&agent.name, &agent.provider, &merged, Policy::ReadOnly)
+        });
+        self.claude_auto_memory = auto_memory;
+        self.computer_use = computer;
+        self.memory_review_turn = was_memory_review;
+        self.mcp = mcp;
+        result
     }
 
     pub fn run_relay_with_attachments(
@@ -2748,7 +2854,7 @@ impl Session {
             memory::ranked_with(self.mem_store().conn(), 1, query, 12, embedder.as_deref())?
         };
         let facts: Vec<memory::Fact> = ranked.iter().map(|(f, _)| f.clone()).collect();
-        let memory_items: Vec<ContextItem> = memory::render(&facts)
+        let mut memory_items: Vec<ContextItem> = memory::render(&facts)
             .lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| ContextItem {
@@ -2757,6 +2863,17 @@ impl Session {
                 label: "fact".into(),
             })
             .collect();
+
+        // Keep global row ids out of project usage accounting.
+        for fact in self.global_facts(query)? {
+            if !facts.iter().any(|f| f.text == fact.text) {
+                memory_items.push(ContextItem {
+                    text: format!("- [Personal preference] {}", fact.text),
+                    key: None,
+                    label: "personal".into(),
+                });
+            }
+        }
 
         let input = AssembleInput {
             system: "You are one of several agents sharing this session. The context below \
@@ -2882,11 +2999,35 @@ impl Session {
         // Project memory *before* snapshotting. The projection writes AGENTS.md
         // itself, and a guard taken earlier would blame the agent for our own
         // file. (It did, the first time this ran.)
-        self.project_memory(agent_name);
-        let guard = policy
-            .restrictive()
+        if !self.memory_review_turn {
+            self.project_memory(agent_name);
+        }
+        let asker = self.auto_asker.clone().filter(|_| policy == Policy::AllowAll);
+        let guard = (policy.restrictive() || asker.is_some())
             .then(|| self.snapshot("read-only guard").ok())
             .flatten();
+        if let Some(ask) = asker {
+            // Someone is there to answer: their No also undoes an edit the
+            // agent made anyway. An agent that never asked keeps its edits.
+            let mut denied = false;
+            let out = self.one_turn_decide(
+                agent_name,
+                bridge,
+                text,
+                AUTO_MODE,
+                policy.sandbox_profile(),
+                attachment_ids,
+                &mut |request| {
+                    let answer = ask(agent_name, request);
+                    denied |= answer == Permission::Deny;
+                    answer
+                },
+            );
+            if let (true, Some(base)) = (denied, guard) {
+                self.revert_if_touched(agent_name, &base)?;
+            }
+            return out;
+        }
         let out = self.one_turn_decide(
             agent_name,
             bridge,
@@ -3077,7 +3218,9 @@ impl Session {
         attachment_ids: &[i64],
         decide: &mut dyn FnMut(&PermissionAsk) -> Permission,
     ) -> Result<TurnOutcome> {
-        self.project_memory(agent_name);
+        if !self.memory_review_turn {
+            self.project_memory(agent_name);
+        }
         let BridgeLaunch {
             cfg,
             free_hand,
@@ -3087,6 +3230,11 @@ impl Session {
             project_env,
         } = self.bridge_launch(agent_name, bridge, text, mode, profile)?;
         let mode: &str = &mode;
+        if self.memory_review_turn {
+            // Text in, text out: no tools, no project prompt additions.
+            let mut agent = CodexAgent::start(&self.cwd, cfg)?;
+            return agent.prompt(text, &mut |_| Permission::Deny);
+        }
         // Warm the next bridge while this one answers, so the next turn skips
         // npx + initialize + session/new. Only when the environment carries
         // nothing this prompt asked for: a secret named here may not be named
@@ -3421,16 +3569,20 @@ impl Session {
         // `.chorus/mcp.json` rather than from each CLI's own config — that is
         // the whole point: declare a server once, and Claude and Codex both
         // have it, with no per-agent file to keep in step.
-        let catalog_mcp = integration_catalog::project_mcp(&self.cwd)
-            .context("load enabled catalog MCP tools")?;
-        let composed = mcp_config::compose_catalog(&self.cwd, &catalog_mcp);
-        anyhow::ensure!(
-            composed.collisions.is_empty(),
-            "catalog MCP server name conflicts with project configuration: {}",
-            composed.collisions.join(", ")
-        );
-        let mut servers: Vec<serde_json::Value> =
-            composed.servers.into_iter().map(|s| s.entry).collect();
+        // A memory review reads text it was handed and nothing else.
+        let mut servers: Vec<serde_json::Value> = if self.memory_review_turn {
+            Vec::new()
+        } else {
+            let catalog_mcp = integration_catalog::project_mcp(&self.cwd)
+                .context("load enabled catalog MCP tools")?;
+            let composed = mcp_config::compose_catalog(&self.cwd, &catalog_mcp);
+            anyhow::ensure!(
+                composed.collisions.is_empty(),
+                "catalog MCP server name conflicts with project configuration: {}",
+                composed.collisions.join(", ")
+            );
+            composed.servers.into_iter().map(|s| s.entry).collect()
+        };
         if let Some(m) = &self.mcp {
             // Per-agent bearer secret: scopes the caller to this session and
             // attributes its control-surface writes to this agent.
@@ -3470,6 +3622,11 @@ impl Session {
         // "ให้ทำเลย" is the one mode where nobody answers the agent's asks;
         // a turn that reads something from outside gets asked anyway (E2).
         let free_hand = mode == "agent";
+        // Auto turns work like "agent" but a person still answers whatever the
+        // agent asks. The mode is pinned rather than left to the account's
+        // settings: Codex would build its own sandbox inside ours, and Claude
+        // would inherit `dontAsk`/`plan` and refuse every write in silence.
+        let mode = if mode == AUTO_MODE { "agent" } else { mode };
         let mode = if sandboxed && crate::accounts::split(agent_name).0 == "codex" {
             "agent-full-access"
         } else if crate::accounts::split(agent_name).0.contains("claude") {
@@ -3479,6 +3636,25 @@ impl Session {
         };
 
         let mut env = crate::accounts::env_for(agent_name);
+        if self.memory_review_turn {
+            // No browser and none of the project's secrets.
+            env.extend(provider_memory_env(agent_name, false));
+            return Ok(BridgeLaunch {
+                cfg: CodexConfig {
+                    command,
+                    mcp_servers,
+                    mode: Some(mode.to_string()),
+                    model: self.model_pin(agent_name),
+                    log: acp_log(),
+                    env,
+                },
+                free_hand,
+                mode: mode.to_string(),
+                named: Vec::new(),
+                requested: Default::default(),
+                project_env: Default::default(),
+            });
+        }
         env.extend(provider_browser_env(agent_name, self.claude_chrome));
         env.extend(provider_memory_env(agent_name, self.claude_auto_memory));
         // Secrets the prompt names reach the agent's shell as variables; the
@@ -3529,16 +3705,12 @@ impl Session {
     }
 
     /// Start the bridge for `agent_name` in the background so the first turn
-    /// does not pay for npx, `initialize` and `session/new`. `ask_first` picks
-    /// the same mode and sandbox as the interactive turn; otherwise the
-    /// "ให้ทำเลย" turn. Best-effort: any failure just means a cold start.
-    pub fn prewarm(&self, agent_name: &str, ask_first: bool) {
+    /// does not pay for npx, `initialize` and `session/new`. Same mode and
+    /// sandbox as [`Session::run_auto`], or the warm bridge would not match.
+    /// Best-effort: any failure just means a cold start.
+    pub fn prewarm(&self, agent_name: &str) {
         let bridge = self.resolve_bridge(agent_name, &[]);
-        let (mode, profile) = if ask_first {
-            (Policy::ReadOnly.mode_id(), sandbox::Profile::Workspace)
-        } else {
-            (Policy::AllowAll.mode_id(), Policy::AllowAll.sandbox_profile())
-        };
+        let (mode, profile) = (AUTO_MODE, Policy::AllowAll.sandbox_profile());
         if let Ok(l) = self.bridge_launch(agent_name, &bridge, "", mode, profile) {
             chorus_acp::codex::warm::prewarm(&self.cwd, &l.cfg);
         }
@@ -3585,7 +3757,7 @@ impl Session {
                  ledger. Continue from here.\n\nNew instruction:\n{user_text}"
             )
         } else {
-            self.first_turn_prompt(user_text)
+            self.with_global_memory(self.first_turn_prompt(user_text))?
         };
         let event = NewEvent::new(self.sess, EventKind::Msg, self.user, user_text);
         let user_seq = if attachment_ids.is_empty() {
@@ -3623,12 +3795,6 @@ impl Session {
         if self.agent_turn_start_guard.is_none() {
             self.agent_turn_start_guard = guard.clone();
         }
-        // An interactive caller shows the user a dialog per action, so it wants
-        // the agent to ask about everything — the same mode the restrictive
-        // policies use. Not the same sandbox, though: with the read-only
-        // profile every write the user pressed Allow on died with "operation
-        // not permitted", so "ask first" could never edit anything. Workspace
-        // still keeps writes inside the project, and a deny is undone below.
         let outcome = self.one_turn_decide(
             agent_name,
             &bridge,
@@ -3638,14 +3804,6 @@ impl Session {
             attachment_ids,
             &mut watch,
         )?;
-        // Two ways this turn breaks the promise the dialog makes. The user said
-        // no and it went ahead — or it never asked at all and wrote anyway,
-        // which is what Codex does: the person sat in front of "ask me first"
-        // and was never asked. Claude does send requests, so a turn with asks
-        // and no denials is left alone.
-        //
-        // What this cannot catch: an agent that asks about one file and quietly
-        // writes another. Closing that needs a real sandbox, not a ledger.
         if denied.get() || !asked.get() {
             if let Some(base) = guard.as_deref() {
                 self.revert_if_touched(agent_name, base)?;
@@ -4104,6 +4262,8 @@ impl Session {
             computer::Access::Off
         } else if self.plan_turn || self.lead_policy.is_some() || policy.restrictive() {
             computer::Access::Look
+        } else if self.auto_asker.is_some() {
+            computer::Access::Ask
         } else {
             computer::Access::Act
         }

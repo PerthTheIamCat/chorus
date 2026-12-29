@@ -364,7 +364,6 @@ struct TestLockSettings: View {
 
 struct SafetySettings: View {
     let workspace: String
-    @AppStorage("chorus.defaultPermission") private var defaultPermission = Int(PermissionLevel.ask.rawValue)
     @AppStorage(SpotlightIndexer.settingKey) private var spotlightIndexing = false
     @AppStorage(SettingsKey.dictationOnDevice) private var dictationOnDevice = true
     @AppStorage(SettingsKey.trustedProjects) private var trustedRaw = ""
@@ -384,16 +383,6 @@ struct SafetySettings: View {
     }
 
     var body: some View {
-        SettingsGroup(title: "สิทธิ์") {
-            SettingsRow(title: "ค่าเริ่มต้น",
-                        info: (PermissionLevel(rawValue: Int32(defaultPermission))?.hint ?? "")
-                            + " · ทั้งสองโหมดยังอยู่ใน sandbox เขียนได้เฉพาะ workspace") {
-                Picker("สิทธิ์เริ่มต้น", selection: $defaultPermission) {
-                    ForEach(PermissionLevel.allCases, id: \.self) { Text($0.label).tag(Int($0.rawValue)) }
-                }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 170)
-            }
-        }
         TestLockSettings(workspace: workspace)
         ComputerUseSettings()
         ProviderBrowserSettings()

@@ -91,7 +91,7 @@ private struct PermissionCard: View {
     var body: some View {
         WaitingCard(title: "\(shell.agentLabel(ask.agent)) ขอ\(ask.tool.isEmpty ? "อนุญาต" : "รันคำสั่ง")",
                     symbol: "exclamationmark.triangle",
-                    trailing: "\(shell.mode.label) · Seatbelt เปิด") {
+                    trailing: "Seatbelt เปิด") {
             Text(ask.detail.isEmpty ? ask.tool : ask.detail)
                 .font(Typo.mono).foregroundStyle(Palette.text)
                 .lineLimit(8).textSelection(.enabled)

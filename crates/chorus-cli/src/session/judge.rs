@@ -41,6 +41,9 @@ const MARKER_MAX_BYTES: usize = 1_900;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompareOptions {
+    /// A lane that could not get its own worktree only reads, so agents never
+    /// write over each other in the user's folder.
+    pub shared_read_only: bool,
     /// Run the project's verifier and tests in each lane's worktree.
     pub score: bool,
     /// Have a judge (another provider when one is ready) rank the lanes.
@@ -835,6 +838,11 @@ impl Session {
             // Outside a git repo, or if the worktree cannot be made, the
             // shared folder is used as before.
             let isolated = self.compare_worktree(&label);
+            let policy = if isolated.is_none() && opts.shared_read_only {
+                Policy::DenyAll
+            } else {
+                policy
+            };
             if let Some((_, cwd)) = &isolated {
                 self.store.conn().execute(
                     "UPDATE session SET cwd = ?1 WHERE id = ?2",

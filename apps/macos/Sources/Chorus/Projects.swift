@@ -47,6 +47,14 @@ final class ProjectStore: ObservableObject {
         if let i = projects.firstIndex(where: { $0.id == p.id }) { projects[i] = p } else { projects.insert(p, at: 0) }
     }
 
+    static var memoryChatFolder: String {
+        file.deletingLastPathComponent().appendingPathComponent("Memory Chats", isDirectory: true).path
+    }
+
+    static var globalMemoryPath: String {
+        file.deletingLastPathComponent().appendingPathComponent("personal-memory.db").path
+    }
+
     /// The project's shared memory store, next to `projects.json`.
     static func memoryPath(_ p: ChorusProject) -> String {
         file.deletingLastPathComponent()

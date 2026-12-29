@@ -333,7 +333,7 @@ struct HandoffSheet: View {
                 }
                 .buttonStyle(SecondaryButtonStyle())
                 Button("ส่งให้ \(target.map(shell.agentLabel) ?? "…")") {
-                    if let t = target { engine.handoffAuto(to: t, level: shell.mode == .allow ? ShellModel.Level.allow : 0) }
+                    if let t = target { engine.handoffAuto(to: t, level: 2) }
                     dismiss()
                 }
                 .buttonStyle(PrimaryButtonStyle())
