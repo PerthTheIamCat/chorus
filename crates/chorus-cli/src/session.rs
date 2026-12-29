@@ -427,12 +427,6 @@ struct ChildRunnerState {
     tags: std::collections::HashMap<i64, i64>,
 }
 
-/// Next process-unique cancel tag (see `chorus_acp::scope`).
-fn next_cancel_tag() -> i64 {
-    static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-}
-
 struct SessionChildRunner {
     state: std::sync::Arc<std::sync::Mutex<ChildRunnerState>>,
 }
@@ -665,7 +659,7 @@ impl chorus_core::agent_control::ChildRunner for SessionChildRunner {
         let Some(child_sess_id) = subagent.child_sess else {
             return Ok(());
         };
-        let tag = next_cancel_tag();
+        let tag = chorus_acp::scope::new_tag();
         let st = self
             .state
             .lock()
@@ -1746,6 +1740,7 @@ impl Session {
             .checkpoint
             .as_ref()
             .context("no shadow repo for this workspace")?;
+        let _folder = crate::turns::hold(&self.store_key(), self.sess, &self.cwd)?;
         ck.apply_reverse(patch)?;
         // Leave a trace in the ledger: the next agent should know the user threw
         // this away, and the lesson pass learns from it.
@@ -1773,6 +1768,7 @@ impl Session {
             sha.trim()
         };
         anyhow::ensure!(!target.is_empty(), "no checkpoint to restore to");
+        let _folder = crate::turns::hold(&self.store_key(), self.sess, &self.cwd)?;
         ck.restore(target)?;
         Ok(())
     }
@@ -1803,6 +1799,7 @@ impl Session {
         policy: Policy,
         attachment_ids: &[i64],
     ) -> Result<TurnReport> {
+        let _turn = self.begin_turn(!policy.restrictive())?;
         let masked = mask_secrets(user_text);
         let user_text = masked.as_str();
         if let Ok(mut s) = self.runner_state.lock() {
@@ -1892,6 +1889,7 @@ impl Session {
         diff: String,
         policy: Policy,
     ) -> Result<HandoffResult> {
+        let _turn = self.begin_turn(!policy.restrictive())?;
         let (brief, from) = self.brief_for(to, reason, goal, done, pending, constraints, diff)?;
 
         let c = self.store.conn();
@@ -2121,6 +2119,7 @@ impl Session {
     }
 
     pub fn run_memory_team(&mut self, agent: &AgentSpec, prompt: &str, workers: &[String]) -> Result<TurnReport> {
+        let _turn = self.begin_turn(false)?;
         let mcp = self.mcp.take();
         let was_memory_review = std::mem::replace(&mut self.memory_review_turn, true);
         let computer = std::mem::replace(&mut self.computer_use, false);
@@ -2145,6 +2144,7 @@ impl Session {
     ) -> Result<RelayReport> {
         let first = chain.first().context("relay chain is empty")?;
         chorus_acp::reset_cancel();
+        let _turn = self.begin_turn(!policy.restrictive())?;
         let saved_bridge = self.forced_bridge.clone();
         self.forced_bridge = Some(self.resolve_bridge(&first.name, &first.bridge));
 
@@ -2202,7 +2202,7 @@ impl Session {
             Err(_) if chorus_acp::was_cancelled() => {
                 // The user pressed Stop. Not a provider failure — failing
                 // over would just start the same turn on another agent.
-                Err(anyhow::anyhow!("หยุดโดยผู้ใช้"))
+                Err(anyhow::anyhow!(crate::turns::STOPPED))
             }
             Err(e) => {
                 // `{e:#}` flattens anyhow's context chain so the classifier
@@ -3030,6 +3030,8 @@ impl Session {
         if !self.memory_review_turn {
             self.project_memory(agent_name);
         }
+        // Before the snapshot, so a write that lands in between counts.
+        let watch = crate::turns::watch(&self.cwd);
         let asker = self.auto_asker.clone().filter(|_| policy == Policy::AllowAll);
         let guard = (policy.restrictive() || asker.is_some())
             .then(|| self.snapshot("read-only guard").ok())
@@ -3047,7 +3049,9 @@ impl Session {
                 attachment_ids,
                 &mut |request| {
                     let answer = ask(agent_name, request);
-                    denied |= answer == Permission::Deny;
+                    // Stop also closes the card, but it is not a No to the
+                    // edits already made: those stay, as in any stopped turn.
+                    denied |= answer == Permission::Deny && !chorus_acp::was_cancelled();
                     answer
                 },
             );
@@ -3065,7 +3069,11 @@ impl Session {
             attachment_ids,
             &mut decide,
         );
-        if let Some(base) = guard {
+        // A read-only turn may share the folder with another session's turn
+        // that writes. Then what changed is that session's work, and rolling
+        // it back would destroy it; Seatbelt already kept this agent's hands
+        // off (a restrictive turn does not start without it).
+        if let Some(base) = guard.filter(|_| !watch.others_wrote()) {
             self.revert_if_touched(agent_name, &base, false)?;
         }
         out
@@ -3211,6 +3219,31 @@ impl Session {
         self
     }
 
+    /// This session's ledger, as pushes and process-wide maps name it.
+    pub fn store_key(&self) -> String {
+        chorus_core::agent_control::db_key(self.store.conn())
+    }
+
+    /// Take this session's place among the running turns, waiting when its
+    /// folder is being written or the limit is reached (see [`crate::turns`]).
+    fn begin_turn(&self, writes: bool) -> Result<crate::turns::Lease> {
+        let store = self.store_key();
+        let mut folders = Vec::new();
+        if writes {
+            folders.push(self.cwd.clone());
+            folders.extend(self.project_folders.iter().cloned());
+        }
+        let queued = std::cell::Cell::new(false);
+        let lease = crate::turns::begin(&store, self.sess, &folders, || {
+            queued.set(true);
+            chorus_acp::push(&store, self.sess, self.head_seq(), "status", "queued");
+        });
+        if lease.is_err() && queued.get() {
+            chorus_acp::push(&store, self.sess, self.head_seq(), "status", "idle");
+        }
+        lease
+    }
+
     /// Every streamed token, tool and usage signal of the turn is tagged with
     /// this session, and the shell hears `status` when an agent starts and
     /// stops answering here.
@@ -3226,12 +3259,14 @@ impl Session {
         decide: &mut dyn FnMut(&PermissionAsk) -> Permission,
     ) -> Result<TurnOutcome> {
         let head = self.head_seq();
-        let _scope = chorus_acp::push_scope(self.sess, head);
-        chorus_acp::push(self.sess, head, "status", "running");
+        let store = self.store_key();
+        let _scope = chorus_acp::push_scope(&store, self.sess, head);
+        chorus_acp::push(&store, self.sess, head, "status", "running");
         let out =
             self.one_turn_decide_inner(agent_name, bridge, text, mode, profile, attachment_ids, decide);
-        let status = if out.is_ok() { "idle" } else { "failed" };
-        chorus_acp::push(self.sess, head, "status", status);
+        // Pressing Stop is not a failure to look into.
+        let status = if out.is_ok() || chorus_acp::was_cancelled() { "idle" } else { "failed" };
+        chorus_acp::push(&store, self.sess, head, "status", status);
         out
     }
 
@@ -3436,9 +3471,6 @@ impl Session {
             .filter(|p| !p.is_empty())
             .and_then(|path| {
                 let store = Store::open(Path::new(path)).ok()?;
-                let _ = store
-                    .conn()
-                    .busy_timeout(std::time::Duration::from_millis(200));
                 let sess = self.sess;
                 Some(Box::new(move |used, window| {
                     let _ = usage::record_context(store.conn(), sess, used, window);
@@ -3471,9 +3503,6 @@ impl Session {
             .filter(|p| !p.is_empty())
             .and_then(|path| {
                 let store = Store::open(Path::new(path)).ok()?;
-                let _ = store
-                    .conn()
-                    .busy_timeout(std::time::Duration::from_millis(200));
                 let who = actor::intern(store.conn(), "chorus", "system").ok()?;
                 Some((store, who))
             });
@@ -3485,7 +3514,7 @@ impl Session {
             let agent = agent_name.to_string();
             let notes = loop_notes.clone();
             let stop = loop_stop.clone();
-            let tag = chorus_acp::scope::current();
+            let store_key = self.store_key();
             Box::new(move |title: &str, args: Option<u64>| {
                 if let (Some((store, who)), Some(effect)) =
                     (&intent_writer, chorus_core::journal::classify(title))
@@ -3496,7 +3525,7 @@ impl Session {
                         &NewEvent::new(sess, EventKind::Decision, *who, body),
                     ) {
                         intents.borrow_mut().push((title.to_string(), seq));
-                        chorus_acp::push(sess, seq, "events", "");
+                        chorus_acp::push(&store_key, sess, seq, "events", "");
                     }
                 }
                 if !guard_on {
@@ -3517,17 +3546,10 @@ impl Session {
                 notes.borrow_mut().push(note.clone());
                 if matches!(verdict, LoopVerdict::Stop(_)) {
                     stop.set(Some(note));
-                    match tag {
-                        Some(t) => {
-                            chorus_acp::cancel_tag(t);
-                        }
-                        // The lead's own loop ends the lead's turn only: its
-                        // children are other agents doing other work, and their
-                        // results wait for the lead's next turn.
-                        None => {
-                            chorus_acp::cancel_own_turn();
-                        }
-                    }
+                    // The lead's own loop ends the lead's turn only: its
+                    // children are other agents doing other work, and their
+                    // results wait for the lead's next turn.
+                    chorus_acp::cancel_own_turn();
                 }
             }) as chorus_acp::ToolObserver
         });
@@ -3765,6 +3787,7 @@ impl Session {
         attachment_ids: &[i64],
         decide: &mut dyn FnMut(&PermissionAsk) -> Permission,
     ) -> Result<TurnReport> {
+        let _turn = self.begin_turn(true)?;
         let masked = mask_secrets(user_text);
         let user_text = masked.as_str();
         // Every action that changes something goes through the same dialog
@@ -3809,7 +3832,7 @@ impl Session {
         let mut watch = |ask: &PermissionAsk| {
             asked.set(true);
             let d = decide(ask);
-            if d == Permission::Deny {
+            if d == Permission::Deny && !chorus_acp::was_cancelled() {
                 denied.set(true);
             }
             d
@@ -4012,8 +4035,8 @@ impl Session {
             .chain(std::iter::once(outcome.thoughts.as_str()))
             .collect::<Vec<_>>()
             .join("\n");
-        crate::metrics::record_speed(self.sess, &streamed, outcome.stream_ms);
-        crate::metrics::record_timing(self.sess, outcome.ttft_ms, outcome.prompt_usage.as_ref());
+        crate::metrics::record_speed(&self.store_key(), self.sess, &streamed, outcome.stream_ms);
+        crate::metrics::record_timing(&self.store_key(), self.sess, outcome.ttft_ms, outcome.prompt_usage.as_ref());
         if let Some(&last) = seqs.last() {
             self.announce(last);
         }
@@ -4345,6 +4368,7 @@ impl Session {
                 "no file snapshot for this message (sent before rewind existed) — \
                  rewind the conversation only",
             )?;
+            let _folder = crate::turns::hold(&self.store_key(), self.sess, &self.cwd)?;
             backup = Some(ck.snapshot("before rewind")?);
             ck.restore(&rec.commit_sha)?;
             code_restored = true;
@@ -4378,7 +4402,7 @@ impl Session {
     }
 
     fn announce(&self, seq: i64) {
-        chorus_acp::push(self.sess, seq, "events", "");
+        chorus_acp::push(&self.store_key(), self.sess, seq, "events", "");
     }
 
     /// Newest seq written in this session (0 = none).

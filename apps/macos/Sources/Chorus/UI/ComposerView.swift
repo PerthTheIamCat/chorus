@@ -31,7 +31,7 @@ struct ComposerView: View {
         .padding(.horizontal, 24).padding(.top, 6).padding(.bottom, 16)
         .frame(maxWidth: 780 + 48)
         .frame(maxWidth: .infinity)
-        .onChange(of: engine.sessionID) { _, _ in focused = true }
+        .onChange(of: ObjectIdentifier(engine.current)) { _, _ in focused = true }
         .onAppear { focused = true }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.item], allowsMultipleSelection: true) { r in
             if case .success(let urls) = r { shell.attach(urls: urls) }
@@ -54,7 +54,11 @@ struct ComposerView: View {
         if engine.busy {
             HStack(spacing: 8) {
                 if let a = engine.liveAgent { ProviderIcon(provider: ProviderTint.provider(of: a), size: 12) }
-                Text("\(shell.agentLabel(engine.liveAgent ?? "agent")) กำลังทำงาน · ข้อความถัดไปจะรอคิว")
+                if engine.isQueued {
+                    Text("รอคิว · จะเริ่มเองเมื่อ session อื่นในโฟลเดอร์นี้ทำเสร็จหรือมีช่องว่าง")
+                } else {
+                    Text("\(shell.agentLabel(engine.liveAgent ?? "agent")) กำลังทำงาน · ข้อความถัดไปจะรอคิว")
+                }
                 Spacer()
                 Button { shell.stop() } label: {
                     HStack(spacing: 5) {
@@ -113,7 +117,8 @@ struct ComposerView: View {
                 Spacer(minLength: 4)
                 ContextRing(pct: engine.metrics?.context_pct)
                 Button {
-                    voice.toggleRecording { t in shell.text += (shell.text.isEmpty ? "" : " ") + t }
+                    let c = shell.composer // where it was spoken, not where the person is by then
+                    voice.toggleRecording { t in c.text += (c.text.isEmpty ? "" : " ") + t }
                 } label: { Image(systemName: voice.isRecording ? "mic.fill" : "mic") }
                     .buttonStyle(IconButtonStyle(on: voice.isRecording))
                     .help("พูดแทนพิมพ์").accessibilityLabel("พูด")
@@ -392,7 +397,7 @@ private struct HandoffStrip: View {
                         }
                         .frame(width: 460, height: 340)
                     }
-                Button("ยกเลิก") { engine.cancelHandoffPrep() }.buttonStyle(QuietButtonStyle(small: true))
+                Button("ยกเลิก") { engine.current.cancelHandoffPrep() }.buttonStyle(QuietButtonStyle(small: true))
             }
         case .failed:
             Strip(tone: .warn) {

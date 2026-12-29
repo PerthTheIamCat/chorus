@@ -62,7 +62,7 @@ struct SidebarView: View {
             ProjectEditorSheet(project: p, onSave: { saved in
                 projects.upsert(saved)
                 if engine.sessionID >= 0, saved.folders.contains(shell.workspace) {
-                    engine.setProjectFolders(saved.folders)
+                    engine.current.setProjectFolders(saved.folders)
                 }
             }, onDelete: { projects.remove(p) })
         }
@@ -151,21 +151,21 @@ struct SidebarView: View {
                 .buttonStyle(IconButtonStyle())
                 .help("session ใหม่ใน \(p.name) (⌘N)")
                 .accessibilityLabel("session ใหม่ใน \(p.name)")
-                .disabled(p.folders.isEmpty || engine.busy)
+                .disabled(p.folders.isEmpty)
         }
         .padding(.top, 4)
 
         if open {
-            if hasDraft(p) {
-                Button {} label: {
+            ForEach(drafts(of: p), id: \.draft?.id) { d in
+                Button { engine.openDraft(db: d.db, cwd: d.folder) } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "square.and.pencil").font(.system(size: 11)).foregroundStyle(Palette.text3).frame(width: 14)
                         Text("session ใหม่").italic()
                         Spacer()
-                        Text("ยังไม่ได้ส่ง").font(Typo.tiny).foregroundStyle(Palette.text3)
+                        Text(d.opening ? "กำลังเริ่ม" : "ยังไม่ได้ส่ง").font(Typo.tiny).foregroundStyle(Palette.text3)
                     }
                 }
-                .buttonStyle(RowStyle(selected: true, height: 34))
+                .buttonStyle(RowStyle(selected: d === engine.current, height: 34))
                 .padding(.leading, 18)
             }
             ForEach(rows) { r in
@@ -174,7 +174,7 @@ struct SidebarView: View {
                     subagentRow(sub, folder: r.folder)
                 }
             }
-            if rows.isEmpty && !hasDraft(p) {
+            if rows.isEmpty && drafts(of: p).isEmpty {
                 Text(shell.query.isEmpty ? "ยังไม่มี session" : "ไม่เจอที่ค้น")
                     .font(Typo.caption).foregroundStyle(Palette.text3)
                     .padding(.leading, 38).padding(.vertical, 4)
@@ -200,7 +200,7 @@ struct SidebarView: View {
                     }
                 }
                 Spacer(minLength: 4)
-                if engine.renamingSessionIDs.contains(r.session.id) { ProgressView().controlSize(.mini) }
+                if engine.renamingSessionIDs.contains(key(r.session, r.folder)) { ProgressView().controlSize(.mini) }
                 if !r.session.agents.isEmpty { ProviderStack(providers: r.session.agents, size: 17) }
             }
         }
@@ -215,7 +215,7 @@ struct SidebarView: View {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: r.folder)])
             }
             Divider()
-            Button("ลบ session…", role: .destructive) { shell.pendingDelete = r.session }
+            Button("ลบ session…", role: .destructive) { shell.pendingDelete = .init(session: r.session, folder: r.folder) }
         }
     }
 
@@ -333,20 +333,24 @@ struct SidebarView: View {
     }
 
     /// Matched by ledger: where the file sits does not name its project.
-    private func hasDraft(_ p: ChorusProject) -> Bool {
-        guard let d = engine.draft else { return false }
-        return p.folders.contains { shell.dbPath(for: $0) == d.db }
+    private func drafts(of p: ChorusProject) -> [SessionRuntime] {
+        let dbs = Set(p.folders.map(shell.dbPath))
+        return engine.drafts.filter { dbs.contains($0.db) }
+    }
+
+    /// Resolving the path touches the disk, so do it once per project folder.
+    private func key(_ s: Engine.SessionSummary, _ folder: String) -> StoreSession {
+        StoreSession(store: engine.storeKey(shell.dbPath(for: folder)), id: s.id)
     }
 
     private func status(of s: Engine.SessionSummary, folder: String) -> SessionStatus {
-        let open = folder == shell.workspace && s.id == engine.sessionID
-        if open && engine.waitingForYou > 0 { return .waiting }
+        let key = key(s, folder)
+        if engine.attention[key] != nil { return .waiting }
         let subs = allSubagents(folder: folder).filter { $0.parent_sess == s.id }
         if subs.contains(where: { $0.status == "waiting" }) { return .waiting }
         if subs.contains(where: { $0.status == "failed" }) { return .failed }
-        if open && engine.busy { return .running }
-        // Live statuses carry only a session id, which every store reuses.
-        switch shell.dbPath(for: folder) == shell.currentDB ? engine.sessionStatus[s.id] : nil {
+        switch engine.sessionStatus[key] {
+        case "queued": return .queued
         case "running": return .running
         case "failed": return .failed
         default: break
@@ -383,14 +387,16 @@ struct SidebarView: View {
 }
 
 enum SessionStatus: Equatable {
-    case running, waiting, failed
+    case running, queued, waiting, failed
     case idle(Date)
 
-    var isAttention: Bool { self == .waiting || self == .failed }
+    /// Said in words under the title, not only by the glyph.
+    var isAttention: Bool { self == .waiting || self == .failed || self == .queued }
 
     var text: String {
         switch self {
         case .running: "กำลังทำ"
+        case .queued: "รอคิว"
         case .waiting: "รอคุณ"
         case .failed: "ติด"
         case .idle(let d): Self.relative.localizedString(for: d, relativeTo: Date())
@@ -400,6 +406,7 @@ enum SessionStatus: Equatable {
     var color: Color {
         switch self {
         case .running: Palette.accent
+        case .queued: Palette.text3
         case .waiting: Palette.warn
         case .failed: Palette.bad
         case .idle: Palette.text3
@@ -419,6 +426,8 @@ struct StatusGlyph: View {
     var body: some View {
         switch status {
         case .running: Spinner(size: 12)
+        case .queued: Image(systemName: "clock").font(.system(size: 11)).foregroundStyle(Palette.text3)
+            .accessibilityLabel("รอคิว")
         case .waiting: Image(systemName: "exclamationmark.triangle").font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.warn)
             .accessibilityLabel("รอคุณ")
         case .failed: Image(systemName: "xmark.octagon").font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.bad)

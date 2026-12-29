@@ -161,8 +161,14 @@ char *chorus_memory_review(const ChorusEngine *e, int64_t proposal_id, int appro
 char *chorus_working_diff(const ChorusEngine *e);
 
 /* Take a manual checkpoint. JSON: {"ok":true,"sha":"..."} */
-/* Stop the running turn; callable from any thread. {"ok":true,"was_running":bool} */
+/* Stop every running turn; callable from any thread. {"ok":true,"was_running":bool} */
 char *chorus_cancel(void);
+/* Stop one session (running or queued turn, and its children); the others keep
+ * working. Any thread, no engine handle needed. {"ok":true,"was_running":bool} */
+char *chorus_cancel_session(const char *db_path, int64_t session_id);
+/* Turns that may run together, the rest wait as `queued`; n <= 0 = default for
+ * this machine's memory. {"ok":true,"limit":N,"default":N} */
+char *chorus_set_turn_limit(int64_t n);
 
 /* Kill the running agent and its whole process tree. Call from applicationWillTerminate. */
 void chorus_shutdown(void);
@@ -196,10 +202,11 @@ char *chorus_refresh_models(const char *agent_id, const char *cwd);
 char *chorus_set_memory_db(ChorusEngine *e, const char *path);
 
 /* Live signals from every running turn, one JSON push per call, on the
- * turn's thread: {"session_id":N,"seq":N,"kind":"...","text":"..."}.
+ * turn's thread: {"store":"...","session_id":N,"seq":N,"kind":"...","text":"..."}.
+ * store = canonical path of the ledger (session ids repeat across ledgers).
  * kind = thought|message|tool|tool_done ("status\ttitle")|usage ("used\tsize")
  *      |plan (JSON [{text,done,in_progress}] — the agent's whole todo list)
- *      |events (ledger reaches seq: pull the delta)|status (running|idle|failed).
+ *      |events (ledger reaches seq: pull the delta)|status (queued|running|idle|failed).
  * `seq` = newest ledger seq known for that session. String valid only during
  * the call. NULL cb clears. Signals only; a dropped push is recovered by the
  * next chorus_reader_events_since. */

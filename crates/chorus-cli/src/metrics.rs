@@ -33,7 +33,10 @@ use std::sync::Mutex;
 const MIN_STREAM_MS: u64 = 500;
 const MIN_TOKENS: i64 = 8;
 
-static SPEED: Mutex<Option<HashMap<i64, f64>>> = Mutex::new(None);
+/// `(store, session)`: every project's store numbers its sessions from 1.
+type Key = (String, i64);
+
+static SPEED: Mutex<Option<HashMap<Key, f64>>> = Mutex::new(None);
 
 /// What the latest turn of a session measured besides speed.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -42,12 +45,12 @@ pub struct TurnTiming {
     pub cache_hit_pct: Option<f64>,
 }
 
-static TIMING: Mutex<Option<HashMap<i64, TurnTiming>>> = Mutex::new(None);
+static TIMING: Mutex<Option<HashMap<Key, TurnTiming>>> = Mutex::new(None);
 
 /// Remember `sess`'s latest turn timing. A turn that measured nothing (a
 /// tool-only turn, a bridge with no `usage`) leaves the previous reading in
 /// place rather than blanking the strip.
-pub fn record_timing(sess: i64, ttft_ms: Option<u64>, usage: Option<&PromptUsage>) {
+pub fn record_timing(store: &str, sess: i64, ttft_ms: Option<u64>, usage: Option<&PromptUsage>) {
     let t = TurnTiming {
         ttft_ms,
         cache_hit_pct: usage.and_then(PromptUsage::cache_hit_pct),
@@ -56,17 +59,17 @@ pub fn record_timing(sess: i64, ttft_ms: Option<u64>, usage: Option<&PromptUsage
         return;
     }
     if let Ok(mut m) = TIMING.lock() {
-        let slot = m.get_or_insert_with(HashMap::new).entry(sess).or_default();
+        let slot = m.get_or_insert_with(HashMap::new).entry((store.to_string(), sess)).or_default();
         slot.ttft_ms = t.ttft_ms.or(slot.ttft_ms);
         slot.cache_hit_pct = t.cache_hit_pct.or(slot.cache_hit_pct);
     }
 }
 
-fn last_timing(sess: i64) -> TurnTiming {
+fn last_timing(store: &str, sess: i64) -> TurnTiming {
     TIMING
         .lock()
         .ok()
-        .and_then(|m| m.as_ref()?.get(&sess).copied())
+        .and_then(|m| m.as_ref()?.get(&(store.to_string(), sess)).copied())
         .unwrap_or_default()
 }
 
@@ -82,17 +85,17 @@ pub fn tok_per_s(tokens: i64, stream_ms: u64) -> Option<f64> {
 /// Remember the speed of `sess`'s latest turn. `text` is what the agent
 /// streamed (messages + thoughts); tokens are counted with the same
 /// heuristic as everywhere else, so the figure is an estimate.
-pub fn record_speed(sess: i64, text: &str, stream_ms: u64) {
+pub fn record_speed(store: &str, sess: i64, text: &str, stream_ms: u64) {
     let Some(v) = tok_per_s(HeuristicCounter.count(text), stream_ms) else {
         return;
     };
     if let Ok(mut m) = SPEED.lock() {
-        m.get_or_insert_with(HashMap::new).insert(sess, v);
+        m.get_or_insert_with(HashMap::new).insert((store.to_string(), sess), v);
     }
 }
 
-fn last_speed(sess: i64) -> Option<f64> {
-    SPEED.lock().ok()?.as_ref()?.get(&sess).copied()
+fn last_speed(store: &str, sess: i64) -> Option<f64> {
+    SPEED.lock().ok()?.as_ref()?.get(&(store.to_string(), sess)).copied()
 }
 
 /// The higher-pressure of the 5-hour and weekly windows of `account`
@@ -182,7 +185,8 @@ pub fn session_metrics(
     } else {
         limit_of(&crate::limits::usage_report(), account)
     };
-    Ok(build_with(usage.as_ref(), last_speed(sess), limit, last_timing(sess)))
+    let key = chorus_core::agent_control::db_key(store.conn());
+    Ok(build_with(usage.as_ref(), last_speed(&key, sess), limit, last_timing(&key, sess)))
 }
 
 #[cfg(test)]
@@ -241,12 +245,13 @@ mod tests {
 
     #[test]
     fn speed_is_remembered_per_session() {
-        record_speed(990_001, &"word ".repeat(200), 2_000);
-        assert!(last_speed(990_001).unwrap() > 0.0);
-        assert_eq!(last_speed(990_002), None);
+        record_speed("a.db", 990_001, &"word ".repeat(200), 2_000);
+        assert!(last_speed("a.db", 990_001).unwrap() > 0.0);
+        assert_eq!(last_speed("a.db", 990_002), None);
+        assert_eq!(last_speed("b.db", 990_001), None, "same id, another project");
         // a tiny turn does not overwrite a good reading with noise
-        record_speed(990_001, "hi", 100);
-        assert!(last_speed(990_001).is_some());
+        record_speed("a.db", 990_001, "hi", 100);
+        assert!(last_speed("a.db", 990_001).is_some());
     }
 
     #[test]
@@ -265,18 +270,18 @@ mod tests {
     #[test]
     fn timing_is_remembered_and_a_silent_turn_does_not_blank_it() {
         let usage = PromptUsage { input: Some(100), cached_read: Some(300), ..Default::default() };
-        record_timing(990_010, Some(850), Some(&usage));
-        let t = last_timing(990_010);
+        record_timing("a.db", 990_010, Some(850), Some(&usage));
+        let t = last_timing("a.db", 990_010);
         assert_eq!(t.ttft_ms, Some(850));
         assert_eq!(t.cache_hit_pct, Some(75.0));
         // A turn that measured nothing keeps the last readings...
-        record_timing(990_010, None, None);
-        assert_eq!(last_timing(990_010), t);
+        record_timing("a.db", 990_010, None, None);
+        assert_eq!(last_timing("a.db", 990_010), t);
         // ...a turn that measured something replaces only what it measured.
-        record_timing(990_010, Some(400), None);
-        assert_eq!(last_timing(990_010).ttft_ms, Some(400));
-        assert_eq!(last_timing(990_010).cache_hit_pct, Some(75.0));
-        assert_eq!(last_timing(990_011), TurnTiming::default());
+        record_timing("a.db", 990_010, Some(400), None);
+        assert_eq!(last_timing("a.db", 990_010).ttft_ms, Some(400));
+        assert_eq!(last_timing("a.db", 990_010).cache_hit_pct, Some(75.0));
+        assert_eq!(last_timing("a.db", 990_011), TurnTiming::default());
         let m = build_with(None, None, None, t);
         assert_eq!((m.ttft_ms, m.cache_hit_pct), (Some(850), Some(75.0)));
     }

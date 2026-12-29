@@ -869,7 +869,7 @@ pub fn import(c: &Connection, s: &ExternalSession, cwd: &str) -> Result<ImportRe
     let goal = turns.iter().find(|t| t.role == TurnRole::User).map(|t| t.text.as_str()).unwrap_or_default();
     let goal = crate::secrets::user_vault().mask(goal).text;
     let goal = goal.as_str();
-    let tx = c.unchecked_transaction()?;
+    let tx = crate::store::write_tx(c)?;
     let user = actor::intern(&tx, "user", "human")?;
     let agent = actor::intern(&tx, &s.agent_name(), s.provider.vendor())?;
     let source = s.source_key();

@@ -8,7 +8,7 @@ enum SettingsKey {
     // การส่งงาน
     static let defaultMode = "chorus.defaultMode"                 // "manual" | "auto" | "orchestra"
     static let lastModel = "chorus.lastModel"                     // model id used last
-    static let defaultRoutePreset = Engine.defaultRoutePresetKey   // "economy" | "balanced" | "max"
+    static let defaultRoutePreset = SessionRuntime.defaultRoutePresetKey   // "economy" | "balanced" | "max"
     // Orchestra
     static let orchestratorModel = "chorus.orchestratorLeadModel" // "" = Claude Opus 5.5 · medium
     static let orchestratorBackup = "chorus.orchestratorBackupModel" // "" = strongest ready model elsewhere
@@ -104,9 +104,25 @@ func resetText(_ unix: Int64?) -> String {
 // MARK: ทั่วไป
 
 struct GeneralSettings: View {
+    @EnvironmentObject private var engine: Engine
     @AppStorage("chorus.thinkingOpen") private var thinkingOpen = false
+    /// 0 = what suits this Mac (Rust decides).
+    @AppStorage(Engine.turnLimitKey) private var turnLimit = 0
+    @State private var limits: Engine.TurnLimit?
 
     var body: some View {
+        SettingsGroup(title: "การทำงาน") {
+            SettingsRow(title: "session ที่ทำงานพร้อมกัน",
+                        info: "เกินจำนวนนี้จะรอคิวแล้วเริ่มเอง · session ในโฟลเดอร์เดียวกันผลัดกันแก้ไฟล์ทีละตัวเสมอ") {
+                Picker("session ที่ทำงานพร้อมกัน", selection: $turnLimit) {
+                    Text("ตามเครื่องนี้ (\(limits?.default ?? 0))").tag(0)
+                    ForEach(1...10, id: \.self) { Text("\($0)").tag($0) }
+                }
+                .labelsHidden().fixedSize()
+            }
+        }
+        .onAppear { limits = engine.setTurnLimit(turnLimit) }
+        .onChange(of: turnLimit) { _, n in limits = engine.setTurnLimit(n) }
         SettingsGroup(title: "แชท") {
             SettingsRow(title: "เปิดกล่องความคิดไว้",
                         info: "แสดงสิ่งที่ agent คิดระหว่างทำงาน ปิดไว้ก็กดเปิดดูทีหลังได้") {
@@ -1192,7 +1208,7 @@ struct LearnedRoutesSheet: View {
         for ex in examples {
             guard let agent = engine.agents.first(where: { $0.id == ex.agent }) else { continue }
             engine.recordLearnedRoute(workspace: workspace, prompt: ex.prompt, model: agent.defaultModel,
-                                      agent: ex.agent, reason: ex.reason)
+                                      agent: ex.agent, reason: ex.reason, preset: engine.routePreset)
         }
     }
 

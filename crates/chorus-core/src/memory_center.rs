@@ -106,7 +106,7 @@ fn insert(c: &Connection, scope: i64, raw: &str) -> Result<Option<Entry>> {
 }
 
 pub fn apply(c: &Connection, scope: i64, action: Action) -> Result<Change> {
-    let tx = c.unchecked_transaction()?;
+    let tx = crate::store::write_tx(c)?;
     let mut added = Vec::new();
     match action {
         Action::List => {}

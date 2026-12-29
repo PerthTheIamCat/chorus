@@ -9,10 +9,22 @@ pub struct Store {
     pub(crate) conn: Connection,
 }
 
+/// How long a write waits for another connection's. Several turns write one
+/// ledger at once, each in short transactions.
+const WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A transaction that takes the write lock at once. One that starts by
+/// reading and only then writes fails with "database is locked" the moment
+/// another connection has written in between, however long the busy timeout.
+pub(crate) fn write_tx(c: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)
+}
+
 impl Store {
     /// Open (creating if needed) a database file on disk, in WAL mode.
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(WRITE_WAIT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;

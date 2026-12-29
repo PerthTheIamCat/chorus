@@ -109,18 +109,18 @@ private struct PermissionCard: View {
                     .font(Typo.caption).foregroundStyle(Palette.warn)
             }
             HStack(spacing: 8) {
-                Button { engine.answerPermission(.once) } label: {
+                Button { engine.current.answerPermission(.once) } label: {
                     HStack(spacing: 6) { Text("อนุญาตครั้งนี้"); Text("↩").opacity(0.6) }
                 }
                 .buttonStyle(PrimaryButtonStyle())
                 .keyboardShortcut(.defaultAction)
                 if !computer {
-                    Button("อนุญาตตลอด session นี้") { engine.answerPermission(.session) }
+                    Button("อนุญาตตลอด session นี้") { engine.current.answerPermission(.session) }
                         .buttonStyle(SecondaryButtonStyle())
                         .help("ไม่ถามซ้ำกับคำขอเดียวกันจนปิด session คำสั่งใหม่ยังถาม")
                 }
                 Spacer()
-                Button { engine.answerPermission(.deny) } label: {
+                Button { engine.current.answerPermission(.deny) } label: {
                     HStack(spacing: 6) { Text("ปฏิเสธ"); Text("esc").opacity(0.6) }
                 }
                 .buttonStyle(QuietButtonStyle())
@@ -145,7 +145,7 @@ private struct QuestionCard: View {
                 Text(question.reason).font(Typo.caption).foregroundStyle(Palette.text3)
             }
             ForEach(Array(question.options.enumerated()), id: \.offset) { i, option in
-                Button { engine.answerQuestion(option) } label: {
+                Button { engine.current.answerQuestion(option) } label: {
                     HStack {
                         Text(option).multilineTextAlignment(.leading)
                         Spacer()
@@ -164,7 +164,7 @@ private struct QuestionCard: View {
             }
             HStack {
                 Spacer()
-                Button("ให้ agent ตัดสินใจเอง") { engine.answerQuestion(nil) }
+                Button("ให้ agent ตัดสินใจเอง") { engine.current.answerQuestion(nil) }
                     .buttonStyle(QuietButtonStyle(small: true))
                     .help("ปิดโดยไม่ตอบ agent จะเลือกเองและบอกว่าสมมติอะไรไว้")
             }
@@ -174,7 +174,7 @@ private struct QuestionCard: View {
     private func send() {
         let t = other.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
-        engine.answerQuestion(t)
+        engine.current.answerQuestion(t)
     }
 }
 
@@ -189,7 +189,7 @@ private struct VariantsCard: View {
                     tone: Palette.accent, wash: Palette.accentWash) {
             Text(offer.title).font(Typo.body).fixedSize(horizontal: false, vertical: true)
             ForEach(Array(offer.variants.enumerated()), id: \.offset) { i, v in
-                Button { engine.answerVariants(VariantChoice(chosen: i, comments: [], note: note)) } label: {
+                Button { engine.current.answerVariants(VariantChoice(chosen: i, comments: [], note: note)) } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
                             Text(v.label).fontWeight(.medium)
@@ -205,10 +205,10 @@ private struct VariantsCard: View {
             }
             TextField("ข้อความถึง agent (ไม่บังคับ)", text: $note).textFieldStyle(.roundedBorder)
             HStack {
-                Button("ไม่เอาสักแบบ") { engine.answerVariants(VariantChoice(chosen: nil, comments: [], note: note)) }
+                Button("ไม่เอาสักแบบ") { engine.current.answerVariants(VariantChoice(chosen: nil, comments: [], note: note)) }
                     .buttonStyle(SecondaryButtonStyle(small: true))
                 Spacer()
-                Button("ปิด") { engine.answerVariants(nil) }.buttonStyle(QuietButtonStyle(small: true))
+                Button("ปิด") { engine.current.answerVariants(nil) }.buttonStyle(QuietButtonStyle(small: true))
             }
         }
     }
@@ -252,7 +252,7 @@ struct SecretSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             SheetHeader(title: "\(shell.agentLabel(request.agent)) ขอ \(request.name)",
-                        subtitle: "agent จะเห็นแค่ชื่อตัวแปร ไม่เห็นค่า · ใช้ได้ตั้งแต่เทิร์นถัดไป") { engine.answerSecret(nil) }
+                        subtitle: "agent จะเห็นแค่ชื่อตัวแปร ไม่เห็นค่า · ใช้ได้ตั้งแต่เทิร์นถัดไป") { engine.current.answerSecret(nil) }
             VStack(alignment: .leading, spacing: 14) {
                 Text(request.reason).font(Typo.body).fixedSize(horizontal: false, vertical: true)
                 SecureField("ค่าของ \(request.name)", text: $value)
@@ -266,7 +266,7 @@ struct SecretSheet: View {
             .padding(.horizontal, 20)
             HStack {
                 Spacer()
-                Button("ไม่ให้") { engine.answerSecret(nil) }.buttonStyle(SecondaryButtonStyle())
+                Button("ไม่ให้") { engine.current.answerSecret(nil) }.buttonStyle(SecondaryButtonStyle())
                 Button("บันทึก", action: save).buttonStyle(PrimaryButtonStyle())
                     .keyboardShortcut(.defaultAction).disabled(value.isEmpty)
             }
@@ -280,6 +280,6 @@ struct SecretSheet: View {
 
     private func save() {
         guard !value.isEmpty else { return }
-        engine.answerSecret(SecretAnswer(value: value, remember: remember))
+        engine.current.answerSecret(SecretAnswer(value: value, remember: remember))
     }
 }

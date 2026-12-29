@@ -108,7 +108,7 @@ pub fn import_staged_prepared(
     let media_type = media_type
         .filter(|s| !s.is_empty())
         .unwrap_or("application/octet-stream");
-    let tx = conn.unchecked_transaction()?;
+    let tx = crate::store::write_tx(conn)?;
     let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
         [session_id],
@@ -233,7 +233,7 @@ pub fn link_to_event(
     if unique.len() != attachment_ids.len() {
         return Err(ChorusError::Invalid("duplicate attachment ID".into()));
     }
-    let tx = conn.transaction()?;
+    let tx = crate::store::write_tx(conn)?;
     let mut total = 0i64;
     for id in attachment_ids {
         let (size, status): (i64, String) = tx
@@ -273,7 +273,7 @@ pub fn link_to_event(
 /// Tombstone a session attachment. Its bytes are reclaimed by blob::gc when
 /// no event body or other live attachment references the content hash.
 pub fn delete(conn: &Connection, session_id: i64, attachment_id: i64) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+    let tx = crate::store::write_tx(conn)?;
     let changed = tx.execute("UPDATE attachment SET status='deleted',deleted_ms=?1 WHERE id=?2 AND sess=?3 AND status!='deleted'", params![now_ms(),attachment_id,session_id])?;
     if changed == 0 {
         return Err(ChorusError::Invalid(

@@ -49,17 +49,18 @@ struct RootView: View {
             NSApp.activate(ignoringOtherApps: true)
         }
         .onChange(of: shell.workspace) { _, w in shell.fileIndex.load(w) }
-        .onChange(of: engine.sessionID) { _, id in shell.sessionChanged(id); syncCommands() }
-        .onChange(of: engine.busy) { _, busy in shell.busyChanged(busy); syncCommands() }
+        .onChange(of: engine.sessionID) { _, _ in syncCommands() }
+        .onChange(of: engine.busy) { _, _ in syncCommands() }
         .onChange(of: engine.draft != nil) { _, _ in syncCommands() }
         .onChange(of: engine.agents) { _, _ in shell.syncModel(); engine.refreshModels() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             engine.loadAgents()
         }
         .onReceive(Timer.publish(every: 4, on: .main, in: .common).autoconnect()) { _ in
-            if !shell.workspace.isEmpty && (engine.busy || engine.sessionID >= 0) {
-                engine.loadSubagents(db: shell.currentDB)
-            }
+            // The one on screen, and any project with an agent at work.
+            var dbs = Set(engine.runtimes.filter(\.busy).map(\.db))
+            if engine.sessionID >= 0 { dbs.insert(engine.db) }
+            dbs.forEach(engine.loadSubagents)
         }
         .onReceive(AppCommandCenter.shared.fire) { handle($0) }
         .overlay {
@@ -82,14 +83,14 @@ struct RootView: View {
             "ลบ session นี้?",
             isPresented: Binding(get: { shell.pendingDelete != nil }, set: { if !$0 { shell.pendingDelete = nil } }),
             presenting: shell.pendingDelete
-        ) { s in
+        ) { d in
             Button("ลบถาวร", role: .destructive) {
-                engine.deleteSession(db: shell.currentDB, id: s.id, isOpen: s.id == engine.sessionID)
+                engine.deleteSession(db: shell.dbPath(for: d.folder), id: d.session.id)
                 shell.pendingDelete = nil
             }
             Button("ยกเลิก", role: .cancel) { shell.pendingDelete = nil }
-        } message: { s in
-            Text("“\(shell.title(of: s))” และประวัติทั้งหมดจะหายถาวร ไฟล์ในโฟลเดอร์ไม่ถูกแตะ")
+        } message: { d in
+            Text("“\(shell.title(of: d.session))” และประวัติทั้งหมดจะหายถาวร ไฟล์ในโฟลเดอร์ไม่ถูกแตะ")
         }
     }
 
@@ -146,6 +147,8 @@ struct RootView: View {
             .help("สนทนา · โต๊ะงาน (⌘B) · Orchestra (⌥⌘O)")
             .disabled(shell.projects.projects.isEmpty)
         }
+        // Without it macOS packs the buttons right behind the centred picker.
+        ToolbarItem(placement: .primaryAction) { Spacer() }
         ToolbarItemGroup(placement: .primaryAction) {
             Button { shell.showHandoff = true } label: {
                 Label("ส่งไม้", systemImage: "arrow.left.arrow.right")

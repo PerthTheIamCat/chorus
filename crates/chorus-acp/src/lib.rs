@@ -55,35 +55,56 @@ fn log_raw(log: &Log, dir: &str, text: &str) {
     }
 }
 
-/// Pid of the agent process currently answering a turn (0 = none).
-///
-/// Process-global on purpose: the shell's Stop button has no handle to the
-/// `Agent` (it lives on the turn thread, blocked in `prompt`), and only one
-/// turn runs at a time. Killing the process unblocks `prompt` with an error;
-/// [`was_cancelled`] is how the caller tells that apart from a real failure.
+/// Pid of the latest agent spawned outside any [`scope`] (0 = none): a probe,
+/// a model listing. Session turns run inside a scope and are filed there, so
+/// several can run at once and be stopped one by one.
 static ACTIVE_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Per-turn cancel scopes, so one orchestra child can be stopped without
-/// touching the orchestrator or its siblings.
+/// Per-turn cancel scopes, so one turn (a session's, or one orchestra
+/// child's) can be stopped without touching any other.
 ///
-/// [`cancel_active`] / [`cancel_all`] are process-wide: right for the Stop
-/// button, wrong for "stop this one child". A child's turn runs on its own
-/// thread inside [`cancel_scope`]; every agent spawned on that thread is
-/// filed under the scope's tag, and [`cancel_tag`] signals only those
-/// process groups. The global [`ACTIVE_PID`] stays the orchestrator's, so a
-/// child starting up never makes the Stop button point at the child.
+/// [`cancel_active`] / [`cancel_all`] are process-wide: right for "stop
+/// everything", wrong for "stop this one". A turn runs on its own thread
+/// inside [`cancel_scope`]; every agent spawned on that thread is filed under
+/// the scope's tag, and [`cancel_tag`] signals only those process groups.
+/// Killing the process unblocks `prompt` with an error; [`was_cancelled`] is
+/// how the caller tells that apart from a real failure.
 pub mod scope {
     use std::cell::Cell;
     use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
     use std::sync::Mutex;
+
+    /// Next tag to hand out. Tags are never reused in a process.
+    static NEXT: AtomicI64 = AtomicI64::new(1);
+    /// Every tag below this was stopped by a process-wide cancel, including
+    /// one whose thread had not entered its scope yet.
+    static CANCELLED_BELOW: AtomicI64 = AtomicI64::new(0);
+
+    /// A tag no other turn in this process has had or will have.
+    pub fn new_tag() -> i64 {
+        NEXT.fetch_add(1, SeqCst)
+    }
+
+    pub(crate) fn cancel_all_tags() {
+        CANCELLED_BELOW.store(NEXT.load(SeqCst), SeqCst);
+        let live: Vec<i64> = PIDS
+            .lock()
+            .ok()
+            .and_then(|m| m.as_ref().map(|m| m.values().copied().collect()))
+            .unwrap_or_default();
+        for tag in live {
+            mark(tag);
+        }
+    }
 
     thread_local! {
         static TAG: Cell<Option<i64>> = const { Cell::new(None) };
     }
     /// pid of a spawned agent → the tag it was spawned under.
     static PIDS: Mutex<Option<HashMap<u32, i64>>> = Mutex::new(None);
-    /// Tags whose turn was cancelled and not yet reset.
+    /// Tags whose turn was cancelled.
     static CANCELLED: Mutex<Option<HashSet<i64>>> = Mutex::new(None);
 
     /// Restores the previous tag when dropped.
@@ -98,10 +119,9 @@ pub mod scope {
     }
 
     /// File every agent this thread spawns under `tag` until the guard drops.
-    /// Entering a scope starts it uncancelled; nothing inside it clears the
-    /// mark again, so a cancel that lands between here and the spawn sticks.
+    /// Take the tag from [`new_tag`]. A cancelled tag stays cancelled, so one
+    /// that lands before the spawn, or before this call, still stops it.
     pub fn cancel_scope(tag: i64) -> Guard {
-        mark(tag, false);
         let prev = TAG.with(|t| t.replace(Some(tag)));
         Guard { prev }
     }
@@ -149,19 +169,15 @@ pub mod scope {
             .is_some_and(|m| m.as_ref().is_some_and(|m| !m.is_empty()))
     }
 
-    pub(crate) fn mark(tag: i64, on: bool) {
+    pub(crate) fn mark(tag: i64) {
         if let Ok(mut s) = CANCELLED.lock() {
-            let s = s.get_or_insert_with(HashSet::new);
-            if on {
-                s.insert(tag);
-            } else {
-                s.remove(&tag);
-            }
+            s.get_or_insert_with(HashSet::new).insert(tag);
         }
     }
 
     pub(crate) fn is_marked(tag: i64) -> bool {
-        CANCELLED
+        tag < CANCELLED_BELOW.load(SeqCst)
+            || CANCELLED
             .lock()
             .ok()
             .is_some_and(|s| s.as_ref().is_some_and(|s| s.contains(&tag)))
@@ -173,7 +189,7 @@ pub mod scope {
 /// spawn sees [`was_cancelled`] and gives up. Returns how many process
 /// groups were signalled.
 pub fn cancel_tag(tag: i64) -> usize {
-    scope::mark(tag, true);
+    scope::mark(tag);
     let pids = scope::pids(tag);
     for pid in &pids {
         kill_group(*pid, 15);
@@ -257,7 +273,7 @@ pub use push::{emit_progress, push, push_scope, set_push_sink, Push, PushScope, 
 pub mod push {
     //! The one way out of a running turn while it holds its engine queue.
     //!
-    //! Every signal names its `session_id` and the newest ledger `seq` that
+    //! Every signal names its `store`, `session_id` and the newest ledger `seq` that
     //! session is known to have, so a shell watching several sessions (Orchestra
     //! runs children side by side) can route each one, and can tell from `seq`
     //! alone whether it has fallen behind the ledger. Signals are hints, never
@@ -268,11 +284,15 @@ pub mod push {
     //! `usage` (`used\tsize`) · `plan` (JSON checklist) · `events` (new rows up to `seq`) · `status`
     //! (`running` | `idle` | `failed`).
 
-    use std::cell::Cell;
-    use std::sync::Mutex;
+    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Push<'a> {
+        /// Which ledger the session is in (`agent_control::db_key`): every
+        /// project's store numbers its sessions from 1, so `session_id`
+        /// alone names several sessions.
+        pub store: &'a str,
         pub session_id: i64,
         pub seq: i64,
         pub kind: &'a str,
@@ -286,10 +306,10 @@ pub mod push {
     static SINK: Mutex<Option<PushSink>> = Mutex::new(None);
 
     thread_local! {
-        /// `(session_id, seq)` of the turn this thread is running. Thread-local
+        /// `(store, session_id, seq)` of the turn this thread is running. Thread-local
         /// so concurrent turns on different threads never tag each other's
         /// tokens — the ACP reader has no idea which Chorus session it serves.
-        static SCOPE: Cell<Option<(i64, i64)>> = const { Cell::new(None) };
+        static SCOPE: RefCell<Option<(Arc<str>, i64, i64)>> = const { RefCell::new(None) };
     }
 
     pub fn set_push_sink(sink: Option<PushSink>) {
@@ -302,33 +322,34 @@ pub mod push {
     /// `session_id`. Restores the previous tag on drop, so nesting is safe.
     #[must_use = "the scope ends when the guard is dropped"]
     pub struct PushScope {
-        prev: Option<(i64, i64)>,
+        prev: Option<(Arc<str>, i64, i64)>,
     }
 
-    pub fn push_scope(session_id: i64, seq: i64) -> PushScope {
+    pub fn push_scope(store: &str, session_id: i64, seq: i64) -> PushScope {
         PushScope {
-            prev: SCOPE.with(|s| s.replace(Some((session_id, seq)))),
+            prev: SCOPE.with(|s| s.replace(Some((store.into(), session_id, seq)))),
         }
     }
 
     impl Drop for PushScope {
         fn drop(&mut self) {
-            SCOPE.with(|s| s.set(self.prev));
+            SCOPE.with(|s| s.replace(self.prev.take()));
         }
     }
 
     /// Send one signal for an explicit session. Also moves this thread's
     /// scope forward when it is the same session, so later tokens carry the
     /// newer `seq`.
-    pub fn push(session_id: i64, seq: i64, kind: &str, text: &str) {
+    pub fn push(store: &str, session_id: i64, seq: i64, kind: &str, text: &str) {
         SCOPE.with(|s| {
-            if let Some((sid, old)) = s.get() {
-                if sid == session_id && seq > old {
-                    s.set(Some((sid, seq)));
+            if let Some((st, sid, old)) = s.borrow_mut().as_mut() {
+                if **st == *store && *sid == session_id && seq > *old {
+                    *old = seq;
                 }
             }
         });
         deliver(&Push {
+            store,
             session_id,
             seq,
             kind,
@@ -339,8 +360,9 @@ pub mod push {
     /// Send one signal for the session this thread is running. Outside a
     /// [`push_scope`] there is no session to name, so nothing is sent.
     pub fn emit_progress(kind: &str, text: &str) {
-        if let Some((session_id, seq)) = SCOPE.with(Cell::get) {
+        if let Some((store, session_id, seq)) = SCOPE.with(|s| s.borrow().clone()) {
             deliver(&Push {
+                store: &store,
                 session_id,
                 seq,
                 kind,
@@ -358,11 +380,13 @@ pub mod push {
     }
 }
 
-/// Stop the running turn and any children. Returns false when no agent is running.
+/// Stop every running turn and any children. Returns false when no agent is
+/// running. For one session's turn, see [`cancel_tag`].
 pub fn cancel_active() -> bool {
     use std::sync::atomic::Ordering::SeqCst;
     let pid = ACTIVE_PID.load(SeqCst);
     CANCELLED.store(true, SeqCst);
+    scope::cancel_all_tags();
     let list = registry::list();
     for s in &list {
         kill_group(s.pid, 15);
@@ -375,13 +399,18 @@ pub fn cancel_active() -> bool {
     }
 }
 
-/// Stop only the agent answering this process's own (untagged) turn: the
-/// orchestrator's, or the single agent of a plain turn. Unlike
-/// [`cancel_active`] it leaves orchestra children running and does not set the
-/// process-wide cancelled flag, which every child thread would also read as
-/// "stopped". For a stop Chorus decides on itself (the loop guard); the Stop
-/// button wants [`cancel_active`].
+/// Stop only the agent answering this thread's own turn, without marking the
+/// turn cancelled: for a stop Chorus decides on itself (the loop guard), where
+/// what follows in the same turn (the next compare lane) may still run.
+/// Orchestra children have tags of their own and keep running.
 pub fn cancel_own_turn() -> bool {
+    if let Some(tag) = scope::current() {
+        let pids = scope::pids(tag);
+        for pid in &pids {
+            kill_group(*pid, 15);
+        }
+        return !pids.is_empty();
+    }
     let pid = ACTIVE_PID.load(std::sync::atomic::Ordering::SeqCst);
     if pid == 0 {
         return false;
@@ -406,6 +435,7 @@ fn kill_group(pid: u32, sig: i32) {
 /// Kill all spawned agent process groups tracked by the registry and mark cancelled.
 pub fn cancel_all() -> usize {
     CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
+    scope::cancel_all_tags();
     let pid = ACTIVE_PID.load(std::sync::atomic::Ordering::SeqCst);
     if pid != 0 {
         kill_group(pid, 15);
@@ -417,12 +447,15 @@ pub fn cancel_all() -> usize {
     list.len()
 }
 
-/// Kill the running agent and its whole process tree. Call when the app quits:
+/// Kill every agent and its whole process tree. Call when the app quits:
 /// `Drop` never runs when the host process exits without unwinding.
 pub fn shutdown() {
     let pid = ACTIVE_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
     if pid != 0 {
         kill_group(pid, 9);
+    }
+    for s in registry::list().iter().filter(|s| s.group_leader) {
+        kill_group(s.pid, 9);
     }
 }
 
@@ -432,12 +465,14 @@ pub fn turn_running() -> bool {
     ACTIVE_PID.load(std::sync::atomic::Ordering::SeqCst) != 0 || scope::any_running()
 }
 
-/// True if the last turn ended because [`cancel_active`] killed it — or,
-/// on a thread inside [`scope::cancel_scope`], because [`cancel_tag`]
-/// stopped that scope.
+/// True if this thread's turn was stopped: by [`cancel_tag`] or a
+/// process-wide cancel inside a [`scope::cancel_scope`], by [`cancel_active`]
+/// outside one.
 pub fn was_cancelled() -> bool {
-    CANCELLED.load(std::sync::atomic::Ordering::SeqCst)
-        || scope::current().is_some_and(scope::is_marked)
+    match scope::current() {
+        Some(tag) => scope::is_marked(tag),
+        None => CANCELLED.load(std::sync::atomic::Ordering::SeqCst),
+    }
 }
 
 /// Call before starting a turn. Inside a cancel scope it does nothing: a

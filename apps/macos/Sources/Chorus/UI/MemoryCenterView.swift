@@ -124,7 +124,7 @@ struct MemoryCenterView: View {
     private func run(_ request: MemoryAction, completion: ((String?) -> Void)? = nil) {
         loading = true
         failure = nil
-        engine.manageMemory(request, global: global) { reply in
+        engine.current.manageMemory(request, global: global) { reply in
             loading = false
             guard reply.ok == true, let rows = reply.entries else {
                 let message = reply.error ?? "บันทึกไม่ได้ กรุณาลองใหม่"

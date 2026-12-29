@@ -240,7 +240,7 @@ pub fn delete_session(c: &Connection, sess: i64) -> Result<()> {
             "session {sess} has {forks} fork(s); delete those first"
         )));
     }
-    c.execute_batch("BEGIN")?;
+    c.execute_batch("BEGIN IMMEDIATE")?;
     let r = (|| -> Result<()> {
         // Clean up subagents and messages linked to this session
         c.execute(

@@ -178,13 +178,55 @@ pub struct ChorusEngine {
     session: Session,
     /// "Allow for this session" answers — per open session, memory only.
     grants: chorus_cli::session::PermissionGrants,
+    open: OpenBase,
+}
+
+/// Checkpoint bases of every open session: a prune started from one session
+/// must keep what the others diff against.
+static OPEN_BASES: std::sync::Mutex<std::collections::BTreeMap<u64, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn open_bases() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u64, String>> {
+    OPEN_BASES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// One session's entry in `OPEN_BASES`, gone when its handle is freed.
+struct OpenBase(u64);
+
+impl OpenBase {
+    fn new(sha: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let b = Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        b.set(sha);
+        b
+    }
+
+    fn set(&self, sha: &str) {
+        open_bases().insert(self.0, sha.to_string());
+    }
+}
+
+impl Drop for OpenBase {
+    fn drop(&mut self) {
+        open_bases().remove(&self.0);
+    }
+}
+
+/// The shell runs several sessions; keep it within this machine's memory
+/// unless it already chose a limit with `chorus_set_turn_limit`.
+fn default_turn_limit() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| chorus_cli::turns::set_limit(chorus_cli::turns::default_limit()));
 }
 
 impl ChorusEngine {
     fn new(session: Session) -> Self {
+        default_turn_limit();
+        let open = OpenBase::new(session.checkpoint_base());
         Self {
             session,
             grants: Default::default(),
+            open,
         }
     }
 }
@@ -489,7 +531,7 @@ pub unsafe extern "C" fn chorus_engine_reopen(
     let run = || -> Option<ChorusEngine> {
         let db = PathBuf::from(borrow(db_path)?);
         let mut session = Session::open(&db, session_id).ok()?;
-        if let Some(preset) = remembered_preset(session_id) {
+        if let Some(preset) = remembered_preset(&session) {
             session.set_route_preset(preset);
         }
         Some(ChorusEngine::new(session))
@@ -591,7 +633,10 @@ unsafe fn empty_sessions_call(db_path: *const c_char, keep: i64, delete: bool) -
     }
     let r = catch_unwind(AssertUnwindSafe(|| -> chorus_core::Result<Vec<i64>> {
         let store = chorus_core::store::Store::open(Path::new(db))?;
-        let keep = [keep];
+        // A new session writes its first message only once its turn may start.
+        let mut keep_ids = chorus_cli::turns::sessions_in(&chorus_core::agent_control::db_key(store.conn()));
+        keep_ids.push(keep);
+        let keep = keep_ids;
         Ok(if delete {
             chorus_core::session_cleanup::delete_empty_sessions(store.conn(), &keep)?
         } else {
@@ -2384,8 +2429,8 @@ pub extern "C" fn chorus_shutdown() {
 
 /// System monitor: one typed JSON request in, JSON out (see
 /// `chorus_daemon::monitor::Request`): `snapshot`, `stop`, `wait_exit`,
-/// `disk`, `preview`, `apply`. `e` may be NULL; when given, its session's
-/// checkpoint base is protected from a checkpoint prune. Blocking — the
+/// `disk`, `preview`, `apply`. `e` may be NULL. The checkpoint base of every
+/// open session is protected from a checkpoint prune. Blocking — the
 /// shell calls it off the main thread, never on the turn queue's engine
 /// work (snapshots touch no SQLite).
 ///
@@ -2399,10 +2444,10 @@ pub unsafe extern "C" fn chorus_monitor_json(
     let Some(request) = borrow(request) else {
         return err("request must be valid UTF-8");
     };
-    let protect: Vec<String> = e
-        .as_ref()
-        .map(|e| vec![e.session.checkpoint_base().to_string()])
-        .unwrap_or_default();
+    if let Some(e) = e.as_ref() {
+        e.open.set(e.session.checkpoint_base());
+    }
+    let protect: Vec<String> = open_bases().values().cloned().collect();
     match catch_unwind(AssertUnwindSafe(|| {
         let req: chorus_daemon::monitor::Request =
             serde_json::from_str(request).map_err(|e| e.to_string())?;
@@ -2414,7 +2459,45 @@ pub unsafe extern "C" fn chorus_monitor_json(
     }
 }
 
-/// Stop the turn that is running right now (the shell's Stop button).
+/// Stop one session: the turn it is running or waiting to run, and its
+/// children. Other sessions keep working. Safe to call from any thread; needs
+/// no engine handle and never waits for one.
+/// JSON: {"ok":true,"was_running":bool}
+///
+/// # Safety
+/// `db_path` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_cancel_session(
+    db_path: *const c_char,
+    session_id: i64,
+) -> *mut c_char {
+    let Some(db) = borrow(db_path) else {
+        return err("db_path must be valid UTF-8");
+    };
+    match catch_unwind(AssertUnwindSafe(|| {
+        chorus_cli::stop_session(std::path::Path::new(db), session_id)
+    })) {
+        Ok(Ok(was)) => out(serde_json::json!({ "ok": true, "was_running": was }).to_string()),
+        Ok(Err(e)) => err(format!("{e:#}")),
+        Err(_) => err("panic in cancel_session"),
+    }
+}
+
+/// How many turns may run at the same time; the rest wait with status
+/// `queued`. `n` <= 0 restores the default for this machine's memory.
+/// JSON: {"ok":true,"limit":N,"default":N}
+#[no_mangle]
+pub extern "C" fn chorus_set_turn_limit(n: i64) -> *mut c_char {
+    default_turn_limit();
+    let default = chorus_cli::turns::default_limit();
+    chorus_cli::turns::set_limit(usize::try_from(n).ok().filter(|n| *n > 0).unwrap_or(default));
+    out(serde_json::json!({
+        "ok": true, "limit": chorus_cli::turns::limit(), "default": default,
+    })
+    .to_string())
+}
+
+/// Stop every turn running right now, in every session.
 /// Safe to call from any thread, with or without a live engine.
 /// JSON: {"ok":true,"was_running":bool}
 #[no_mangle]
@@ -2450,10 +2533,11 @@ pub unsafe extern "C" fn chorus_set_memory_db(
 
 /// Live signals from every running turn. `cb(ctx, json)` is called on the
 /// turn's own thread with one push:
-/// `{"session_id":N,"seq":N,"kind":"…","text":"…"}` where kind is
+/// `{"store":"…","session_id":N,"seq":N,"kind":"…","text":"…"}` (`store` =
+/// the ledger's canonical path; session ids repeat across ledgers) where kind is
 /// `thought` | `message` | `tool` | `tool_done` (`status\ttitle`) | `usage`
 /// (`used\tsize`) | `events` (the ledger reaches `seq`; pull the delta) |
-/// `status` (`running` | `idle` | `failed`). `seq` is the newest ledger seq
+/// `status` (`queued` | `running` | `idle` | `failed`). `seq` is the newest ledger seq
 /// the session is known to have. The string is valid only during the call.
 /// Pass a null `cb` to stop. Signals only: the ledger is the record, and a
 /// dropped push is recovered by the next `chorus_reader_events_since`.
@@ -2479,6 +2563,7 @@ pub unsafe extern "C" fn chorus_set_push_callback(
 
 fn push_json(p: &chorus_cli::Push) -> String {
     serde_json::json!({
+        "store": p.store,
         "session_id": p.session_id,
         "seq": p.seq,
         "kind": p.kind,
@@ -2581,7 +2666,9 @@ pub unsafe extern "C" fn chorus_mark_reviewed(e: *mut ChorusEngine) -> *mut c_ch
     let Some(engine) = e.as_mut() else {
         return err("null engine");
     };
-    match catch_unwind(AssertUnwindSafe(|| engine.session.mark_reviewed())) {
+    let r = catch_unwind(AssertUnwindSafe(|| engine.session.mark_reviewed()));
+    engine.open.set(engine.session.checkpoint_base());
+    match r {
         Ok(Ok(base)) => out(serde_json::json!({ "ok": true, "base": base }).to_string()),
         Ok(Err(e)) => err(format!("{e:#}")),
         Err(_) => err("panic in mark_reviewed"),
@@ -2598,7 +2685,9 @@ pub unsafe extern "C" fn chorus_check_user_commit(e: *mut ChorusEngine) -> *mut 
     let Some(engine) = e.as_mut() else {
         return err("null engine");
     };
-    match catch_unwind(AssertUnwindSafe(|| engine.session.check_user_commit())) {
+    let r = catch_unwind(AssertUnwindSafe(|| engine.session.check_user_commit()));
+    engine.open.set(engine.session.checkpoint_base());
+    match r {
         Ok(Ok(moved)) => out(serde_json::json!({ "ok": true, "moved": moved }).to_string()),
         Ok(Err(e)) => err(format!("{e:#}")),
         Err(_) => err("panic in check_user_commit"),
@@ -3058,17 +3147,19 @@ pub unsafe extern "C" fn chorus_project_store_path(folder: *const c_char) -> *mu
     }
 }
 
-/// Presets chosen this run, by session id. The Swift shell opens a fresh
+/// Presets chosen this run, by store and session id (every project's store
+/// numbers its sessions from 1). The Swift shell opens a fresh
 /// engine handle on every session switch, so the choice has to outlive the
 /// handle; it does not outlive the process (no schema for it yet).
-fn route_presets() -> &'static std::sync::Mutex<std::collections::HashMap<i64, RoutePreset>> {
-    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i64, RoutePreset>>> =
-        std::sync::OnceLock::new();
+type RoutePresets = std::collections::HashMap<(String, i64), RoutePreset>;
+
+fn route_presets() -> &'static std::sync::Mutex<RoutePresets> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<RoutePresets>> = std::sync::OnceLock::new();
     MAP.get_or_init(Default::default)
 }
 
-fn remembered_preset(session_id: i64) -> Option<RoutePreset> {
-    route_presets().lock().ok()?.get(&session_id).copied()
+fn remembered_preset(s: &Session) -> Option<RoutePreset> {
+    route_presets().lock().ok()?.get(&(s.store_key(), s.session_id())).copied()
 }
 
 fn preset_json(current: Option<RoutePreset>) -> String {
@@ -3104,8 +3195,7 @@ pub unsafe extern "C" fn chorus_route_preset(e: *const ChorusEngine) -> *mut c_c
     let Some(engine) = e.as_ref() else {
         return err("null engine");
     };
-    let id = engine.session.session_id();
-    out(preset_json(remembered_preset(id)))
+    out(preset_json(remembered_preset(&engine.session)))
 }
 
 /// Set the session's route preset (`economy` | `balanced` | `max`).
@@ -3126,9 +3216,9 @@ pub unsafe extern "C" fn chorus_set_route_preset(
         return err("preset must be economy, balanced or max");
     };
     engine.session.set_route_preset(preset);
-    let id = engine.session.session_id();
+    let key = (engine.session.store_key(), engine.session.session_id());
     if let Ok(mut map) = route_presets().lock() {
-        map.insert(id, preset);
+        map.insert(key, preset);
     }
     out(preset_json(Some(preset)))
 }
@@ -5202,6 +5292,35 @@ pub unsafe extern "C" fn chorus_git_pr_json(
 mod tests {
     use super::*;
     use std::ffi::{CStr, CString};
+
+    #[test]
+    fn stopping_a_session_and_the_turn_limit_answer_without_an_engine() {
+        let read = |p: *mut c_char| -> serde_json::Value {
+            let v = serde_json::from_str(unsafe { CStr::from_ptr(p) }.to_str().unwrap()).unwrap();
+            unsafe { chorus_string_free(p) };
+            v
+        };
+        let dir = std::env::temp_dir().join(format!("chorus-ffi-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("store.db");
+        drop(chorus_core::Store::open(&db).unwrap());
+        let db = CString::new(db.to_str().unwrap()).unwrap();
+        let v = read(unsafe { chorus_cancel_session(db.as_ptr(), 1) });
+        assert_eq!((v["ok"].as_bool(), v["was_running"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(read(unsafe { chorus_cancel_session(std::ptr::null(), 1) })["ok"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(read(chorus_set_turn_limit(3))["limit"], 3);
+        let v = read(chorus_set_turn_limit(0));
+        assert_eq!(v["limit"], v["default"]);
+    }
+
+    #[test]
+    fn a_push_names_its_store() {
+        let p = chorus_cli::Push { store: "/a.db", session_id: 1, seq: 2, kind: "status", text: "idle" };
+        let v: serde_json::Value = serde_json::from_str(&push_json(&p)).unwrap();
+        assert_eq!((v["store"].as_str(), v["session_id"].as_i64()), (Some("/a.db"), Some(1)));
+    }
 
     #[test]
     fn external_import_rejects_unknown_provider_and_missing_session() {

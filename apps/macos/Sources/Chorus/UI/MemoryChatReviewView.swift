@@ -62,7 +62,7 @@ struct MemoryChatReviewView: View {
     }
 
     private func load() {
-        engine.manageMemory(MemoryAction(action: .list), global: review.global) { reply in
+        engine.current.manageMemory(MemoryAction(action: .list), global: review.global) { reply in
             loading = false
             guard reply.ok == true, let entries = reply.entries else {
                 error = reply.error ?? "โหลดความจำเดิมไม่ได้"
@@ -80,7 +80,7 @@ struct MemoryChatReviewView: View {
 
     private func save() {
         saving = true
-        engine.manageMemory(MemoryAction(action: .save, texts: selected.map(\.clean)), global: review.global) { reply in
+        engine.current.manageMemory(MemoryAction(action: .save, texts: selected.map(\.clean)), global: review.global) { reply in
             saving = false
             if reply.ok == true { dismiss() }
             else { error = reply.error ?? "บันทึกความจำไม่ได้" }

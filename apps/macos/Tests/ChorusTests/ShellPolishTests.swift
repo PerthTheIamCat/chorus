@@ -32,15 +32,15 @@ final class ShellPolishTests: XCTestCase {
         let big = dir.appendingPathComponent("big.bin")
         FileManager.default.createFile(atPath: big.path, contents: nil)
         let fh = try FileHandle(forWritingTo: big)
-        try fh.truncate(atOffset: UInt64(Engine.maxAttachmentBytes + 1)) // sparse: no bytes written
+        try fh.truncate(atOffset: UInt64(SessionRuntime.maxAttachmentBytes + 1)) // sparse: no bytes written
         try fh.close()
-        XCTAssertNotNil(Engine.attachmentRejection(big))
+        XCTAssertNotNil(SessionRuntime.attachmentRejection(big))
 
         let small = dir.appendingPathComponent("small.txt")
         try Data("hi".utf8).write(to: small)
-        XCTAssertNil(Engine.attachmentRejection(small))
+        XCTAssertNil(SessionRuntime.attachmentRejection(small))
 
-        XCTAssertNotNil(Engine.attachmentRejection(dir)) // folders are not attachments
+        XCTAssertNotNil(SessionRuntime.attachmentRejection(dir)) // folders are not attachments
     }
 
     func testMarkdownSplitsFences() {

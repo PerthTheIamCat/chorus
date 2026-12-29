@@ -817,6 +817,7 @@ impl Session {
             .query_row("PRAGMA database_list", [], |r| r.get::<_, String>(2))
             .unwrap_or_default();
         anyhow::ensure!(!db_path.is_empty(), "compare needs a file-backed store");
+        let _turn = self.begin_turn(!policy.restrictive())?;
 
         let head_seq = ledger::history(self.store.conn(), self.sess, 1_000_000)
             .ok()

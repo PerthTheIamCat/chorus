@@ -230,7 +230,6 @@ struct WelcomeView: View {
 extension ShellModel {
     /// Open the first session of a folder (or a draft) after it was added.
     func open(folder: String) {
-        workspace = folder
         engine.loadSessions(db: dbPath(for: folder))
         if let s = sessions(in: folder).first { open(SessionKey(folder: folder, id: s.id)) } else { newSession(in: folder) }
     }
@@ -327,13 +326,13 @@ struct HandoffSheet: View {
                 Text("agent ใหม่จะทวนความเข้าใจก่อนลงมือ").font(Typo.caption).foregroundStyle(Palette.text3)
                 Spacer()
                 Button("ยกเลิก") {
-                    engine.cancelHandoffPrep()
+                    engine.current.cancelHandoffPrep()
                     if target != nil, !startModel.isEmpty { shell.choose(startModel) }
                     dismiss()
                 }
                 .buttonStyle(SecondaryButtonStyle())
                 Button("ส่งให้ \(target.map(shell.agentLabel) ?? "…")") {
-                    if let t = target { engine.handoffAuto(to: t, level: 2) }
+                    if let t = target { engine.current.handoffAuto(to: t, level: 2) }
                     dismiss()
                 }
                 .buttonStyle(PrimaryButtonStyle())
@@ -489,7 +488,7 @@ struct SearchSheet: View {
     private func bringIn(_ s: Engine.ExternalSession) {
         guard !shell.workspace.isEmpty else { error = "เปิดโปรเจกต์ก่อนแล้วค่อยนำเข้า"; return }
         importing = true
-        engine.importExternal(s, db: shell.currentDB) { res in
+        engine.importExternal(s, db: shell.currentDB, folder: shell.workspace) { res in
             importing = false
             guard let res, res.ok else { error = res?.error ?? "นำเข้าไม่สำเร็จ"; return }
             if let skipped = res.not_appended, skipped > 0 {

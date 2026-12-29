@@ -80,7 +80,7 @@ private struct DiffReview: View {
             .onAppear { if file == nil { file = engine.diffFiles.first } }
             .onChange(of: engine.diffFiles) { _, f in if file == nil || !f.contains(file!) { file = f.first } }
             .confirmationDialog("ย้อนไฟล์ทั้งหมดกลับไปตอนเริ่ม session?", isPresented: $confirmRevert) {
-                Button("ย้อนทั้งหมด", role: .destructive) { engine.revertToStart() }
+                Button("ย้อนทั้งหมด", role: .destructive) { engine.current.revertToStart() }
             } message: { Text("ระบบเก็บ snapshot ก่อนย้อนไว้ให้") }
             .sheet(isPresented: $showShip) { ShipSheet() }
         }
@@ -149,7 +149,7 @@ private struct DiffReview: View {
                     Button { commenting = h.id; draft = comments[h.id] ?? "" } label: { Image(systemName: "text.bubble") }
                         .buttonStyle(IconButtonStyle()).help("คอมเมนต์ถึง agent").accessibilityLabel("คอมเมนต์")
                     Button("เก็บ") { kept.insert(h.id) }.buttonStyle(PrimaryButtonStyle(small: true))
-                    Button("ตีกลับ") { engine.rejectHunks(h.patch) }.buttonStyle(SecondaryButtonStyle(small: true))
+                    Button("ตีกลับ") { engine.current.rejectHunks(h.patch) }.buttonStyle(SecondaryButtonStyle(small: true))
                         .help("ย้อนก้อนนี้ในไฟล์ แล้วบอก agent ว่าถูกตีกลับ")
                 }
             }

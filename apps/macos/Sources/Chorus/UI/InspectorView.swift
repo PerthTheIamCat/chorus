@@ -334,8 +334,8 @@ private struct MemoryTab: View {
                             }
                             HStack {
                                 Spacer()
-                                Button("ทิ้ง") { engine.review(p.id, approve: false) }.buttonStyle(QuietButtonStyle(small: true))
-                                Button(p.kind == "retire" ? "เลิกจำ" : "จำ") { engine.review(p.id, approve: true) }
+                                Button("ทิ้ง") { engine.current.review(p.id, approve: false) }.buttonStyle(QuietButtonStyle(small: true))
+                                Button(p.kind == "retire" ? "เลิกจำ" : "จำ") { engine.current.review(p.id, approve: true) }
                                     .buttonStyle(PrimaryButtonStyle(small: true))
                             }
                         }
@@ -356,7 +356,7 @@ private struct MemoryTab: View {
             }
             .padding(16)
         }
-        .onAppear { engine.refreshMemory() }
+        .onAppear { engine.current.refreshMemory() }
     }
 }
 
@@ -435,7 +435,7 @@ private struct ContextTab: View {
 
     private func reload() {
         guard engine.sessionID >= 0 else { inspection = nil; return }
-        engine.contextInspection { result in inspection = result ?? inspection }
+        engine.current.contextInspection { result in inspection = result ?? inspection }
     }
 }
 
@@ -600,7 +600,7 @@ private struct RewindTab: View {
     private func rewind(_ c: Engine.CheckpointRecord) {
         let mode = chat && files ? "code_and_ledger" : (files ? "code_only" : "ledger_only")
         status = "กำลังย้อน…"
-        engine.rewindCheckpoint(db: shell.currentDB, ws: shell.workspace, sessionID: engine.sessionID,
+        engine.current.rewindCheckpoint(db: shell.currentDB, ws: shell.workspace, sessionID: engine.sessionID,
                                 targetSeq: c.seq, mode: mode) { ok, err in
             status = ok ? "ย้อนแล้ว" : "ย้อนไม่สำเร็จ: \(err ?? "เกิดข้อผิดพลาด")"
             if ok { picked = nil }

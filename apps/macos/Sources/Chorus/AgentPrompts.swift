@@ -160,10 +160,18 @@ enum AgentPromptCallbacks {
         return bytes
     }
 
+    static let question: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafeMutablePointer<CChar>?, Int) -> Int32 = { ctx, json, buf, cap in
+        guard let ctx, let json, let buf, cap > 0 else { return 0 }
+        guard let text = CallbackBox.runtime(ctx)?.askQuestionBlocking(String(cString: json)) else { return 0 }
+        let bytes = utf8Prefix(text, cap: cap)
+        for (i, b) in bytes.enumerated() { buf[i] = CChar(bitPattern: b) }
+        buf[bytes.count] = 0
+        return 1
+    }
+
     static let secret: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafeMutablePointer<CChar>?, Int) -> Int32 = { ctx, json, buf, cap in
         guard let ctx, let json, let buf, cap > 0 else { return 0 }
-        let engine = Unmanaged<Engine>.fromOpaque(ctx).takeUnretainedValue()
-        guard let answer = engine.askSecretBlocking(String(cString: json)) else { return 0 }
+        guard let answer = CallbackBox.runtime(ctx)?.askSecretBlocking(String(cString: json)) else { return 0 }
         let bytes = utf8Prefix(answer.value, cap: cap)
         for (i, b) in bytes.enumerated() { buf[i] = CChar(bitPattern: b) }
         buf[bytes.count] = 0
@@ -172,8 +180,7 @@ enum AgentPromptCallbacks {
 
     static let variants: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafeMutablePointer<CChar>?, Int) -> Int32 = { ctx, json, buf, cap in
         guard let ctx, let json, let buf, cap > 0 else { return 0 }
-        let engine = Unmanaged<Engine>.fromOpaque(ctx).takeUnretainedValue()
-        guard let text = engine.askVariantsBlocking(String(cString: json)) else { return 0 }
+        guard let text = CallbackBox.runtime(ctx)?.askVariantsBlocking(String(cString: json)) else { return 0 }
         let bytes = utf8Prefix(text, cap: cap)
         for (i, b) in bytes.enumerated() { buf[i] = CChar(bitPattern: b) }
         buf[bytes.count] = 0
@@ -181,13 +188,14 @@ enum AgentPromptCallbacks {
     }
 }
 
-extension Engine {
+extension SessionRuntime {
     /// Called on an MCP server thread. `nil` = cancelled.
     nonisolated func askSecretBlocking(_ json: String) -> SecretAnswer? {
         guard let req = try? JSONDecoder().decode(SecretRequest.self, from: Data(json.utf8)) else { return nil }
         return secretGate.ask {
             Task { @MainActor in
                 self.pendingSecret = req
+                if self.stopping { self.dismissAgentPrompts(); return }
                 self.announceWaiting(AgentPromptNotice.secret(agent: req.agent, name: req.name))
             }
         }
@@ -200,6 +208,7 @@ extension Engine {
         let choice = variantsGate.ask {
             Task { @MainActor in
                 self.pendingVariants = offer
+                if self.stopping { self.dismissAgentPrompts(); return }
                 self.announceWaiting(AgentPromptNotice.variants(agent: offer.agent, title: offer.title))
             }
         }
@@ -225,9 +234,9 @@ extension Engine {
         answerQuestion(nil)
         answerSecret(nil)
         answerVariants(nil)
-        // A computer-use question blocks the tool, not the turn: stopping the
-        // turn leaves nobody else to answer it.
-        if pendingAsk?.kind == "computer" { answerPermission(.deny) }
+        // The turn's own thread waits on this one: left open, Stop would do
+        // nothing until the card was answered.
+        answerPermission(.deny)
     }
 
     /// Bring the person back: dock bounce, and a system notification when

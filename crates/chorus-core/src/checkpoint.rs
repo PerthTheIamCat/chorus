@@ -13,8 +13,11 @@
 
 use crate::{ChorusError, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Excludes for Chorus-projected files (hidden by default unless toggle is on).
 pub const PROJECTED_EXCLUDES: &[&str] = &[
@@ -192,6 +195,35 @@ const ALWAYS_EXCLUDE: &[&str] = &[
     "*.sqlite3",
 ];
 
+/// A throwaway copy of the index, one per question: two sessions in a folder
+/// may be asking at the same moment.
+struct PeekIndex(PathBuf);
+
+impl PeekIndex {
+    fn new(git_dir: &Path) -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let path = git_dir.join(format!("index.peek-{}-{n}", std::process::id()));
+        let _ = std::fs::copy(git_dir.join("index"), &path);
+        Self(path)
+    }
+}
+
+impl Drop for PeekIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The lock for one shadow repo's own index. Sessions in a folder share the
+/// repo, and git does not wait for `index.lock`: it fails, which would leave
+/// a turn without the snapshot that lets it be undone.
+fn index_lock(git_dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: Mutex<Option<HashMap<PathBuf, Arc<Mutex<()>>>>> = Mutex::new(None);
+    let mut locks = LOCKS.lock().unwrap_or_else(|p| p.into_inner());
+    locks.get_or_insert_with(HashMap::new).entry(git_dir.to_path_buf()).or_default().clone()
+}
+
 /// A shadow repository over one workspace directory.
 pub struct Checkpoint {
     work_tree: PathBuf,
@@ -309,9 +341,8 @@ impl Checkpoint {
         since: &str,
         include_projected: bool,
     ) -> Result<String> {
-        let private = self.git_dir.join("index.peek");
-        let _ = std::fs::copy(self.git_dir.join("index"), &private);
-        let index = Some(private.as_path());
+        let private = PeekIndex::new(&self.git_dir);
+        let index = Some(private.0.as_path());
         self.git_with(&["add", "-A"], index)?;
         let base = if since.trim().is_empty() {
             "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string()
@@ -337,9 +368,8 @@ impl Checkpoint {
     }
 
     pub fn peek_file_diff(&self, since: &str, path: &str) -> Result<String> {
-        let private = self.git_dir.join("index.peek");
-        let _ = std::fs::copy(self.git_dir.join("index"), &private);
-        let index = Some(private.as_path());
+        let private = PeekIndex::new(&self.git_dir);
+        let index = Some(private.0.as_path());
         self.git_with(&["add", "-A"], index)?;
         let base = if since.trim().is_empty() {
             "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string()
@@ -374,9 +404,8 @@ impl Checkpoint {
         since: &str,
         include_projected: bool,
     ) -> Result<DiffSummaryReport> {
-        let private = self.git_dir.join("index.peek");
-        let _ = std::fs::copy(self.git_dir.join("index"), &private);
-        let index = Some(private.as_path());
+        let private = PeekIndex::new(&self.git_dir);
+        let index = Some(private.0.as_path());
         self.git_with(&["add", "-A"], index)?;
         let base = if since.trim().is_empty() {
             "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string()
@@ -552,6 +581,8 @@ impl Checkpoint {
 
     /// `index`: a private index file instead of the repo's own.
     fn git_with(&self, args: &[&str], index: Option<&Path>) -> Result<String> {
+        let lock = index.is_none().then(|| index_lock(&self.git_dir));
+        let _held = lock.as_ref().map(|l| l.lock().unwrap_or_else(|p| p.into_inner()));
         let mut cmd = Command::new("git");
         cmd.arg("--git-dir")
             .arg(&self.git_dir)

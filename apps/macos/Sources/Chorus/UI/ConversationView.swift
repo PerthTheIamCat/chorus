@@ -78,7 +78,7 @@ struct ThreadView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
                     ForEach(items) { row($0) }
-                    LiveTurnView(stream: engine.liveStream, agent: engine.liveAgent, busy: engine.busy)
+                    LiveTurnView(stream: engine.liveStream, agent: engine.liveAgent, busy: engine.busy, queued: engine.isQueued)
                     PromptStack()
                     Color.clear.frame(height: 1).id("end")
                 }
@@ -87,10 +87,21 @@ struct ThreadView: View {
                 .frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom)
+            // A new scroll view per session: a reused one keeps the last
+            // session's offset and lands in the middle of a long thread.
+            // Row heights are estimates until laid out: the first jump lays out
+            // the last rows, the second lands on their real end.
+            .task {
+                proxy.scrollTo("end", anchor: .bottom)
+                try? await Task.sleep(for: .milliseconds(80))
+                guard !Task.isCancelled else { return }
+                proxy.scrollTo("end", anchor: .bottom)
+            }
+            .id(ObjectIdentifier(engine.current))
+            .transition(.identity)
             .opacity(engine.switching ? 0.55 : 1)
             .animation(.easeOut(duration: 0.15), value: engine.switching)
             .onChange(of: engine.events.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
-            .onChange(of: engine.sessionID) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
             // An agent is blocked on the card: bring it into view, wherever the
             // person had scrolled to.
             .onChange(of: engine.waitingForYou) { old, new in
@@ -192,7 +203,8 @@ private struct UserBubble: View {
     var body: some View {
         HStack(alignment: .bottom, spacing: 6) {
             Spacer(minLength: 120)
-            if hover { CopyButton(text: event.body) }
+            // Always laid out: appearing on hover, it re-wrapped the text.
+            CopyButton(text: event.body).opacity(hover ? 1 : 0)
             Text(event.body)
                 .font(Typo.body).lineSpacing(3)
                 .foregroundStyle(Palette.text)
@@ -226,7 +238,8 @@ private struct AgentTurn: View {
                     Text(label).font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.text)
                     Text(meta).font(Typo.caption).foregroundStyle(Palette.text3)
                     Spacer(minLength: 0)
-                    if hover { CopyButton(text: event.body) }
+                    // Always laid out: appearing on hover, it re-wrapped the text.
+                    CopyButton(text: event.body).opacity(hover ? 1 : 0)
                 }
                 .frame(minHeight: Gutter.avatar)
                 MarkdownBody(text: event.body)
@@ -383,6 +396,7 @@ private struct LiveTurnView: View {
     @ObservedObject var stream: LiveStream
     let agent: String?
     let busy: Bool
+    let queued: Bool
 
     var body: some View {
         if busy || !stream.turn.isEmpty {
@@ -393,7 +407,7 @@ private struct LiveTurnView: View {
                     HStack(spacing: 8) {
                         Text(provider.isEmpty ? "agent" : provider.capitalized)
                             .font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.text)
-                        if busy { Tag(text: "กำลังทำ", tone: .accent).fixedSize() }
+                        if busy { Tag(text: queued ? "รอคิว" : "กำลังทำ", tone: .accent).fixedSize() }
                     }
                     .frame(minHeight: Gutter.avatar)
                     if !stream.turn.tools.isEmpty {

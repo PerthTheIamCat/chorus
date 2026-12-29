@@ -45,7 +45,7 @@ final class AppControlOverlay: ObservableObject {
             DispatchQueue.main.async { AppControlOverlay.shared.take(s) }
         }
         chorus_set_app_control_callback(cb, nil)
-        watching = engine.$pendingAsk.map { _ in () }
+        watching = engine.prompts
             .merge(with: outside.$ask.map { _ in () })
             .receive(on: RunLoop.main).sink { [weak self] in self?.refreshBar() }
         outside.start()
@@ -108,7 +108,7 @@ final class AppControlOverlay: ObservableObject {
 
     private func refreshBar() {
         guard let engine else { return }
-        guard step != nil || outside.ask != nil || engine.pendingAsk?.kind == "computer" else {
+        guard step != nil || outside.ask != nil || engine.appAsker != nil else {
             bar?.orderOut(nil)
             return
         }
@@ -173,7 +173,7 @@ private struct AppControlBar: View {
     @ObservedObject private var outside = OutsideAgents.shared
 
     var body: some View {
-        let own = engine.pendingAsk.flatMap { $0.kind == "computer" ? $0 : nil }
+        let own = engine.appAsker?.pendingAsk
         let ask = outside.ask ?? own
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -181,7 +181,7 @@ private struct AppControlBar: View {
                 Text(line(ask)).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Palette.text).lineLimit(1)
                 Spacer(minLength: 12)
                 Button {
-                    if outside.ask != nil || (own == nil && overlay.step?.outside == true) { outside.stop() } else { engine.cancel() }
+                    if outside.ask != nil || (own == nil && overlay.step?.outside == true) { outside.stop() } else { (engine.appAsker ?? engine.current).cancel() }
                 } label: {
                     HStack(spacing: 5) { Image(systemName: "stop.fill").font(.system(size: 9)); Text("หยุด") }
                 }
@@ -204,7 +204,7 @@ private struct AppControlBar: View {
     }
 
     private func answer(_ yes: Bool) {
-        if outside.ask != nil { outside.answer(yes) } else { engine.answerPermission(yes ? .once : .deny) }
+        if outside.ask != nil { outside.answer(yes) } else { engine.appAsker?.answerPermission(yes ? .once : .deny) }
     }
 
     private func line(_ ask: Engine.PermissionAsk?) -> String {

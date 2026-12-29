@@ -3,11 +3,15 @@ import Foundation
 /// One signal from `chorus_set_push_callback`. Every push names its session,
 /// so several turns at once (Orchestra children) never mix.
 struct LivePush: Decodable, Sendable, Equatable {
+    /// Store path (symlinks resolved): session ids restart at 1 in each.
+    let store: String
     let session_id: Int64
     /// Newest ledger seq the session is known to have.
     let seq: Int64
     let kind: String
     let text: String
+
+    var key: StoreSession { StoreSession(store: store, id: session_id) }
 }
 
 /// What one frame's batch of pushes asks the window to change. Pure, so the
@@ -20,8 +24,6 @@ struct LiveFold {
     var pull = false
     /// A tool finished on screen: the workspace may have changed.
     var diffChanged = false
-    /// `running` | `idle` | `failed`, for every session that reported.
-    var statuses: [Int64: String] = [:]
     /// Focus file reported by tool or chorus_show_file
     var focusFile: String? = nil
     /// The agent's latest plan (ACP `plan`), whole: it replaces the checklist.
@@ -43,14 +45,17 @@ struct LiveFold {
         return nil
     }
 
-    static func apply(_ batch: [LivePush], session: Int64, lastSeq: Int64,
+    /// The latest `queued` | `running` | `idle` | `failed` of every session
+    /// that reported, on screen or not (sidebar badges).
+    static func statuses(in batch: [LivePush]) -> [StoreSession: String] {
+        batch.filter { $0.kind == "status" }.reduce(into: [:]) { $0[$1.key] = $1.text }
+    }
+
+    /// `batch` holds one session's pushes.
+    static func apply(_ batch: [LivePush], lastSeq: Int64,
                       turn: Engine.LiveTurn, contextUsed: Int64?, contextWindow: Int64?) -> LiveFold {
         var f = LiveFold(turn: turn, contextUsed: contextUsed, contextWindow: contextWindow)
         for p in batch {
-            // Status is the one signal kept for sessions off screen: the
-            // sidebar badges need it. Everything else is for the open thread.
-            if p.kind == "status" { f.statuses[p.session_id] = p.text; continue }
-            guard p.session_id == session else { continue }
             switch p.kind {
             case "thought": f.turn.thoughts += p.text
             case "message": f.turn.message += p.text

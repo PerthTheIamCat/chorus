@@ -638,6 +638,24 @@ cache ใน `RepoMapCache` (หน่วยความจำ ไม่ลง�
 - `CHORUS_STATE_DIR` ย้าย `~/.chorus` (limits.json, unclassified-failures) — เทสต์ต้องตั้ง ไม่งั้น limit ปลอมของ mock ไปขึ้นในแอปจริงของคนรัน
 - ลองแอปแบบไม่แตะข้อมูลจริง: `CFFIXED_USER_HOME` + `CHORUS_DATA_DIR` + `CHORUS_SECRETS_BACKEND=memory` + `CHORUS_STATE_DIR` แล้วรัน binary ใน bundle ตรง ๆ · `apps/macos/build.sh` ทับ `~/Applications/Chorus.app`
 
+### 7.34 หลายเทิร์นพร้อมกัน — กติกาใน `chorus-cli/src/turns.rs` (29 ธ.ค. 2026 · ขั้นที่ 1 ของ `.scratch/parallel-sessions/spec.md`)
+
+- เทิร์นหลักทุกเทิร์นเริ่มที่ `Session::begin_turn` (อยู่ใต้ `cancel_scope` ของตัวเอง) — **จุดเข้าเทิร์นใหม่ต้องเรียกมันด้วย** ไม่งั้นหยุดทีละ session ไม่ได้และไม่ถูกล็อกโฟลเดอร์ · เทิร์นที่ซ้อนอยู่ข้างใน (relay, เลน compare, ลูก orchestra) ไม่ถูกนับ
+- หนึ่งโฟลเดอร์มีเทิร์นที่เขียนได้ทีละหนึ่ง (รวมโฟลเดอร์แม่/ลูก และ `project_folders`) เพราะใช้ shadow repo ร่วมกัน · เทิร์นอ่านอย่างเดียวรันข้างกันได้ และไม่ย้อนไฟล์ถ้ามีคนอื่นเขียนระหว่างนั้น (`turns::watch`) · rewind/restore/reject hunk ถูกปฏิเสธขณะมีเทิร์นเขียนอยู่ (`turns::hold`)
+- หยุดหนึ่ง session = `chorus_cancel_session(db, sess)` · `chorus_cancel()` หยุดทุก session · loop guard ใช้ `cancel_own_turn()` ซึ่งไม่ปักธงว่าถูกยกเลิก
+- ค่าที่ key ด้วย session id ต้องมี store ด้วย (`Session::store_key`) — id เริ่มที่ 1 ใหม่ทุกโปรเจกต์
+- transaction ที่อ่านก่อนเขียนต้องใช้ `store::write_tx` · index ของ shadow repo ล็อกต่อคำสั่งใน `Checkpoint::git_with` เพราะ git ไม่รอ `index.lock`
+- ล็อกอยู่ในหน่วยความจำของโปรเซสเดียว: CLI ที่รันข้างแอปมองไม่เห็นกัน
+
+### 7.35 หนึ่ง session หนึ่ง `SessionRuntime` ฝั่ง Swift (29 ธ.ค. 2026 · ขั้นที่ 2 · ลองในแอปกับ agent ปลอมแล้ว ยังไม่ได้ลองกับ agent จริง)
+
+- `Engine` = ของทั้งแอป (รายชื่อ session, บัญชี, ตั้งค่า) · `SessionRuntime` = engine handle + serial queue + การ์ดคำถาม + เธรดของ session เดียว · `Composer` = ช่องพิมพ์/คิว/โมเดลของ session นั้น · `engine.x` / `shell.text` อ่านต่อไปที่ session **บนจอ** ผ่าน `dynamicMemberLookup`
+- ฟังก์ชันที่จบทีหลัง (ส่ง, route, compare, แนบไฟล์) ต้องถือ `rt` ตั้งแต่ต้น ห้ามอ่าน `engine.current` ใน completion — ตอนนั้นคนอาจดู session อื่นอยู่
+- `engine.objectWillChange` ส่งต่อเฉพาะ session บนจอ · sidebar อ่าน `sessionStatus`/`attention` ซึ่ง key ด้วย `StoreSession` (store + id)
+- เปิดค้างไว้ได้ 3 session ที่ว่างนอกจากตัวบนจอ (`keepIdle`) · ตัวที่กำลังทำ/รอคำตอบ/มีคิว ไม่ถูกปิด · ตัวที่ถูกปิด `Composer` ยังอยู่ใน `parkedComposers`
+- prune checkpoint กัน base ของ**ทุก** session ที่เปิดอยู่ (`OPEN_BASES` ใน chorus-ffi) · ล้าง session ว่างข้ามตัวที่มีเทิร์นรันหรือรอคิว (`turns::sessions_in`)
+- `ThreadView` ต้องมี `.id` ต่อ session ไม่งั้นได้ตำแหน่งเลื่อนของ session ก่อนหน้า
+
 ### 7.2c ตัวตรวจ context ต้องอ่านอย่างเดียว (21 ต.ค. 2026 → 18 พ.ย. 2026)
 `Session::assemble_report` / `inspector::inspect` ประกอบ context เหมือนเทิร์นจริงแต่ **ไม่นับ `hits` ของความจำ** (`memory::ranked_with` แยกจาก `relevant_with` ที่นับ) — ถ้านับ ทุกครั้งที่เปิดแผงจะเปลี่ยนอันดับความจำของเทิร์นถัดไป · ผล `ContextReport` มาจาก bookkeeping ของ assembler เอง ไม่มี model call · ตัวเลข cache hit มาจาก `usage` ใน reply ของ `session/prompt` (bridge ทั้งสอง `inputTokens` **ไม่รวม** cache) ไม่ใช่ `usage_update` · preview "ถ้าส่งให้ agent อื่น" ใช้ `brief_for` ตัวเดียวกับ `handoff()` จึงเพี้ยนจากของจริงไม่ได้ · ขนาดหน้าต่างของ agent ที่ยังไม่เคยรันไม่มีทางรู้ (ACP ไม่ให้ถามก่อนเปิด session) → ใช้ budget เดิมและบอกผู้ใช้ ห้ามเดาเลข
 

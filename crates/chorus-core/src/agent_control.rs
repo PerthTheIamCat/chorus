@@ -63,7 +63,7 @@ static RUNNERS: std::sync::Mutex<Option<HashMap<RunnerKey, Arc<dyn ChildRunner>>
 
 /// Which store `conn` is, as a stable string. SQLite reports the main
 /// database's file; canonicalised so two handles on one file agree.
-pub(crate) fn db_key(conn: &Connection) -> String {
+pub fn db_key(conn: &Connection) -> String {
     match conn.path().filter(|p| !p.is_empty()) {
         Some(p) => std::fs::canonicalize(p)
             .map(|c| c.to_string_lossy().into_owned())
@@ -1013,6 +1013,21 @@ pub fn cancel_orchestration(conn: &Connection, parent_sess: i64) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Stop the children of `parent_sess` that are working right now (the Stop
+/// button). Unlike [`cancel_orchestration`] a child waiting for the user keeps
+/// waiting.
+pub fn stop_running_children(conn: &Connection, parent_sess: i64) -> Result<usize> {
+    let n = conn.execute(
+        "UPDATE subagent SET status = 'cancelled', summary = COALESCE(summary, 'Stopped by the user'), \
+         updated_ms = ?1 WHERE parent_sess = ?2 AND status = 'running'",
+        params![now_ms(), parent_sess],
+    )?;
+    if let Some(runner) = child_runner_for(conn, parent_sess) {
+        let _ = runner.cancel_all(parent_sess);
+    }
+    Ok(n)
 }
 
 /// Collect structured results and handoff briefs from child sessions.
