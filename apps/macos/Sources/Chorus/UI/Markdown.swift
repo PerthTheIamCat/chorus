@@ -1,11 +1,60 @@
 import SwiftUI
 
+/// A reply being written, in two parts: what is finished, which SwiftUI leaves
+/// alone while its text stays the same, and the paragraph still growing. As
+/// one view every token laid out the whole reply again.
+struct LiveMarkdown: View {
+    let text: String
+
+    var body: some View {
+        let cut = Self.cut(text)
+        VStack(alignment: .leading, spacing: 10) {
+            if cut > text.startIndex { MarkdownBody(text: String(text[..<cut])) }
+            MarkdownBody(text: String(text[cut...]), cached: false, first: cut == text.startIndex)
+        }
+    }
+
+    /// Where the last block that nothing before it can still join begins: past
+    /// a blank line, outside a fence, and not the next item of a list. Reads
+    /// bytes, not characters: this runs on the whole reply, many times a second.
+    static func cut(_ text: String) -> String.Index {
+        var cut = 0, fenced = false, afterBlank = false
+        var copy = text
+        copy.withUTF8 { u in
+            var i = 0
+            while i < u.count {
+                var end = i
+                while end < u.count, u[end] != 10 { end += 1 }
+                var c = i
+                while c < end, u[c] == 32 || u[c] == 9 || u[c] == 13 { c += 1 }
+                let blank = c == end
+                if !blank {
+                    let fence = c + 2 < end && u[c] == 96 && u[c + 1] == 96 && u[c + 2] == 96
+                    if afterBlank, !fenced, c == i, !mayBeItem(u, c, end) { cut = i }
+                    if fence { fenced.toggle() }
+                }
+                afterBlank = blank
+                i = end + 1
+            }
+        }
+        return text.utf8.index(text.startIndex, offsetBy: cut)
+    }
+
+    /// `- x`, `2. x`, or the first character of one that is still arriving.
+    private static func mayBeItem(_ u: UnsafeBufferPointer<UInt8>, _ c: Int, _ end: Int) -> Bool {
+        if (48...57).contains(u[c]) { return true }
+        return [45, 42, 43].contains(u[c]) && (c + 1 == end || u[c + 1] == 32)
+    }
+}
+
 /// An agent's reply: paragraphs, headings, lists, tables, quotes and fenced
 /// code, each parsed once per text. Inline marks go through Foundation's
 /// Markdown; the block structure is read here because `Text` draws none of it.
 struct MarkdownBody: View {
     let text: String
     var cached = true
+    /// Starts the reply (a heading there needs no room above it).
+    var first = true
 
     private static let blockCache = RenderCache<[Block]>(limit: 400)
     fileprivate static let proseCache = RenderCache<AttributedString?>(limit: 1200)
@@ -20,7 +69,7 @@ struct MarkdownBody: View {
                 case .prose(let s): Prose(text: s, cached: settled)
                 case .heading(let level, let s):
                     Prose(text: s, cached: settled, font: .system(size: level == 1 ? 18 : level == 2 ? 16 : 14, weight: .semibold))
-                        .padding(.top, i == 0 ? 0 : 6)
+                        .padding(.top, i == 0 && first ? 0 : 6)
                 case .list(let items): ListBlock(items: items, cached: settled)
                 case .quote(let s):
                     Prose(text: s, cached: settled, color: Palette.text2)
@@ -51,7 +100,7 @@ struct MarkdownBody: View {
         var rows: [[String]]
     }
 
-    enum Block {
+    enum Block: Equatable {
         case prose(String), heading(Int, String), list([Item]), quote(String), table(Table), rule, code(String, String)
     }
 

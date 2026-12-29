@@ -48,6 +48,9 @@ struct ThreadView: View {
     @EnvironmentObject private var shell: ShellModel
     /// The person is at the newest line, so new ones may move the page.
     @State private var following = true
+    /// The rows above the first screenful wait for the second frame: with all
+    /// of them the first took twice as long, which is felt on every switch.
+    @State private var settled = false
 
     var body: some View {
         let items = Self.folded(engine.events, session: engine.sessionID)
@@ -55,7 +58,7 @@ struct ThreadView: View {
             GeometryReader { viewport in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 22) {
-                        ForEach(items) { row($0) }
+                        ForEach(settled ? items[...] : Self.lastScreen(of: items, height: viewport.size.height)) { row($0) }
                         LiveTurnView(stream: engine.liveStream, agent: engine.liveAgent, busy: engine.busy, queued: engine.isQueued)
                         PromptStack()
                         Color.clear.frame(height: 1).id("end")
@@ -69,7 +72,7 @@ struct ThreadView: View {
                             Color.clear.onChange(of: Place(top: f.minY, below: f.maxY - viewport.size.height)) { old, new in
                                 follow(from: old, to: new)
                                 // A reply growing.
-                                if following, new.below >= 1 { proxy.scrollTo("end", anchor: .bottom) }
+                                if settled, following, new.below >= 1 { proxy.scrollTo("end", anchor: .bottom) }
                             }
                         }
                     }
@@ -77,11 +80,14 @@ struct ThreadView: View {
                 .coordinateSpace(.named("thread"))
                 .defaultScrollAnchor(.bottom)
                 // The composer took room (a queued message, a second line).
-                .onChange(of: viewport.size.height) { _, _ in if following { toEnd(proxy) } }
+                .onChange(of: viewport.size.height) { _, _ in if settled, following { toEnd(proxy) } }
             }
             // Row heights are estimates until laid out: the first jump lays out
             // the last rows, the second lands on their real end.
             .task {
+                // Past the frame that shows the last rows.
+                try? await Task.sleep(for: .milliseconds(20))
+                settled = true
                 proxy.scrollTo("end", anchor: .bottom)
                 try? await Task.sleep(for: .milliseconds(80))
                 guard !Task.isCancelled else { return }
@@ -117,6 +123,20 @@ struct ThreadView: View {
                 }
             }
         }
+    }
+
+    /// Enough rows from the end to fill the window, judged by their text.
+    private static func lastScreen(of items: [Item], height: CGFloat) -> ArraySlice<Item> {
+        var left = height
+        let first = items.lastIndex { item in
+            switch item {
+            // 22 pt lines of ~70 characters; the name, the spacing and the gaps.
+            case .message(let e): left -= 80 + 22 * CGFloat(e.body.utf8.count) / 100
+            case .handoff, .tools, .note: left -= 60
+            }
+            return left <= 0
+        }
+        return items[(first ?? 0)...]
     }
 
     /// Where the page is: its top edge, and how much of it is below the window.
@@ -400,7 +420,7 @@ private struct LiveTurnView: View {
                     if !stream.turn.thoughts.isEmpty {
                         ThinkingBox(text: stream.turn.thoughts, streaming: stream.turn.message.isEmpty)
                     }
-                    if !stream.turn.message.isEmpty { MarkdownBody(text: stream.turn.message, cached: false) }
+                    if !stream.turn.message.isEmpty { LiveMarkdown(text: stream.turn.message) }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

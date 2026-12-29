@@ -673,6 +673,15 @@ cache ใน `RepoMapCache` (หน่วยความจำ ไม่ลง�
 - โฮสต์ที่ไม่ใช่ Rust ไม่ได้ ignore `SIGPIPE`: เขียนหา agent ที่ตายแล้ว = แอปหายไปโดยไม่มี crash report · ตั้ง ignore ตอน spawn (`tests/stop.rs` กันทั้งสองเรื่อง)
 - `.keyboardShortcut(.cancelAction)` กิน ⌘. ด้วย ไม่ใช่แค่ Esc — การ์ดในหน้าแชตใช้ `.escape` ตรง ๆ
 
+### 7.38 ความลื่นของหน้าต่าง (29 ธ.ค. 2026 · ขั้นที่ 5 · วัดด้วย release build + agent ปลอม)
+
+- สตรีม 45% → 17.5% ของหนึ่งคอร์ · session ที่ไม่ได้ดู 38% → 1% · สลับ session 165–210 → 130–150 ms (**ยังไม่ถึงเป้า 100 ms** — ที่เหลือคือ SwiftUI วางเธรดใหม่ทั้งหน้า ทางต่อไปคือเปิด `ThreadView` ค้างไว้ ซึ่งต้องเลิกให้ทุกแถวอ่าน `engine.x` ของ session บนจอก่อน)
+- **ห้ามใช้ animation `repeatForever` ของ SwiftUI กับของที่หมุนค้าง** — ตัวเดียวกิน ~30% ของหนึ่งคอร์ แม้อยู่แค่ใน sidebar · `Spinner` จึงเป็น Core Animation
+- ค่าที่ refresh ตามเวลาต้องตั้งผ่าน `update(\.x, new)` (`SessionRuntime.swift`) ซึ่ง publish เฉพาะเมื่อค่าเปลี่ยน — ตั้ง `@Published` ตรง ๆ ด้วยค่าเดิมก็วาดทั้งหน้าต่างใหม่
+- `PushCoalescer`: ข้อความ/ความคิด/usage รอจังหวะ 1/8 วิ อย่างอื่นไปเฟรมถัดไปและพาข้อความที่ค้างไปด้วยตามลำดับ · `LiveMarkdown` วาดใหม่เฉพาะบล็อกที่กำลังโต (`cut` ต้องไม่เปลี่ยนผลการอ่าน มีเทสต์กัน)
+- `ThreadView` วาดแค่แถวท้าย ๆ ที่เต็มจอในเฟรมแรก แล้วค่อยใส่ที่เหลือ (`settled`)
+- ตอนวัด: `sample` และตัวอ่านหน้าจอผ่าน Accessibility ทำให้ตัวเลขสูงขึ้น · `apps/macos/build.sh release no-run` ยังทับ `~/Applications/Chorus.app`
+
 ### 7.2c ตัวตรวจ context ต้องอ่านอย่างเดียว (21 ต.ค. 2026 → 18 พ.ย. 2026)
 `Session::assemble_report` / `inspector::inspect` ประกอบ context เหมือนเทิร์นจริงแต่ **ไม่นับ `hits` ของความจำ** (`memory::ranked_with` แยกจาก `relevant_with` ที่นับ) — ถ้านับ ทุกครั้งที่เปิดแผงจะเปลี่ยนอันดับความจำของเทิร์นถัดไป · ผล `ContextReport` มาจาก bookkeeping ของ assembler เอง ไม่มี model call · ตัวเลข cache hit มาจาก `usage` ใน reply ของ `session/prompt` (bridge ทั้งสอง `inputTokens` **ไม่รวม** cache) ไม่ใช่ `usage_update` · preview "ถ้าส่งให้ agent อื่น" ใช้ `brief_for` ตัวเดียวกับ `handoff()` จึงเพี้ยนจากของจริงไม่ได้ · ขนาดหน้าต่างของ agent ที่ยังไม่เคยรันไม่มีทางรู้ (ACP ไม่ให้ถามก่อนเปิด session) → ใช้ budget เดิมและบอกผู้ใช้ ห้ามเดาเลข
 

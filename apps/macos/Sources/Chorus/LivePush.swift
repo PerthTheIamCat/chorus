@@ -105,18 +105,22 @@ struct LiveFold {
     }
 }
 
-/// Collects pushes from the turn's thread and hands them to the main thread
-/// at most once per frame. A reply streams dozens of chunks a second; one
-/// main-thread hop each is what made typing stutter during a turn.
+/// Collects pushes from the turn's thread and hands them to the main thread in
+/// batches. A reply streams dozens of chunks a second; drawing each one was
+/// most of a turn's CPU, so text waits for the next `text` beat and everything
+/// else (a tool, a status) goes out with the next frame.
 final class PushCoalescer: @unchecked Sendable {
     private let lock = NSLock()
     private var pending: [LivePush] = []
-    private var scheduled = false
+    private var due: DispatchTime?
+    private var delivered = DispatchTime(uptimeNanoseconds: 0)
     private let frame: TimeInterval
+    private let text: TimeInterval
     private let deliver: @MainActor ([LivePush]) -> Void
 
-    init(frame: TimeInterval = 1.0 / 60.0, deliver: @escaping @MainActor ([LivePush]) -> Void) {
+    init(frame: TimeInterval = 1.0 / 60.0, text: TimeInterval = 0.125, deliver: @escaping @MainActor ([LivePush]) -> Void) {
         self.frame = frame
+        self.text = text
         self.deliver = deliver
     }
 
@@ -124,21 +128,26 @@ final class PushCoalescer: @unchecked Sendable {
     func enqueue(_ p: LivePush) {
         lock.lock()
         pending.append(p)
-        let schedule = !scheduled
-        scheduled = true
+        var at = DispatchTime.now() + frame
+        if ["message", "thought", "usage"].contains(p.kind) { at = max(at, delivered + text) }
+        let schedule = due.map { at < $0 } ?? true
+        if schedule { due = at }
         lock.unlock()
         guard schedule else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + frame) { [self] in
-            MainActor.assumeIsolated { deliver(drain()) }
+        DispatchQueue.main.asyncAfter(deadline: at) { [self] in
+            MainActor.assumeIsolated { if let batch = drain(at) { deliver(batch) } }
         }
     }
 
-    private func drain() -> [LivePush] {
+    /// `nil` when a more urgent push already took this batch.
+    private func drain(_ at: DispatchTime) -> [LivePush]? {
         lock.lock()
         defer { lock.unlock() }
+        guard due == at else { return nil }
         let batch = pending
         pending = []
-        scheduled = false
+        due = nil
+        delivered = .now()
         return batch
     }
 }

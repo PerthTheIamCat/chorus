@@ -1234,7 +1234,7 @@ final class Engine: ObservableObject, CoreJSON {
             let json = cwd.withCString { Self.string(from: chorus_list_skills($0)) }
             struct R: Codable { let skills: [SkillInfo]? }
             let r = Self.decode(R.self, json)
-            DispatchQueue.main.async { self?.skills = r?.skills ?? [] }
+            DispatchQueue.main.async { self?.update(\.skills, r?.skills ?? []) }
         }
     }
 
@@ -1328,7 +1328,7 @@ final class Engine: ObservableObject, CoreJSON {
             let json = Self.string(from: chorus_usage_report())
             struct R: Codable { let accounts: [Account]? }
             let r = Self.decode(R.self, json)
-            DispatchQueue.main.async { if let a = r?.accounts { self?.accounts = a } }
+            DispatchQueue.main.async { if let a = r?.accounts { self?.update(\.accounts, a) } }
         }
     }
 
@@ -1394,7 +1394,7 @@ final class Engine: ObservableObject, CoreJSON {
         ioQueue.async { [weak self] in
             let json = Self.string(from: chorus_list_agents())
             let r = Self.decode(AgentsResult.self, json)
-            DispatchQueue.main.async { self?.agents = r?.agents ?? [] }
+            DispatchQueue.main.async { self?.update(\.agents, r?.agents ?? []) }
         }
     }
 
@@ -1406,7 +1406,8 @@ final class Engine: ObservableObject, CoreJSON {
             let r = Self.decode(SessionsResult.self, json)
             DispatchQueue.main.async {
                 let list = r?.sessions ?? []
-                self?.sessions = list
+                self?.update(\.sessions, list)
+                guard self?.sessionsByDB[db] != list else { return }
                 self?.sessionsByDB[db] = list
                 for s in list {
                     SpotlightIndexer.shared.indexSession(id: s.id, title: s.title, goal: s.goal, cwd: s.cwd)
@@ -1423,7 +1424,7 @@ final class Engine: ObservableObject, CoreJSON {
             DispatchQueue.main.async {
                 guard let self else { return }
                 let list = r?.subagents ?? []
-                self.subagentsByDB[db] = list
+                if self.subagentsByDB[db] != list { self.subagentsByDB[db] = list }
             }
         }
     }
@@ -2074,7 +2075,7 @@ final class Engine: ObservableObject, CoreJSON {
     private struct TrustResponse: Codable { let ok: Bool; let trusted: Bool? }
 
     func loadProjectTrust(ws: String) {
-        projectTrusted = isTrusted(ws: ws)
+        update(\.projectTrusted, isTrusted(ws: ws))
     }
 
     func isTrusted(ws: String) -> Bool {

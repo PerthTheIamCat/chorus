@@ -84,4 +84,83 @@ final class LivePushTests: XCTestCase {
         XCTAssertEqual(deliveries.count, 1)
         XCTAssertEqual(deliveries.first?.count, 200)
     }
+
+    /// Text waits for its beat; a tool or a status does not, and takes the
+    /// text before it along, in order.
+    @MainActor
+    func testTextWaitsForItsBeatAndToolsDoNot() {
+        var deliveries: [[String]] = []
+        var times: [Date] = []
+        let done = expectation(description: "delivered")
+        done.expectedFulfillmentCount = 3
+        var c: PushCoalescer!
+        // Each step starts from the delivery before it, so a busy machine
+        // cannot merge them.
+        c = PushCoalescer(frame: 0.01, text: 2) { batch in
+            deliveries.append(batch.map(\.kind))
+            times.append(Date())
+            if deliveries.count == 1 {
+                c.enqueue(self.push(1, 1, "message", "b"))
+                c.enqueue(self.push(1, 1, "tool", "ls\texecute"))
+            } else if deliveries.count == 2 {
+                c.enqueue(self.push(1, 1, "message", "c"))
+            }
+            done.fulfill()
+        }
+        c.enqueue(push(1, 1, "message", "a"))
+        wait(for: [done], timeout: 20)
+        XCTAssertEqual(deliveries, [["message"], ["message", "tool"], ["message"]])
+        guard times.count == 3 else { return }
+        XCTAssertLessThan(times[1].timeIntervalSince(times[0]), 1.5)
+        XCTAssertGreaterThan(times[2].timeIntervalSince(times[1]), 1.5)
+    }
+
+    /// Cutting a reply in two must never change how it reads, at any point of
+    /// its arrival.
+    func testALiveReplyCutInTwoReadsTheSame() {
+        let reply = """
+        # หัวข้อ
+
+        ย่อหน้าแรก `code`
+        บรรทัดสอง
+
+        - หนึ่ง
+        - สอง
+
+          ต่อจากสอง
+
+        - สาม
+
+        **ตัวหนา** หลังรายการ
+
+        1. ก
+
+        2. ข
+
+        ```swift
+        let a = 1
+
+        let b = 2
+        ```
+
+        > อ้างอิง
+
+        | a | b |
+        |---|---|
+        | 1 | 2 |
+
+        ---
+
+        จบ
+        """
+        var cuts = Set<Int>()
+        for end in reply.indices {
+            let text = String(reply[..<end])
+            let cut = LiveMarkdown.cut(text)
+            cuts.insert(text.utf8.distance(from: text.startIndex, to: cut))
+            XCTAssertEqual(MarkdownBody.blocks(String(text[..<cut])) + MarkdownBody.blocks(String(text[cut...])),
+                           MarkdownBody.blocks(text), "…\(text.suffix(30))")
+        }
+        XCTAssertGreaterThan(cuts.count, 5)
+    }
 }

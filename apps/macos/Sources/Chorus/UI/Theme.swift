@@ -316,20 +316,80 @@ struct Hairline: View {
     }
 }
 
-/// Partial-arc spinner used for "working" (sidebar rows, checklist).
+/// Partial-arc spinner used for "working" (sidebar rows, checklist). Core
+/// Animation turns it: as a SwiftUI animation this one arc redrew the window
+/// every frame, 30% of a core for as long as any session worked.
 struct Spinner: View {
     var size: CGFloat = 12
-    @State private var turn = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
-        Circle()
-            .trim(from: 0, to: 0.72)
-            .stroke(Palette.accent, style: StrokeStyle(lineWidth: max(1.5, size / 6), lineCap: .round))
+        Arc(turning: !reduceMotion)
             .frame(width: size, height: size)
-            .rotationEffect(.degrees(turn ? 360 : 0))
-            .animation(reduceMotion ? nil : .linear(duration: 0.9).repeatForever(autoreverses: false), value: turn)
-            .onAppear { turn = true }
+            .accessibilityElement()
             .accessibilityLabel("กำลังทำงาน")
+    }
+
+    private struct Arc: NSViewRepresentable {
+        let turning: Bool
+        func makeNSView(context: Context) -> ArcView { ArcView() }
+        func updateNSView(_ v: ArcView, context: Context) { v.turning = turning }
+    }
+
+    private final class ArcView: NSView {
+        private let arc = CAShapeLayer()
+        var turning = false { didSet { if turning != oldValue { turn() } } }
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            arc.fillColor = nil
+            arc.lineCap = .round
+            layer?.addSublayer(arc)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        // Clicks belong to the row behind it.
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func layout() {
+            super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            arc.frame = bounds
+            arc.lineWidth = max(1.5, bounds.width / 6)
+            arc.path = CGPath(ellipseIn: bounds, transform: nil)
+            arc.strokeEnd = 0.72
+            tint()
+            CATransaction.commit()
+        }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            tint()
+        }
+
+        // Leaving the window drops a layer's animations.
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil { turn() }
+        }
+
+        private func tint() {
+            effectiveAppearance.performAsCurrentDrawingAppearance { arc.strokeColor = NSColor(Palette.accent).cgColor }
+        }
+
+        private func turn() {
+            arc.removeAnimation(forKey: "turn")
+            guard turning else { return }
+            let a = CABasicAnimation(keyPath: "transform.rotation.z")
+            a.fromValue = 0
+            a.toValue = -2 * Double.pi
+            a.duration = 0.9
+            a.repeatCount = .infinity
+            a.isRemovedOnCompletion = false
+            arc.add(a, forKey: "turn")
+        }
     }
 }
 

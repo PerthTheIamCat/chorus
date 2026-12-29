@@ -50,6 +50,16 @@ extension CoreJSON {
     }
 }
 
+extension CoreJSON where Self: AnyObject {
+    /// Publish only a real change. Anything on `Engine`, or on the session on
+    /// screen, redraws the whole window (~60 ms), and most reads after a
+    /// switch or a timer bring back what is already there.
+    @MainActor
+    func update<T: Equatable>(_ path: ReferenceWritableKeyPath<Self, T>, _ new: T) {
+        if self[keyPath: path] != new { self[keyPath: path] = new }
+    }
+}
+
 /// What the C callbacks point at. A turn's thread may call back after the
 /// session was closed, so the box is never freed (a few bytes per opened
 /// session) and only finds the runtime while it still exists.
@@ -548,11 +558,11 @@ final class SessionRuntime: ObservableObject, CoreJSON {
             DispatchQueue.main.async {
                 guard let self else { return }
                 if let u {
-                    if let cu = u.context_used { self.contextUsed = cu }
-                    if let cw = u.context_window { self.contextWindow = cw }
-                    self.sessionTokensIn = u.tokens_in ?? 0
-                    self.sessionTokensOut = u.tokens_out ?? 0
-                    self.sessionCostUSD = u.cost_usd
+                    if let cu = u.context_used { self.update(\.contextUsed, cu) }
+                    if let cw = u.context_window { self.update(\.contextWindow, cw) }
+                    self.update(\.sessionTokensIn, u.tokens_in ?? 0)
+                    self.update(\.sessionTokensOut, u.tokens_out ?? 0)
+                    self.update(\.sessionCostUSD, u.cost_usd)
                 }
             }
         }
@@ -1044,20 +1054,20 @@ final class SessionRuntime: ObservableObject, CoreJSON {
                     self.lastSeq = rows.last(where: { $0.seq > 0 })?.seq ?? 0
                 }
                 if let rows = Self.decode(SessionAttachmentList.self, attachmentsJSON)?.attachments {
-                    self.attachments = rows
+                    self.update(\.attachments, rows)
                 }
                 if let t = Self.decode(TaskStateResult.self, taskJSON) {
-                    self.taskState = t.text ?? ""
+                    self.update(\.taskState, t.text ?? "")
                 }
                 if let w = Self.decode(WarmTierResult.self, warmJSON) {
-                    self.uncompacted = w.pending ?? 0
+                    self.update(\.uncompacted, w.pending ?? 0)
                 }
                 if let diff, let hunks, diff != self.workingDiff {
                     self.setWorkingDiff(diff, hunks: hunks, testFiles: tests)
                 }
                 if let s = Self.decode(MemoryState.self, memJSON) {
-                    self.facts = s.facts ?? []
-                    self.pending = s.pending ?? []
+                    self.update(\.facts, s.facts ?? [])
+                    self.update(\.pending, s.pending ?? [])
                 }
             }
         }
@@ -1153,7 +1163,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
             let r = Self.decode(MetricsResult.self, json)
             DispatchQueue.main.async {
                 guard let self, self.sessionID == sid else { return }
-                self.metrics = r?.metrics
+                self.update(\.metrics, r?.metrics)
             }
         }
     }
@@ -1333,7 +1343,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     @Published var facts: [String] = []
     @Published var pending: [Proposal] = []
 
-    struct Proposal: Codable, Identifiable {
+    struct Proposal: Codable, Identifiable, Equatable {
         let id: Int64
         let scope: Int64
         let text: String
@@ -1419,8 +1429,8 @@ final class SessionRuntime: ObservableObject, CoreJSON {
             let s = Self.decode(MemoryState.self, json)
             DispatchQueue.main.async {
                 guard let self, let s else { return }
-                self.facts = s.facts ?? []
-                self.pending = s.pending ?? []
+                self.update(\.facts, s.facts ?? [])
+                self.update(\.pending, s.pending ?? [])
             }
         }
     }
@@ -1526,7 +1536,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
                 chorus_session_cost_usd(cDb, id)
             }
             DispatchQueue.main.async {
-                self.sessionCostUSD = cost < 0.0 ? nil : cost
+                self.update(\.sessionCostUSD, cost < 0.0 ? nil : cost)
             }
         }
     }
