@@ -119,5 +119,6 @@ fn agent_questions_are_inline_cards_not_sheets() {
     assert!(src.contains("PermissionCard(ask:"), "permission must be a card too");
     assert!(!src.contains("$engine.pendingQuestion"), "no sheet for questions");
     assert!(!src.contains("$engine.pendingVariants"), "no sheet for variants");
-    assert!(src.contains("engine.waitingForYou"), "sidebar badge");
+    assert!(src.contains("engine.attention"), "the sidebar must say a session waits");
+    assert!(src.contains(".onChange(of: waiting)"), "the thread must scroll to the card");
 }

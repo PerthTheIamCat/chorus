@@ -258,9 +258,15 @@ struct ToolRunCard: View {
     }
 }
 
+extension EnvironmentValues {
+    @Entry var shellRef: ShellModel?
+}
+
 /// One call. A row with output opens it; an edit opens the file's diff.
 struct ToolStepRow: View {
-    @EnvironmentObject private var shell: ShellModel
+    // Not observed: a thread has hundreds of rows and the shell changes with
+    // every key typed.
+    @Environment(\.shellRef) private var shell
     let step: ToolStep
     @State private var open = false
 
@@ -313,7 +319,7 @@ struct ToolStepRow: View {
 
     private func act() {
         if let path = step.changes.first?.path, step.state != .failed {
-            shell.review(file: path)
+            shell?.review(file: path)
         } else if !step.output.isEmpty {
             withAnimation(.snappy(duration: 0.18)) { open.toggle() }
         }

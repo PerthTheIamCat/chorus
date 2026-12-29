@@ -10,12 +10,26 @@ import SwiftUI
 
 struct ConversationView: View {
     @EnvironmentObject private var engine: Engine
+    @EnvironmentObject private var shell: ShellModel
 
     var body: some View {
         VStack(spacing: 0) {
-            // A new one per session: a reused scroll view keeps the last
-            // session's offset and lands in the middle of a long thread.
-            ThreadView().id(ObjectIdentifier(engine.current))
+            // One per session, kept for the last few: a reused scroll view
+            // lands in the middle of a long thread, and a new one takes longer
+            // to lay out than everything else in a switch.
+            ZStack {
+                ForEach(engine.drawn, id: \.objectID) { rt in
+                    let shown = rt === engine.current
+                    ThreadView(rt: rt, shown: shown, agents: engine.agents, queued: engine.isQueued(rt),
+                               switching: shown && engine.switching)
+                        .equatable()
+                        .opacity(shown ? 1 : 0)
+                        .allowsHitTesting(shown)
+                        .accessibilityHidden(!shown)
+                        .zIndex(shown ? 1 : 0)
+                }
+            }
+            .environment(\.shellRef, shell)
             ComposerView()
         }
         .background(Palette.window)
@@ -43,24 +57,65 @@ private enum Item: Identifiable {
     }
 }
 
-struct ThreadView: View {
-    @EnvironmentObject private var engine: Engine
-    @EnvironmentObject private var shell: ShellModel
+private extension SessionRuntime {
+    var objectID: ObjectIdentifier { ObjectIdentifier(self) }
+}
+
+/// One session's thread. It takes what it draws as values and observes nothing,
+/// so it cannot show another session's, and one off screen is not redrawn.
+struct ThreadView: View, Equatable {
+    private let rt: SessionRuntime
+    private let shown: Bool
+    private let agents: [Engine.AgentInfo]
+    private let queued: Bool
+    private let switching: Bool
+    private let events: [LedgerEvent]
+    private let sessionID: Int64
+    private let liveAgent: String?
+    private let busy: Bool
+    private let waiting: Int
+
+    init(rt: SessionRuntime, shown: Bool, agents: [Engine.AgentInfo], queued: Bool, switching: Bool) {
+        self.rt = rt
+        self.shown = shown
+        self.agents = agents
+        self.queued = queued
+        self.switching = switching
+        events = rt.events
+        sessionID = rt.sessionID
+        liveAgent = rt.liveAgent
+        busy = rt.busy
+        waiting = rt.waitingForYou
+    }
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        if !a.shown && !b.shown { return true }
+        // The ledger only grows, so its length and end say whether it changed.
+        return a.shown == b.shown && a.sessionID == b.sessionID && a.events.count == b.events.count
+            && a.events.last?.seq == b.events.last?.seq && a.liveAgent == b.liveAgent && a.busy == b.busy
+            && a.waiting == b.waiting && a.queued == b.queued && a.switching == b.switching && a.agents == b.agents
+    }
+
     /// The person is at the newest line, so new ones may move the page.
     @State private var following = true
+    /// `following` when the thread left the screen. What arrived meanwhile is
+    /// laid out in one go on return, which looks like scrolling up.
+    @State private var resume = true
     /// The rows above the first screenful wait for the second frame: with all
     /// of them the first took twice as long, which is felt on every switch.
     @State private var settled = false
+    @State private var memo = Memo()
 
     var body: some View {
-        let items = Self.folded(engine.events, session: engine.sessionID)
+        let items = memo.items(events, session: sessionID)
         ScrollViewReader { proxy in
             GeometryReader { viewport in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 22) {
                         ForEach(settled ? items[...] : Self.lastScreen(of: items, height: viewport.size.height)) { row($0) }
-                        LiveTurnView(stream: engine.liveStream, agent: engine.liveAgent, busy: engine.busy, queued: engine.isQueued)
-                        PromptStack()
+                        LiveTurnView(stream: rt.liveStream, shown: shown, agent: liveAgent, busy: busy, queued: queued)
+                        // Asks the session on screen.
+                        if shown { PromptStack() }
                         Color.clear.frame(height: 1).id("end")
                     }
                     .padding(.horizontal, 32).padding(.top, 24).padding(.bottom, 12)
@@ -70,6 +125,7 @@ struct ThreadView: View {
                         GeometryReader { content in
                             let f = content.frame(in: .named("thread"))
                             Color.clear.onChange(of: Place(top: f.minY, below: f.maxY - viewport.size.height)) { old, new in
+                                guard shown else { return }
                                 follow(from: old, to: new)
                                 // A reply growing.
                                 if settled, following, new.below >= 1 { proxy.scrollTo("end", anchor: .bottom) }
@@ -80,7 +136,7 @@ struct ThreadView: View {
                 .coordinateSpace(.named("thread"))
                 .defaultScrollAnchor(.bottom)
                 // The composer took room (a queued message, a second line).
-                .onChange(of: viewport.size.height) { _, _ in if settled, following { toEnd(proxy) } }
+                .onChange(of: viewport.size.height) { _, _ in if shown, settled, following { toEnd(proxy) } }
             }
             // Row heights are estimates until laid out: the first jump lays out
             // the last rows, the second lands on their real end.
@@ -94,20 +150,23 @@ struct ThreadView: View {
                 proxy.scrollTo("end", anchor: .bottom)
             }
             .transition(.identity)
-            .opacity(engine.switching ? 0.55 : 1)
-            .animation(.easeOut(duration: 0.15), value: engine.switching)
+            .opacity(switching ? 0.55 : 1)
+            .animation(.easeOut(duration: 0.15), value: switching)
             // Sending always goes to the new message; an agent's rows only
             // while the person is reading along.
-            .onChange(of: engine.events.count) { _, _ in
-                let sent = engine.events.last.map { $0.kind == "msg" && $0.actor == "user" } ?? false
+            .onChange(of: events.count) { _, _ in
+                let sent = events.last.map { $0.kind == "msg" && $0.actor == "user" } ?? false
                 if sent || following { toEnd(proxy) }
+            }
+            .onChange(of: shown) { _, on in
+                if !on { resume = following } else if resume { toEnd(proxy) }
             }
             // An agent is blocked on the card: bring it into view, wherever the
             // person had scrolled to.
-            .onChange(of: engine.waitingForYou) { old, new in
+            .onChange(of: waiting) { old, new in
                 if new > old { toEnd(proxy) }
             }
-            .overlay { if items.isEmpty && !engine.busy { EmptySession() } }
+            .overlay { if shown && items.isEmpty && !busy { EmptySession() } }
             .overlay(alignment: .bottom) {
                 if !following && !items.isEmpty {
                     Button { withAnimation(.snappy) { toEnd(proxy) } } label: {
@@ -162,7 +221,12 @@ struct ThreadView: View {
     private func row(_ item: Item) -> some View {
         switch item {
         case .message(let e):
-            if e.actor == "user" { UserBubble(event: e) } else { AgentTurn(event: e) }
+            if e.actor == "user" { UserBubble(event: e) } else {
+                let provider = ProviderTint.provider(of: e.actor)
+                AgentTurn(event: e, provider: provider,
+                          label: agents.first { $0.id == provider }?.label ?? provider.capitalized,
+                          review: memo.review(e, in: events), canReview: !busy && !switching)
+            }
         case .handoff(let e): HandoffBar(json: e.body)
         case .tools(let run): ToolRunCard(run: run)
         case .note(let e):
@@ -173,17 +237,34 @@ struct ThreadView: View {
 
     // The engine publishes many times a turn (status, metrics, quota) while the
     // ledger only grows; fold again only when it did.
-    @MainActor private static var memo: (key: String, items: [Item])?
+    private final class Memo {
+        private var last: (key: String, items: [Item])?
 
-    @MainActor private static func folded(_ events: [LedgerEvent], session: Int64) -> [Item] {
-        let key = "\(session):\(events.count):\(events.last?.seq ?? -1)"
-        if let m = memo, m.key == key { return m.items }
-        let items = fold(events)
-        memo = (key, items)
-        return items
+        func items(_ events: [LedgerEvent], session: Int64) -> [Item] {
+            let key = "\(session):\(events.count):\(events.last?.seq ?? -1)"
+            if let last, last.key == key { return last.items }
+            let items = ThreadView.fold(events)
+            last = (key, items)
+            return items
+        }
+
+        private var reviews: [Int64: MemoryChatReview?] = [:]
+
+        /// The memories an agent proposed in this message, when it was asked
+        /// to. Remembered: searching every message again was felt on a switch.
+        func review(_ e: LedgerEvent, in events: [LedgerEvent]) -> MemoryChatReview? {
+            if let known = reviews[e.seq] { return known }
+            var found: MemoryChatReview?
+            if e.body.contains("chorus_memory"),
+               let request = events.first(where: { $0.kind == "msg" && $0.actor == "user" }) {
+                found = MemoryChatReview(event: e, request: request.body)
+            }
+            reviews[e.seq] = .some(found)
+            return found
+        }
     }
 
-    private static func fold(_ events: [LedgerEvent]) -> [Item] {
+    fileprivate static func fold(_ events: [LedgerEvent]) -> [Item] {
         var out: [Item] = []
         var run: ToolRun?
         func flush() { if let r = run, !r.steps.isEmpty { out.append(.tools(r)) }; run = nil }
@@ -261,14 +342,15 @@ private struct UserBubble: View {
 }
 
 private struct AgentTurn: View {
-    @EnvironmentObject private var engine: Engine
     let event: LedgerEvent
+    let provider: String
+    let label: String
+    let review: MemoryChatReview?
+    let canReview: Bool
     @State private var memoryReview: MemoryChatReview?
     @State private var hover = false
 
     var body: some View {
-        let provider = ProviderTint.provider(of: event.actor)
-        let label = engine.agents.first { $0.id == provider }?.label ?? provider.capitalized
         HStack(alignment: .top, spacing: Gutter.gap) {
             ProviderAvatar(provider: provider, size: Gutter.avatar)
             VStack(alignment: .leading, spacing: 8) {
@@ -281,14 +363,11 @@ private struct AgentTurn: View {
                 }
                 .frame(minHeight: Gutter.avatar)
                 MarkdownBody(text: event.body)
-                if event.body.contains("chorus_memory"),
-                   let request = engine.events.first(where: { $0.kind == "msg" && $0.actor == "user" }),
-                   let reply = MemoryChatReview(event: event, request: request.body) {
-                    Button("ตรวจทานข้อเสนอความจำ", systemImage: "brain") { memoryReview = reply }
+                if let review {
+                    Button("ตรวจทานข้อเสนอความจำ", systemImage: "brain") { memoryReview = review }
                         .buttonStyle(.bordered)
-                        .disabled(engine.busy || engine.switching)
+                        .disabled(!canReview)
                 }
-
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -391,15 +470,34 @@ private struct HandoffBar: View {
 
 // MARK: streaming
 
-/// The reply being written; observes the stream so a token re-renders only this.
+/// The reply being written; follows the stream so a token re-renders only
+/// this, and only while its session is on screen.
 private struct LiveTurnView: View {
-    @ObservedObject var stream: LiveStream
+    let stream: LiveStream
+    let shown: Bool
+    @State private var turn: Engine.LiveTurn
     let agent: String?
     let busy: Bool
     let queued: Bool
 
+    init(stream: LiveStream, shown: Bool, agent: String?, busy: Bool, queued: Bool) {
+        self.stream = stream
+        self.shown = shown
+        self.agent = agent
+        self.busy = busy
+        self.queued = queued
+        _turn = State(initialValue: stream.turn)
+    }
+
     var body: some View {
-        if busy || !stream.turn.isEmpty {
+        content
+            .onReceive(stream.$turn) { if shown { turn = $0 } }
+            .onChange(of: shown) { _, on in if on { turn = stream.turn } }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if busy || !turn.isEmpty {
             let provider = agent.map(ProviderTint.provider(of:)) ?? ""
             HStack(alignment: .top, spacing: Gutter.gap) {
                 ProviderAvatar(provider: provider, size: Gutter.avatar)
@@ -410,17 +508,17 @@ private struct LiveTurnView: View {
                         if busy { Tag(text: queued ? "รอคิว" : "กำลังทำ", tone: .accent).fixedSize() }
                     }
                     .frame(minHeight: Gutter.avatar)
-                    if !stream.turn.tools.isEmpty {
+                    if !turn.tools.isEmpty {
                         VStack(alignment: .leading, spacing: 0) {
-                            ForEach(stream.turn.tools.suffix(4)) { ToolStepRow(step: $0.step) }
+                            ForEach(turn.tools.suffix(4)) { ToolStepRow(step: $0.step) }
                         }
                         .padding(.vertical, 3)
                         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.line))
                     }
-                    if !stream.turn.thoughts.isEmpty {
-                        ThinkingBox(text: stream.turn.thoughts, streaming: stream.turn.message.isEmpty)
+                    if !turn.thoughts.isEmpty {
+                        ThinkingBox(text: turn.thoughts, streaming: turn.message.isEmpty)
                     }
-                    if !stream.turn.message.isEmpty { LiveMarkdown(text: stream.turn.message) }
+                    if !turn.message.isEmpty { LiveMarkdown(text: turn.message) }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

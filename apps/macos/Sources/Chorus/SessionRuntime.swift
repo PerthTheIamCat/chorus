@@ -105,6 +105,8 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     private(set) var key: StoreSession?
     /// For keeping the most recently used sessions open.
     var lastShown = Date()
+    /// It has been on screen, so its thread may still be drawn.
+    private(set) var wasShown = false
 
     init(app: Engine? = nil, db: String = "", folder: String = "", composer: Composer) {
         self.app = app
@@ -1737,6 +1739,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     /// Back on screen: catch up on what is not kept current off screen.
     func shown() {
         lastShown = Date()
+        wasShown = true
         guard isOpen else { return }
         if busy { return scheduleLiveDiff() }
         // Another session may have changed the folder or the shared memory.

@@ -205,7 +205,8 @@ final class Engine: ObservableObject, CoreJSON {
 
     /// The turn on screen waits for another session (one writer per folder,
     /// and the limit on turns at once).
-    var isQueued: Bool { current.key.flatMap { sessionStatus[$0] } == "queued" }
+    var isQueued: Bool { isQueued(current) }
+    func isQueued(_ rt: SessionRuntime) -> Bool { rt.key.flatMap { sessionStatus[$0] } == "queued" }
 
     private var storeKeys: [String: String] = [:]
     /// `StoreSession.canonical`, remembered: the sidebar asks for every row.
@@ -287,6 +288,14 @@ final class Engine: ObservableObject, CoreJSON {
     /// Drafts worth a sidebar row: the one on screen, and any with something in it.
     var drafts: [SessionRuntime] {
         runtimes.filter { $0.draft != nil && ($0 === current || !$0.composer.isEmpty || $0.opening) }
+    }
+
+    /// The sessions whose threads stay laid out: the one on screen and the last
+    /// few before it, in a steady order. Laying a thread out is most of a switch.
+    var drawn: [SessionRuntime] {
+        let last = runtimes.filter { $0 !== current && $0.wasShown && $0.isOpen }
+            .sorted { $0.lastShown > $1.lastShown }.prefix(Self.keepIdle)
+        return runtimes.filter { rt in rt === current || last.contains { $0 === rt } }
     }
 
     /// Close idle sessions past the last few used, and forget empty drafts.
