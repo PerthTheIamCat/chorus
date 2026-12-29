@@ -26,16 +26,20 @@ pub struct MergeOutcome {
     pub message: String,
 }
 
+/// The app's own folder; `None` without a home directory.
+pub(crate) fn app_support_dir() -> Option<std::path::PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    Some(std::path::PathBuf::from(home).join("Library").join("Application Support").join("Chorus"))
+}
+
 /// Where agent worktrees live: `~/Library/Application Support/Chorus/worktrees/` (fixes D4).
+/// `CHORUS_WORKTREES_DIR` overrides it.
 pub fn default_worktrees_dir() -> std::path::PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        std::path::PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("Chorus")
-            .join("worktrees")
-    } else {
-        std::path::PathBuf::from(".chorus").join("worktrees")
+    match std::env::var("CHORUS_WORKTREES_DIR") {
+        Ok(d) if !d.trim().is_empty() => d.into(),
+        _ => app_support_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from(".chorus"))
+            .join("worktrees"),
     }
 }
 

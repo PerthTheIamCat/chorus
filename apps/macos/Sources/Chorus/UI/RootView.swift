@@ -24,7 +24,7 @@ struct RootView: View {
                 stage
                 if shell.showTerminal, !shell.workspace.isEmpty {
                     Hairline()
-                    TerminalDrawer(workspace: shell.workspace)
+                    TerminalDrawer(workspace: engine.current.workdir)
                         .frame(height: 220)
                         .transition(.move(edge: .bottom))
                 }
@@ -48,7 +48,7 @@ struct RootView: View {
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
         }
-        .onChange(of: shell.workspace) { _, w in shell.fileIndex.load(w) }
+        .onChange(of: engine.current.workdir) { _, w in shell.fileIndex.load(w) }
         .onChange(of: engine.sessionID) { _, _ in syncCommands() }
         .onChange(of: engine.busy) { _, _ in syncCommands() }
         .onChange(of: engine.draft != nil) { _, _ in syncCommands() }
@@ -85,12 +85,12 @@ struct RootView: View {
             presenting: shell.pendingDelete
         ) { d in
             Button("ลบถาวร", role: .destructive) {
-                engine.deleteSession(db: shell.dbPath(for: d.folder), id: d.session.id)
+                engine.deleteSession(db: shell.dbPath(for: d.folder), id: d.session.id, force: true)
                 shell.pendingDelete = nil
             }
             Button("ยกเลิก", role: .cancel) { shell.pendingDelete = nil }
         } message: { d in
-            Text("“\(shell.title(of: d.session))” และประวัติทั้งหมดจะหายถาวร ไฟล์ในโฟลเดอร์ไม่ถูกแตะ")
+            Text("“\(shell.title(of: d.session))” และประวัติทั้งหมดจะหายถาวร \(d.loss)")
         }
     }
 
@@ -128,6 +128,7 @@ struct RootView: View {
     private var subtitle: String {
         guard !shell.workspace.isEmpty else { return "" }
         var parts = [(shell.workspace as NSString).lastPathComponent]
+        if engine.copyPath != nil { parts.append("สำเนาแยก") }
         if !engine.diffFiles.isEmpty {
             let add = engine.diffHunks.reduce(0) { $0 + $1.addCount }
             let del = engine.diffHunks.reduce(0) { $0 + $1.delCount }
@@ -279,7 +280,7 @@ struct ToolWindow: View {
         case .terminal:
             VStack(spacing: 0) {
                 SheetHeader(title: tool.title) { dismiss() }
-                TerminalDrawer(workspace: shell.workspace)
+                TerminalDrawer(workspace: engine.current.workdir)
             }
             .frame(minWidth: 760, minHeight: 480)
         case .search:

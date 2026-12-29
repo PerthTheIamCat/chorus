@@ -922,6 +922,11 @@ pub struct Session {
     store: Store,
     sess: i64,
     cwd: PathBuf,
+    /// The project folder when `cwd` is this session's own copy of it
+    /// (`chorus_core::session_copy`).
+    copy_of: Option<PathBuf>,
+    /// The project's other folders, which a copy only reads.
+    read_folders: Vec<PathBuf>,
     user: i64,
     /// A forced ACP command for every agent, set by `with_bridge` (tests
     /// point it at the in-repo mock). `None` means resolve per agent name
@@ -1035,6 +1040,39 @@ pub fn project_folders_guidance(folders: &[PathBuf], can_write: bool) -> String 
     }
     s.push_str(")\n");
     s
+}
+
+/// What an agent working in a session's own copy is told about it.
+pub fn copy_guidance(cwd: &Path, project: &Path, others: &[PathBuf]) -> String {
+    let mut s = format!(
+        "\n\n(Chorus: another session is working in this project, so this one works in its own \
+         copy. Your working directory {} is a git worktree of {} and started with its uncommitted \
+         changes. Edit files here only; the user brings the work into the project from Chorus, so do \
+         not commit, merge or push for that. Files git ignores (dependencies, build output, .env) are \
+         not in the copy: install or build here what you need.",
+        cwd.display(),
+        project.display()
+    );
+    if !others.is_empty() {
+        s.push_str(" You can read the project's other folders but not change them:");
+        for f in others {
+            s.push_str(&format!("\n- {}", f.display()));
+        }
+    }
+    s.push_str(")\n");
+    s
+}
+
+/// Sent as the user's message, so it is in the thread and any agent can take
+/// it up.
+fn conflict_prompt(files: &[String]) -> String {
+    format!(
+        "งานในสำเนานี้ชนกับที่แก้ในโปรเจกต์ ช่วยรวมสองฝั่งให้ที ไฟล์ที่ชนกัน:\n{}\n\n\
+         ในไฟล์มีเครื่องหมาย <<<<<<< / ======= / >>>>>>> ครอบจุดที่ชน ส่วนบนคือของโปรเจกต์ ส่วนล่างคือของสำเนานี้ \
+         เก็บสิ่งที่ทั้งสองฝั่งตั้งใจทำไว้ เอาเครื่องหมายออกให้หมด แล้วบอกว่าตัดสินแต่ละจุดยังไง \
+         ถ้าไฟล์ไหนไม่มีเครื่องหมาย (เช่นฝั่งหนึ่งลบไฟล์) ให้เลือกว่าจะเก็บหรือลบ",
+        files.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")
+    )
 }
 
 /// Replace every secret in `text` with its `$CHORUS_SECRET_…` name, before
@@ -1289,6 +1327,10 @@ pub fn real_git_head(cwd: &Path) -> Option<String> {
 /// since then — by another session, the user, another tool — shows up as this
 /// session's work (and in the Git sheet as "49 files").
 fn open_checkpoint(cwd: &Path, new_session: bool) -> (Option<Checkpoint>, String) {
+    // A shadow repo would bring a deleted folder back, empty.
+    if !cwd.is_dir() {
+        return (None, String::new());
+    }
     match Checkpoint::open_reporting(cwd) {
         Ok((ck, fresh)) => {
             // A shadow repo can exist without a single commit (opened earlier
@@ -1307,6 +1349,76 @@ fn open_checkpoint(cwd: &Path, new_session: bool) -> (Option<Checkpoint>, String
 }
 
 impl Session {
+    /// [`Session::create`], in a copy of `folder` when another session is at
+    /// work there. Where no copy can be made (no git, no commit yet) it opens
+    /// in the folder itself and its turns wait for the other session.
+    pub fn create_beside(db: &Path, folder: &Path, title: &str) -> Result<Self> {
+        use chorus_core::{session_copy, worktrees};
+        if crate::turns::folder_busy(folder) {
+            chorus_acp::env::repair_process_path();
+            if let Ok(Some(copy)) = session_copy::create(folder, &worktrees::default_worktrees_dir()) {
+                return Self::create(db, &copy.cwd, title).inspect_err(|_| {
+                    let _ = session_copy::remove(&copy.cwd);
+                });
+            }
+        }
+        Self::create(db, folder, title)
+    }
+
+    /// The folder this session belongs to: project settings, skills, secrets
+    /// and notes are read there. Files are worked on in `cwd`, which differs
+    /// when the session has its own copy.
+    pub fn project_dir(&self) -> &Path {
+        self.copy_of.as_deref().unwrap_or(&self.cwd)
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub fn copy_of(&self) -> Option<&Path> {
+        self.copy_of.as_deref()
+    }
+
+    /// Bring this session's copy into its project. On a conflict the project
+    /// stays as it is; see [`Session::take_conflicts`].
+    pub fn merge_copy(&mut self) -> Result<chorus_core::session_copy::Merge> {
+        use chorus_core::session_copy::{self, Merge};
+        let project = self.copy_of.clone().context("session นี้ทำงานในโปรเจกต์โดยตรงอยู่แล้ว")?;
+        let _both = crate::turns::hold(&self.store_key(), self.sess, &[&self.cwd, &project])?;
+        let merged = session_copy::merge(&self.cwd)?;
+        if let Merge::Merged(files) = &merged {
+            // What is in the project now is no longer this session's open work.
+            let _ = self.mark_reviewed();
+            const SHOWN: usize = 20;
+            let more = files.len().saturating_sub(SHOWN);
+            let mut note = format!(
+                "รวมงานจากสำเนาเข้าโปรเจกต์แล้ว: {}",
+                files.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ")
+            );
+            if more > 0 {
+                note.push_str(&format!(" และอีก {more} ไฟล์"));
+            }
+            let seq = ledger::append(
+                self.store.conn(),
+                &NewEvent::new(self.sess, EventKind::Decision, self.user, mask_secrets(&note)),
+            )?;
+            self.announce(seq);
+        }
+        Ok(merged)
+    }
+
+    /// Put the project's side of a conflicting merge into the copy. Returns
+    /// the files both sides changed and the message that asks the agent to
+    /// settle them.
+    pub fn take_conflicts(&mut self) -> Result<(Vec<String>, String)> {
+        anyhow::ensure!(self.copy_of.is_some(), "session นี้ทำงานในโปรเจกต์โดยตรงอยู่แล้ว");
+        let _folder = crate::turns::hold(&self.store_key(), self.sess, &[&self.cwd])?;
+        let files = chorus_core::session_copy::bring_conflicts(&self.cwd)?;
+        let prompt = conflict_prompt(&files);
+        Ok((files, prompt))
+    }
+
     /// Open (or create) the store and start a new session in it.
     pub fn create(db: &Path, cwd: &Path, title: &str) -> Result<Self> {
         chorus_acp::env::repair_process_path();
@@ -1324,6 +1436,8 @@ impl Session {
         Ok(Self {
             store,
             sess,
+            copy_of: chorus_core::session_copy::origin(&cwd),
+            read_folders: Vec::new(),
             cwd,
             user,
             forced_bridge: None,
@@ -1388,6 +1502,8 @@ impl Session {
         Ok(Self {
             store,
             sess: session_id,
+            copy_of: chorus_core::session_copy::origin(&cwd),
+            read_folders: Vec::new(),
             cwd,
             user,
             forced_bridge: None,
@@ -1740,7 +1856,7 @@ impl Session {
             .checkpoint
             .as_ref()
             .context("no shadow repo for this workspace")?;
-        let _folder = crate::turns::hold(&self.store_key(), self.sess, &self.cwd)?;
+        let _folder = crate::turns::hold(&self.store_key(), self.sess, &[&self.cwd])?;
         ck.apply_reverse(patch)?;
         // Leave a trace in the ledger: the next agent should know the user threw
         // this away, and the lesson pass learns from it.
@@ -1768,7 +1884,7 @@ impl Session {
             sha.trim()
         };
         anyhow::ensure!(!target.is_empty(), "no checkpoint to restore to");
-        let _folder = crate::turns::hold(&self.store_key(), self.sess, &self.cwd)?;
+        let _folder = crate::turns::hold(&self.store_key(), self.sess, &[&self.cwd])?;
         ck.restore(target)?;
         Ok(())
     }
@@ -2403,7 +2519,7 @@ impl Session {
         // in the user's repo (see `project_memory`).
         let mut head = String::new();
         if !memory_files_enabled() {
-            let project = std::fs::read_to_string(self.cwd.join(".chorus/project.md"))
+            let project = std::fs::read_to_string(self.project_dir().join(".chorus/project.md"))
                 .unwrap_or_default();
             if !project.trim().is_empty() {
                 head.push_str("project:\n");
@@ -2853,7 +2969,7 @@ impl Session {
         // read of a stored row: off unless CHORUS_SUMMARY_MODEL is set, and
         // never generated here (7.2b).
         if let Some(notes) =
-            chorus_core::project_notes::for_context(c, &self.cwd.to_string_lossy())
+            chorus_core::project_notes::for_context(c, &self.project_dir().to_string_lossy())
         {
             code.push(ContextItem {
                 text: format!("project notes:\n{notes}"),
@@ -3227,6 +3343,7 @@ impl Session {
     /// Take this session's place among the running turns, waiting when its
     /// folder is being written or the limit is reached (see [`crate::turns`]).
     fn begin_turn(&self, writes: bool) -> Result<crate::turns::Lease> {
+        anyhow::ensure!(self.cwd.is_dir(), "ไม่เจอโฟลเดอร์ที่ session นี้ทำงานอยู่: {}", self.cwd.display());
         let store = self.store_key();
         let mut folders = Vec::new();
         if writes {
@@ -3325,7 +3442,7 @@ impl Session {
             }
         }
         let mut prompt_text = text.to_string();
-        let instructions = integration_catalog::project_instructions(&self.cwd)
+        let instructions = integration_catalog::project_instructions(self.project_dir())
             .context("load enabled catalog instructions")?;
         if !instructions.is_empty() {
             prompt_text.push_str("\n\nEnabled Chorus tool guidance:\n");
@@ -3393,6 +3510,9 @@ impl Session {
             &self.project_folders,
             mode != "read-only",
         ));
+        if let Some(project) = &self.copy_of {
+            prompt_text.push_str(&copy_guidance(&self.cwd, project, &self.read_folders));
+        }
         let available: Vec<_> = attachments::list(self.store.conn(), self.sess)?
             .into_iter()
             .filter(|a| a.status == "sent")
@@ -3623,9 +3743,9 @@ impl Session {
         let mut servers: Vec<serde_json::Value> = if self.memory_review_turn {
             Vec::new()
         } else {
-            let catalog_mcp = integration_catalog::project_mcp(&self.cwd)
+            let catalog_mcp = integration_catalog::project_mcp(self.project_dir())
                 .context("load enabled catalog MCP tools")?;
-            let composed = mcp_config::compose_catalog(&self.cwd, &catalog_mcp);
+            let composed = mcp_config::compose_catalog(self.project_dir(), &catalog_mcp);
             anyhow::ensure!(
                 composed.collisions.is_empty(),
                 "catalog MCP server name conflicts with project configuration: {}",
@@ -3714,17 +3834,17 @@ impl Session {
         env.extend(vault.resolve(&named));
         // Secrets the agent asked for in an earlier turn (`chorus_request_secret`):
         // a running bridge's environment cannot change, so they arrive now.
-        let requested = vault.requested(&secrets::project_scope(&self.cwd));
+        let requested = vault.requested(&secrets::project_scope(self.project_dir()));
         env.extend(requested.env.iter().cloned());
         // Only when the sandbox really hides `.env`: otherwise the agent can
         // read it anyway and being told it cannot would be a lie.
         let project_env = if self.hide_secret_files && sandboxed {
-            secrets::project_env(&self.cwd, vault)
+            secrets::project_env(self.project_dir(), vault)
         } else {
             secrets::ProjectEnv::default()
         };
         env.extend(project_env.env.iter().cloned());
-        let cli_paths = integration_catalog::cli_paths_for(&self.cwd)
+        let cli_paths = integration_catalog::cli_paths_for(self.project_dir())
             .context("load enabled catalog CLI tools")?;
         if !cli_paths.is_empty() {
             let mut paths = cli_paths;
@@ -3889,7 +4009,7 @@ impl Session {
         // memory in `first_turn_prompt`). Skills still go where the loaders
         // look — they cannot reach an agent any other way.
         if !memory_files_enabled() {
-            self.project_skills(&skills::discover(&self.cwd), target == AgentFile::Claude);
+            self.project_skills(&skills::discover(self.project_dir()), target == AgentFile::Claude);
             // Take back the files Chorus wrote earlier, only while they are
             // still exactly ours (marker present, hash unchanged).
             for f in [AgentFile::Claude, AgentFile::Codex, AgentFile::Gemini] {
@@ -3910,7 +4030,7 @@ impl Session {
         }
 
         let project =
-            std::fs::read_to_string(self.cwd.join(".chorus/project.md")).unwrap_or_default();
+            std::fs::read_to_string(self.project_dir().join(".chorus/project.md")).unwrap_or_default();
         let facts = memory::top(self.mem_store().conn(), 1, 24)
             .map(|f| memory::render(&f))
             .unwrap_or_default();
@@ -3921,7 +4041,7 @@ impl Session {
         // Antigravity. No index in the instruction file any more — both
         // loaders read name + description themselves, so an index would pay
         // for the same skills twice.
-        let found = skills::discover(&self.cwd);
+        let found = skills::discover(self.project_dir());
         self.project_skills(&found, target == AgentFile::Claude);
         let skill_index = String::new();
 
@@ -4217,6 +4337,13 @@ impl Session {
                 keep.push(c);
             }
         }
+        // A copy is there so that its session and the ones in the project
+        // write apart; it reads the project's folders and changes only itself.
+        self.read_folders = Vec::new();
+        if let Some(project) = &self.copy_of {
+            keep.retain(|f| f != project);
+            self.read_folders = std::mem::take(&mut keep);
+        }
         self.project_folders = keep;
         chorus_core::variants::set_roots(self.store.conn(), self.sess, self.image_roots());
     }
@@ -4246,7 +4373,7 @@ impl Session {
         chorus_core::request_secret::set_asker(
             self.store.conn(),
             self.sess,
-            &secrets::project_scope(&self.cwd),
+            &secrets::project_scope(self.project_dir()),
             asker,
         );
     }
@@ -4264,7 +4391,7 @@ impl Session {
     /// What counts as "outside" for this session: anything but its own folders.
     fn taint_judge(&self) -> chorus_core::taint::Judge {
         let mut roots = vec![self.cwd.clone()];
-        roots.extend(self.project_folders.iter().cloned());
+        roots.extend(self.project_folders.iter().chain(&self.copy_of).chain(&self.read_folders).cloned());
         let imported = chorus_core::taint::imported_sessions_exist(self.store.conn()).unwrap_or(false);
         chorus_core::taint::Judge::new(roots, imported)
     }
@@ -4368,7 +4495,7 @@ impl Session {
                 "no file snapshot for this message (sent before rewind existed) — \
                  rewind the conversation only",
             )?;
-            let _folder = crate::turns::hold(&self.store_key(), self.sess, &self.cwd)?;
+            let _folder = crate::turns::hold(&self.store_key(), self.sess, &[&self.cwd])?;
             backup = Some(ck.snapshot("before rewind")?);
             ck.restore(&rec.commit_sha)?;
             code_restored = true;
@@ -4687,6 +4814,8 @@ pub struct SessionSummary {
     pub goal: String,
     pub forked_from: Option<i64>,
     pub cost_usd: Option<f64>,
+    /// `cwd` is the session's own copy of the project.
+    pub copy: bool,
 }
 
 /// List every session in `db`, newest activity first. Two SQL statements
@@ -4706,10 +4835,87 @@ pub fn rename_session(db: &Path, id: i64, title: &str) -> Result<()> {
     )?)
 }
 
-/// Delete a session from a store (see [`ledger::delete_session`]).
-pub fn delete_session(db: &Path, id: i64) -> Result<()> {
+/// The folder of session `id` when it is a copy no other session uses (a
+/// rewound chat goes on in the same copy as the one it came from).
+fn own_copy(store: &Store, id: i64) -> Result<Option<PathBuf>> {
+    let c = store.conn();
+    let Ok(cwd) = c.query_row("SELECT cwd FROM session WHERE id = ?1", [id], |r| r.get::<_, String>(0)) else {
+        return Ok(None);
+    };
+    let others: i64 = c.query_row(
+        "SELECT COUNT(*) FROM session WHERE cwd = ?1 AND id <> ?2
+         AND id NOT IN (SELECT child_sess FROM subagent WHERE parent_sess = ?2 AND child_sess IS NOT NULL)",
+        (&cwd, id),
+        |r| r.get(0),
+    )?;
+    let cwd = PathBuf::from(cwd);
+    Ok((others == 0 && chorus_core::session_copy::origin(&cwd).is_some()).then_some(cwd))
+}
+
+/// Files that exist only in the copy of session `id` and go with it when the
+/// session is deleted. Empty for a session without a copy of its own.
+pub fn unmerged_files(db: &Path, id: i64) -> Result<Vec<String>> {
     let store = Store::open(db).context("open store")?;
-    Ok(ledger::delete_session(store.conn(), id)?)
+    match own_copy(&store, id)? {
+        Some(cwd) => unmerged(&cwd),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn unmerged(copy: &Path) -> Result<Vec<String>> {
+    let s = chorus_core::session_copy::status(copy)?;
+    Ok(s.files.into_iter().chain(s.left_out).collect())
+}
+
+/// Delete a session from a store (see [`ledger::delete_session`]) and the copy
+/// it worked in. Refuses while the copy holds work the project does not have,
+/// unless `force`.
+pub fn delete_session(db: &Path, id: i64, force: bool) -> Result<()> {
+    let store = Store::open(db).context("open store")?;
+    let copy = own_copy(&store, id)?;
+    if let (Some(cwd), false) = (&copy, force) {
+        let files = unmerged(cwd)?;
+        anyhow::ensure!(files.is_empty(), "สำเนาของ session นี้มีงานที่ยังไม่ได้รวม: {}", files.join(", "));
+    }
+    ledger::delete_session(store.conn(), id)?;
+    if let Some(cwd) = copy {
+        remove_copy(&cwd)?;
+    }
+    Ok(())
+}
+
+fn remove_copy(cwd: &Path) -> Result<()> {
+    let data = chorus_core::project_data::data_dir(cwd);
+    chorus_core::session_copy::remove(cwd).context("ลบสำเนาไม่ได้")?;
+    // Normally inside the copy; `CHORUS_DATA_DIR` puts it elsewhere.
+    if data.is_dir() {
+        let _ = std::fs::remove_dir_all(data);
+    }
+    Ok(())
+}
+
+/// Delete sessions nobody used and their copies (see
+/// [`chorus_core::session_cleanup`]). One whose copy holds files is kept.
+pub fn delete_empty_sessions(db: &Path, keep: &[i64]) -> Result<Vec<i64>> {
+    use chorus_core::session_cleanup as cleanup;
+    let store = Store::open(db).context("open store")?;
+    let c = store.conn();
+    let mut keep = keep.to_vec();
+    let mut copies = Vec::new();
+    for id in cleanup::empty_sessions(c, &keep)? {
+        if let Some(cwd) = own_copy(&store, id)? {
+            if unmerged(&cwd).is_ok_and(|f| f.is_empty()) {
+                copies.push((id, cwd));
+            } else {
+                keep.push(id);
+            }
+        }
+    }
+    let gone = cleanup::delete_empty_sessions(c, &keep)?;
+    for (_, cwd) in copies.iter().filter(|(id, _)| gone.contains(id)) {
+        let _ = remove_copy(cwd);
+    }
+    Ok(gone)
 }
 
 pub fn list_sessions(db: &Path) -> Result<Vec<SessionSummary>> {
@@ -4793,6 +4999,14 @@ pub fn list_sessions(db: &Path) -> Result<Vec<SessionSummary>> {
         }
     }
 
+    // Most rows share the project folder: look each folder up once.
+    let mut copies: std::collections::HashMap<String, bool> = Default::default();
+    let mut is_copy = |cwd: &str| -> bool {
+        *copies
+            .entry(cwd.to_string())
+            .or_insert_with(|| chorus_core::session_copy::origin(Path::new(cwd)).is_some())
+    };
+
     Ok(bases
         .into_iter()
         .map(|b| {
@@ -4800,6 +5014,7 @@ pub fn list_sessions(db: &Path) -> Result<Vec<SessionSummary>> {
             SessionSummary {
                 id: b.id,
                 title: b.title,
+                copy: is_copy(&b.cwd),
                 cwd: b.cwd,
                 started_ms: b.started_ms,
                 last_ms: b.last_ms,

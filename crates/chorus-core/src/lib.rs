@@ -69,6 +69,7 @@ pub mod schema;
 pub mod search;
 pub mod secrets;
 pub mod session_cleanup;
+pub mod session_copy;
 pub mod skill_drafts;
 pub mod skill_scan;
 pub mod skills;

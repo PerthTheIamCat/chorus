@@ -73,14 +73,15 @@ impl DraftBook {
         self.drafts.iter().find(|d| d.id == id)
     }
 
-    /// First message: create the real session. The draft is spent only when
+    /// First message: create the real session, in a copy of the folder when
+    /// another session is at work there. The draft is spent only when
     /// that worked, so a failure (folder gone, disk full) can be retried.
     pub fn commit(&mut self, id: u64, title: &str) -> Result<Session> {
         let draft = self
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("no draft {id}"))?;
-        let session = Session::create(&draft.db, &draft.cwd, title)?;
+        let session = Session::create_beside(&draft.db, &draft.cwd, title)?;
         self.drafts.retain(|d| d.id != id);
         Ok(session)
     }

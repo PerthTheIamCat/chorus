@@ -656,6 +656,15 @@ cache ใน `RepoMapCache` (หน่วยความจำ ไม่ลง�
 - prune checkpoint กัน base ของ**ทุก** session ที่เปิดอยู่ (`OPEN_BASES` ใน chorus-ffi) · ล้าง session ว่างข้ามตัวที่มีเทิร์นรันหรือรอคิว (`turns::sessions_in`)
 - `ThreadView` ต้องมี `.id` ต่อ session ไม่งั้นได้ตำแหน่งเลื่อนของ session ก่อนหน้า
 
+### 7.36 สำเนาแยกของ session — `chorus-core/src/session_copy.rs` (29 ธ.ค. 2026 · ขั้นที่ 3 · ลองในแอปกับ Codex+Claude จริงแล้ว: ทำพร้อมกัน ชน ให้ agent แก้ รวม ลบ)
+
+- session ใหม่ที่เริ่มขณะโฟลเดอร์มีเทิร์นเขียนอยู่ ได้ git worktree จากงานปัจจุบันรวมที่ยังไม่ commit (`Session::create_beside`) · session เดิมหรือโปรเจกต์ที่ไม่ใช่ git = รอคิว
+- `session.cwd` = สำเนา แต่ ledger/ความจำ/skill/trust เป็นของโปรเจกต์: ใช้ `project_dir()` กับของโปรเจกต์ `cwd()` กับไฟล์ที่ agent แก้ · ฝั่ง Swift คือ `rt.folder` กับ `rt.workdir` — เลือกผิดตัวแล้วดู diff/terminal/ไฟล์ผิดที่โดยไม่มี error
+- รวม = `git merge-tree` แล้ว `git apply` ลงโฟลเดอร์โปรเจกต์ ไม่ commit และไม่แตะอะไรถ้าชน · ไฟล์ใหม่ที่ดูเป็น secret ไม่ถูกรวม (`left_out`) แต่นับเป็นงานที่จะหายตอนลบ
+- `delete_session` ปฏิเสธถ้าสำเนามีงานค้าง เว้นแต่ `force` — หน้าจอต้องบอกชื่อไฟล์ก่อนส่ง force · session ที่ fork ใช้สำเนาร่วมกัน ลบสำเนาเมื่อตัวสุดท้ายไป
+- สำเนาไม่มี `node_modules`/ผล build/`.env` (เพิ่มได้ใน `.worktreeinclude`) · ที่เก็บเปลี่ยนด้วย `CHORUS_WORKTREES_DIR` (`$HOME` ไม่ตาม `CFFIXED_USER_HOME` — ตั้งเองตอนลองแอปแบบแยก)
+- `computer`/`app`: `DESK` ถูกปล่อยระหว่างรอคนตอบ session อื่นจึงทำต่อได้ · action ใน session เดียวกันยังเรียงตามลำดับ และถามคนทีละคำถาม
+
 ### 7.2c ตัวตรวจ context ต้องอ่านอย่างเดียว (21 ต.ค. 2026 → 18 พ.ย. 2026)
 `Session::assemble_report` / `inspector::inspect` ประกอบ context เหมือนเทิร์นจริงแต่ **ไม่นับ `hits` ของความจำ** (`memory::ranked_with` แยกจาก `relevant_with` ที่นับ) — ถ้านับ ทุกครั้งที่เปิดแผงจะเปลี่ยนอันดับความจำของเทิร์นถัดไป · ผล `ContextReport` มาจาก bookkeeping ของ assembler เอง ไม่มี model call · ตัวเลข cache hit มาจาก `usage` ใน reply ของ `session/prompt` (bridge ทั้งสอง `inputTokens` **ไม่รวม** cache) ไม่ใช่ `usage_update` · preview "ถ้าส่งให้ agent อื่น" ใช้ `brief_for` ตัวเดียวกับ `handoff()` จึงเพี้ยนจากของจริงไม่ได้ · ขนาดหน้าต่างของ agent ที่ยังไม่เคยรันไม่มีทางรู้ (ACP ไม่ให้ถามก่อนเปิด session) → ใช้ budget เดิมและบอกผู้ใช้ ห้ามเดาเลข
 

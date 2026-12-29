@@ -23,8 +23,8 @@
 use crate::agent_control::db_key;
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// What a turn may do with the computer.
@@ -590,26 +590,74 @@ pub trait Desktop {
     fn permitted(&self, action: &Action) -> Result<(), String>;
 }
 
-/// One mouse, one keyboard, one person answering: calls run one at a time.
-/// Agents send several in parallel (Codex: click, type, click, screenshot),
-/// each on its own connection. Holds when the screen was last acted on.
+/// One mouse and one keyboard: actions run one at a time. Holds when the
+/// screen was last acted on.
 static DESK: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// The turn at the desk; held for one call, the person's answer included.
-pub(crate) struct Desk(std::sync::MutexGuard<'static, Option<Instant>>);
+/// One person: they are asked one thing at a time.
+static ASKING: Mutex<()> = Mutex::new(());
 
-pub(crate) fn desk() -> Desk {
-    Desk(DESK.lock().unwrap_or_else(|p| p.into_inner()))
+/// Sessions with a call under way. An agent sends several in parallel (Codex:
+/// click, type, click, screenshot), each on its own connection, and they mean
+/// something only in order.
+static CALLING: Mutex<Option<HashSet<(String, i64)>>> = Mutex::new(None);
+static CALL_DONE: Condvar = Condvar::new();
+
+/// A session's call at the desk. It leaves the desk, but not its session's
+/// line, while the person decides: another session's work goes on meanwhile.
+pub(crate) struct Desk {
+    key: (String, i64),
+    held: Option<MutexGuard<'static, Option<Instant>>>,
+}
+
+pub(crate) fn desk(conn: &Connection, sess: i64) -> Desk {
+    let key = (db_key(conn), sess);
+    let mut calling = CALLING.lock().unwrap_or_else(|p| p.into_inner());
+    while !calling.get_or_insert_with(HashSet::new).insert(key.clone()) {
+        calling = CALL_DONE.wait(calling).unwrap_or_else(|p| p.into_inner());
+    }
+    drop(calling);
+    let mut d = Desk { key, held: None };
+    d.take();
+    d
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        let mut calling = CALLING.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(c) = calling.as_mut() {
+            c.remove(&self.key);
+        }
+        CALL_DONE.notify_all();
+    }
 }
 
 impl Desk {
+    fn take(&mut self) {
+        self.held = Some(DESK.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+
+    /// Put `what` to the person, away from the desk.
+    fn ask(&mut self, asker: &Asker, what: &str) -> bool {
+        self.held = None;
+        let yes = {
+            let _one = ASKING.lock().unwrap_or_else(|p| p.into_inner());
+            asker(what)
+        };
+        self.take();
+        yes
+    }
+
     pub(crate) fn acted(&mut self) {
-        *self.0 = Some(Instant::now());
+        if let Some(at) = self.held.as_mut() {
+            **at = Some(Instant::now());
+        }
     }
 
     /// Wait until what the last action changed has been drawn.
     pub(crate) fn settle(&self) {
-        if let Some(rest) = self.0.and_then(|at| SETTLE.checked_sub(at.elapsed())) {
+        let last = self.held.as_ref().and_then(|at| **at);
+        if let Some(rest) = last.and_then(|at| SETTLE.checked_sub(at.elapsed())) {
             std::thread::sleep(rest);
         }
     }
@@ -629,13 +677,13 @@ pub fn call(
 ) -> Result<Value, String> {
     let action = parse(args)?;
     // Before the gate: a call that waited past the end of its turn is refused.
-    let mut desk_turn = self::desk();
+    let mut desk_turn = self::desk(conn, sess);
     let acting = action.changes_state();
     if action == Action::Screenshot {
-        permit(conn, sess, false, Some(("screen", "ดูทั้งหน้าจอจนจบเทิร์นนี้ (เห็นทุกหน้าต่างที่เปิดอยู่)")))?;
+        permit(&mut desk_turn, conn, sess, false, Some(("screen", "ดูทั้งหน้าจอจนจบเทิร์นนี้ (เห็นทุกหน้าต่างที่เปิดอยู่)")))?;
     } else {
         let what = action.describe();
-        permit(conn, sess, acting, acting.then_some(("", what.as_str())))?;
+        permit(&mut desk_turn, conn, sess, acting, acting.then_some(("", what.as_str())))?;
     }
     desk.permitted(&action)?;
     if action == Action::Screenshot {
@@ -653,6 +701,7 @@ pub fn call(
 /// ends — or an empty key for "this once" — and the words they read.
 /// `acting` is false for what only looks.
 pub(crate) fn permit(
+    desk: &mut Desk,
     conn: &Connection,
     sess: i64,
     acting: bool,
@@ -700,7 +749,7 @@ pub(crate) fn permit(
             };
             // The gate is not locked here: the person may take minutes.
             let asker = asker.ok_or("no one to ask for permission in this turn")?;
-            if !asker(what) {
+            if !desk.ask(&asker, what) {
                 return Err("the user declined this action".into());
             }
             with_gate(conn, sess, |g| {
@@ -1497,6 +1546,41 @@ mod tests {
         // The next turn starts clean.
         begin_turn(&c, 141, Access::Act);
         assert!(!tainted(&c, 141));
+    }
+
+    #[test]
+    fn a_question_in_one_session_does_not_hold_up_another() {
+        let click = json!({"action":"left_click","coordinate":[1, 1]});
+        // One database name for all handles, as in the app.
+        let dir = tempfile::tempdir().unwrap();
+        let open = move || Connection::open(dir.path().join("s.db")).unwrap();
+        let c = open();
+        for (sess, access) in [(161, Access::Ask), (162, Access::Act)] {
+            set_enabled(&c, sess, true);
+            begin_turn(&c, sess, access);
+        }
+        let (asked, was_asked) = std::sync::mpsc::channel();
+        let (answer, answered) = std::sync::mpsc::channel::<bool>();
+        let answered = Mutex::new(answered);
+        set_asker(&c, 161, Some(Arc::new(move |_: &str| {
+            asked.send(()).unwrap();
+            answered.lock().unwrap().recv().unwrap()
+        })));
+        std::thread::scope(|t| {
+            let (one, two) = (open(), open());
+            let (click, again) = (&click, &click);
+            let first = t.spawn(move || call(&one, 161, click, &Fake::default()));
+            was_asked.recv().unwrap();
+            // The same session's next call keeps its place in line.
+            let second = t.spawn(move || call(&two, 161, again, &Fake::default()));
+            call(&c, 162, click, &Fake::default()).expect("another session goes on");
+            assert!(was_asked.recv_timeout(Duration::from_millis(100)).is_err(), "asked out of turn");
+            answer.send(true).unwrap();
+            first.join().unwrap().unwrap();
+            was_asked.recv().unwrap();
+            answer.send(false).unwrap();
+            assert!(second.join().unwrap().unwrap_err().contains("declined"));
+        });
     }
 
     #[test]

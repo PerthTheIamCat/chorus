@@ -266,3 +266,144 @@ fn stopping_an_unknown_store_creates_nothing() {
     let missing = Path::new("/nonexistent/chorus/store.db");
     assert!(chorus_cli::stop_session(missing, 1).is_err());
 }
+
+// ---- a session's own copy --------------------------------------------------
+
+/// Points the copies at a throw-away directory for as long as it lives. The
+/// tests in this file run one at a time (`serial`).
+struct Trees(#[allow(dead_code)] tempfile::TempDir);
+
+fn trees() -> Trees {
+    let d = tempfile::tempdir().unwrap();
+    std::env::set_var("CHORUS_WORKTREES_DIR", d.path());
+    Trees(d)
+}
+
+impl Drop for Trees {
+    fn drop(&mut self) {
+        std::env::remove_var("CHORUS_WORKTREES_DIR");
+    }
+}
+
+fn body_texts(db: &Path, sess: i64) -> Vec<String> {
+    let store = Store::open(db).unwrap();
+    let c = store.conn();
+    let h = chorus_core::ledger::history(c, sess, 100).unwrap();
+    h.iter().map(|e| chorus_core::ledger::body(c, e).unwrap()).collect()
+}
+
+#[test]
+fn a_second_session_works_at_once_in_its_own_copy_and_merges_back() {
+    let _g = serial();
+    let _t = trees();
+    let (dir, db) = project();
+    let top = dir.path().canonicalize().unwrap();
+    std::fs::write(top.join("a.txt"), "one\n").unwrap();
+    git_init(&top);
+    std::fs::write(top.join("draft.txt"), "not committed\n").unwrap();
+
+    let quiet = Session::create_beside(&db, &top, "nobody else here").unwrap();
+    assert_eq!((quiet.cwd(), quiet.copy_of()), (top.as_path(), None));
+    drop(quiet);
+
+    let seen = statuses();
+    let a = Session::create(&db, &top, "a").unwrap().with_bridge(bridge(&["--sleep-ms", "3000"]));
+    let (id_a, key) = (a.session_id(), a.store_key());
+    let ta = relay(a, "long work");
+    wait_until("a runs", || of(&seen, &key, id_a) == ["running"]);
+
+    let mut b = Session::create_beside(&db, &top, "b").unwrap().with_bridge(bridge(&["--rogue", "from-b.txt"]));
+    let id_b = b.session_id();
+    assert_eq!(b.copy_of(), Some(top.as_path()));
+    assert_eq!(std::fs::read_to_string(b.cwd().join("draft.txt")).unwrap(), "not committed\n");
+    // The project's own folders are not among the ones a copy may change.
+    b.set_project_folders(&[top.clone(), dir.path().to_path_buf()]);
+    assert!(b.project_folders().is_empty());
+
+    b.run_relay(&[AgentSpec::new("codex", "openai")], "quick work", Policy::AllowAll).unwrap();
+    assert!(!ta.is_finished(), "b did not wait for a");
+    assert_eq!(of(&seen, &key, id_b), ["running", "idle"], "and was never queued");
+    assert!(b.cwd().join("from-b.txt").exists() && !top.join("from-b.txt").exists());
+
+    let busy = b.merge_copy().unwrap_err().to_string();
+    assert!(busy.contains("กำลังแก้ไฟล์"), "{busy}");
+    ta.join().unwrap().unwrap();
+    chorus_cli::set_push_sink(None);
+
+    let err = chorus_cli::session::delete_session(&db, id_b, false).unwrap_err().to_string();
+    assert!(err.contains("from-b.txt"), "{err}");
+    let chorus_core::session_copy::Merge::Merged(files) = b.merge_copy().unwrap() else { panic!("merges") };
+    assert_eq!(files, ["from-b.txt"]);
+    assert!(top.join("from-b.txt").exists());
+    assert!(body_texts(&db, id_b).iter().any(|t| t.contains("รวมงานจากสำเนาเข้าโปรเจกต์แล้ว: from-b.txt")));
+
+    let rows = chorus_cli::session::list_sessions(&db).unwrap();
+    assert!(rows.iter().all(|r| r.copy == (r.id == id_b)));
+
+    // Merged: nothing is lost, so it goes without asking, copy and all.
+    let cwd = b.cwd().to_path_buf();
+    drop(b);
+    chorus_cli::session::delete_session(&db, id_b, false).unwrap();
+    assert!(!cwd.exists());
+}
+
+#[test]
+fn a_rewound_chat_keeps_the_copy_until_the_last_of_them_goes() {
+    let _g = serial();
+    let _t = trees();
+    let (dir, db) = project();
+    git_init(dir.path());
+    let copy = chorus_core::session_copy::create(dir.path(), &chorus_core::worktrees::default_worktrees_dir())
+        .unwrap()
+        .unwrap();
+    let mut s = Session::create(&db, &copy.cwd, "s").unwrap().with_bridge(bridge(&["--rogue", "work.txt"]));
+    s.run_relay(&[AgentSpec::new("codex", "openai")], "work", Policy::AllowAll).unwrap();
+    let id = s.session_id();
+    let seq = chorus_core::ledger::history(s.store().conn(), id, 100).unwrap()[0].seq;
+    let fork = s.rewind_before(seq, false, true).unwrap().session_id;
+    drop(s);
+
+    use chorus_cli::session::{delete_session, unmerged_files};
+    assert!(unmerged_files(&db, fork).unwrap().is_empty(), "the other session still has them");
+    delete_session(&db, fork, false).unwrap();
+    assert!(copy.cwd.exists());
+    assert_eq!(unmerged_files(&db, id).unwrap(), ["work.txt"]);
+    assert!(delete_session(&db, id, false).is_err());
+    delete_session(&db, id, true).unwrap();
+    assert!(!copy.root.exists());
+}
+
+#[test]
+fn a_session_whose_copy_is_gone_says_so_and_does_not_bring_it_back() {
+    let _g = serial();
+    let _t = trees();
+    let (dir, db) = project();
+    git_init(dir.path());
+    let copy = chorus_core::session_copy::create(dir.path(), &chorus_core::worktrees::default_worktrees_dir())
+        .unwrap()
+        .unwrap();
+    let id = Session::create(&db, &copy.cwd, "s").unwrap().session_id();
+    chorus_core::session_copy::remove(&copy.cwd).unwrap();
+    let mut s = Session::open(&db, id).unwrap().with_bridge(bridge(&[]));
+    let err = s.run_relay(&[AgentSpec::new("codex", "openai")], "x", Policy::AllowAll).err().unwrap();
+    assert!(format!("{err:#}").contains("ไม่เจอโฟลเดอร์"), "{err:#}");
+    assert!(!copy.cwd.exists());
+}
+
+#[test]
+fn without_git_a_second_session_waits_in_the_folder() {
+    let _g = serial();
+    let _t = trees();
+    let (dir, db) = project();
+    let seen = statuses();
+    let a = Session::create(&db, dir.path(), "a").unwrap().with_bridge(bridge(&["--sleep-ms", "1500"]));
+    let (id, key) = (a.session_id(), a.store_key());
+    let t = relay(a, "work");
+    wait_until("runs", || !of(&seen, &key, id).is_empty());
+    let mut b = Session::create_beside(&db, dir.path(), "b").unwrap().with_bridge(bridge(&[]));
+    assert_eq!(b.copy_of(), None);
+    b.run_relay(&[AgentSpec::new("codex", "openai")], "next", Policy::AllowAll).unwrap();
+    t.join().unwrap().unwrap();
+    chorus_cli::set_push_sink(None);
+    assert_eq!(of(&seen, &key, b.session_id())[..2], ["queued", "running"]);
+}

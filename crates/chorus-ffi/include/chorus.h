@@ -193,7 +193,20 @@ char *chorus_set_account_look(const char *agent, const char *name, const char *l
 
 /* Rename / delete a session by store path (no open engine needed). {"ok":true} */
 char *chorus_rename_session(const char *db_path, int64_t id, const char *title);
-char *chorus_delete_session(const char *db_path, int64_t id);
+/* force 0 = refuse while the session's own copy holds work that was never merged */
+char *chorus_delete_session(const char *db_path, int64_t id, int32_t force);
+/* What would be lost with it: {"ok":true,"files":["..."]} */
+char *chorus_unmerged_files(const char *db_path, int64_t id);
+
+/* A session started while its folder was busy works in its own copy of the project. */
+/* {"ok":true,"cwd":"...","project":"..."|null}; project = null when there is no copy */
+char *chorus_session_place(const ChorusEngine *e);
+/* Reads only, no handle. {"ok":true,"files":[...],"left_out":[...],"conflicts":[...]} */
+char *chorus_copy_status(const char *cwd);
+/* {"ok":true,"result":"merged"|"nothing"|"conflict","files":[...]} */
+char *chorus_copy_merge(ChorusEngine *e);
+/* Brings the project's side into the copy. {"ok":true,"files":[...],"prompt":"..."} */
+char *chorus_copy_take_conflicts(ChorusEngine *e);
 
 /* Re-ask an agent for its models and refresh the cache (slow: opens a session). {"ok":true,"count":N} */
 char *chorus_refresh_models(const char *agent_id, const char *cwd);

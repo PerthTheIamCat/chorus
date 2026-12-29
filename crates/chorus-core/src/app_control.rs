@@ -233,12 +233,12 @@ pub(crate) fn call_from(
 ) -> Result<Value, String> {
     let str_arg = |k: &str| args.get(k).and_then(Value::as_str);
     let action = str_arg("action").ok_or("action is required")?;
-    let mut desk = computer::desk();
+    let mut desk = computer::desk(conn, sess);
     // First: without it macOS shows no app at all, and "not running" would
     // send the agent looking for the wrong problem.
     apps.permitted()?;
     if action == "list_apps" {
-        computer::permit(conn, sess, false, None)?;
+        computer::permit(&mut desk, conn, sess, false, None)?;
         let lines: Vec<String> = apps
             .list()?
             .iter()
@@ -264,7 +264,7 @@ pub(crate) fn call_from(
         if apps.list()?.iter().any(|a| a.name.eq_ignore_ascii_case(want.trim())) {
             return Ok(text_of(format!("{want} is already running")));
         }
-        computer::permit(conn, sess, true, Some((&format!("open:{want}"), &format!("เปิดแอป {want}"))))?;
+        computer::permit(&mut desk, conn, sess, true, Some((&format!("open:{want}"), &format!("เปิดแอป {want}"))))?;
         apps.open(want.trim())?;
         desk.acted();
         return Ok(text_of(format!("opened {want} in the background; look at it next")));
@@ -289,7 +289,7 @@ pub(crate) fn call_from(
         app.bundle,
         if outside { "จนกว่าจะไม่ได้ใช้ 5 นาที" } else { "จนจบเทิร์นนี้" }
     );
-    computer::permit(conn, sess, !looking, Some((&grant, &ask)))?;
+    computer::permit(&mut desk, conn, sess, !looking, Some((&grant, &ask)))?;
 
     let Some(step) = step else {
         desk.settle();

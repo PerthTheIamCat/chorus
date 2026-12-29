@@ -172,7 +172,7 @@ extension ShellModel {
     func verifyAfterTurn(_ rt: SessionRuntime) {
         let trusted = rt.folder == workspace ? engine.projectTrusted : engine.isTrusted(ws: rt.folder)
         if !rt.folder.isEmpty && trusted {
-            rt.verifyWorkspace(ws: rt.folder)
+            rt.verifyWorkspace(ws: rt.workdir)
         }
     }
 

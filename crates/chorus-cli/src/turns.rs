@@ -211,6 +211,17 @@ pub fn sessions_in(store: &str) -> Vec<i64> {
     })
 }
 
+/// Whether a turn writes in `folder`, or waits to.
+pub fn folder_busy(folder: &Path) -> bool {
+    let folder = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
+    with(|s| {
+        s.running
+            .iter()
+            .chain(&s.waiting)
+            .any(|e| e.writes.iter().any(|w| overlaps(w, &folder)))
+    })
+}
+
 /// How many turns may run together; 0 = no limit.
 pub fn set_limit(n: usize) {
     with(|s| s.limit = n);
@@ -300,10 +311,10 @@ impl Watch {
     }
 }
 
-/// Hold `folder` for a change made outside any turn (rewind, restore, reject
-/// a hunk). Fails at once when a turn is writing there: the person is looking
+/// Hold `folders` for a change made outside any turn (rewind, restore, reject
+/// a hunk, bring a copy's work back). Fails at once when a turn is writing there: the person is looking
 /// at the button, and rolling files back under an agent would lose its work.
-pub fn hold(store: &str, sess: i64, folder: &Path) -> anyhow::Result<Lease> {
+pub fn hold(store: &str, sess: i64, folders: &[&Path]) -> anyhow::Result<Lease> {
     if scope::current().is_some() {
         return Ok(Lease { tag: None, _scope: None });
     }
@@ -311,7 +322,7 @@ pub fn hold(store: &str, sess: i64, folder: &Path) -> anyhow::Result<Lease> {
     let entry = Entry {
         tag,
         key: (store.to_string(), sess),
-        writes: canonical(&[folder.to_path_buf()]),
+        writes: canonical(&folders.iter().map(|f| f.to_path_buf()).collect::<Vec<_>>()),
         nested: Vec::new(),
     };
     with(|s| {

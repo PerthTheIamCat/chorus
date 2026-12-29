@@ -73,6 +73,18 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     /// Ledger this session lives in; "" for the empty screen.
     let db: String
     let folder: String
+    /// This session's own copy of `folder`, when it has one: started while
+    /// another session was at work there (Rust decides).
+    @Published private(set) var copyPath: String?
+    /// Where the agent's files are: the copy, or the project folder itself.
+    var workdir: String { copyPath ?? folder }
+    /// What the copy has that the project does not. Refreshed after each turn.
+    @Published private(set) var copyStatus: CopyStatus?
+    /// Files both sides changed, from the last try to merge.
+    @Published private(set) var copyConflict: [String] = []
+    @Published private(set) var merging = false
+    /// What the last merge did. Shown while the copy has nothing new.
+    @Published var mergeNote: String?
     /// What the person has typed and queued here.
     let composer: Composer
     /// Set once the session has an id.
@@ -980,6 +992,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
 
     func refresh() {
         guard let h = handle else { return }
+        refreshCopy()
         // The thread comes from the delta pull on the read-only handle; only
         // without one (no file-backed store) does it fall back to a full read.
         if reader != nil { pullDelta() }
@@ -1609,6 +1622,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
             let attachmentsJSON = h.map { Self.string(from: chorus_list_attachments($0)) } ?? ""
             let usageJSON = h.map { Self.string(from: chorus_session_usage($0)) } ?? ""
             let r = h.flatMap { chorus_reader_open($0) }.map(Handle.init)
+            let place = h.flatMap { Self.decode(Place.self, Self.string(from: chorus_session_place($0))) }
             let opened = h.map(Handle.init)
             DispatchQueue.main.async {
                 self.opening = false
@@ -1630,6 +1644,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
                 }
                 self.handle = opened
                 self.reader = r
+                self.copyPath = place?.project == nil ? nil : place?.cwd
                 self.draft = nil
                 self.sessionID = chorus_engine_session_id(opened.raw)
                 self.key = StoreSession(db: self.db, id: self.sessionID)
@@ -1705,13 +1720,85 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     }
 
     /// Delete this session's rows after the handle is gone.
-    func closeThenDelete(done: @escaping (String?) -> Void) {
+    func closeThenDelete(force: Bool = false, done: @escaping (String?) -> Void) {
         let db = db, id = sessionID
         close()
         queue.async {
-            let json = db.withCString { Self.string(from: chorus_delete_session($0, id)) }
+            let json = db.withCString { Self.string(from: chorus_delete_session($0, id, force ? 1 : 0)) }
             let r = Self.decode(SimpleResult.self, json)
             DispatchQueue.main.async { done(r?.ok == true ? nil : r?.error ?? "unknown") }
+        }
+    }
+
+    // MARK: its own copy of the project
+
+    private struct Place: Decodable { let cwd: String?; let project: String? }
+    struct CopyStatus: Decodable, Equatable {
+        let files: [String]
+        /// New files that look like secrets; never merged.
+        let left_out: [String]
+        /// Files still holding conflict markers.
+        let conflicts: [String]
+    }
+    private struct CopyResult: Decodable { let ok: Bool; let result: String?; let files: [String]?; let prompt: String?; let error: String? }
+
+    /// Off the engine queue: it only reads files, and git may take a moment.
+    private func refreshCopy() {
+        guard let copy = copyPath, !busy else { return }
+        ioQueue.async { [weak self] in
+            let s = Self.decode(CopyStatus.self, copy.withCString { Self.string(from: chorus_copy_status($0)) })
+            DispatchQueue.main.async {
+                guard let self, self.copyStatus != s else { return }
+                self.copyStatus = s
+            }
+        }
+    }
+
+    /// Bring the copy's work into the project (uncommitted). A conflict leaves
+    /// the project alone and lists the files.
+    func mergeCopy() {
+        guard let h = handle, copyPath != nil, !merging, !busy else { return }
+        merging = true
+        mergeNote = nil
+        queue.async { [weak self] in
+            let r = Self.decode(CopyResult.self, Self.string(from: chorus_copy_merge(h.raw)))
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.merging = false
+                self.copyConflict = r?.result == "conflict" ? r?.files ?? [] : []
+                switch r?.result {
+                case "merged": self.mergeNote = "รวมเข้าโปรเจกต์แล้ว \(r?.files?.count ?? 0) ไฟล์ ยังไม่ได้ commit"
+                case "nothing": self.mergeNote = "ไม่มีอะไรต้องรวม"
+                case "conflict": break
+                default: self.lastError = "รวมไม่ได้: \(r?.error ?? "unknown")"
+                }
+                self.refresh()
+            }
+        }
+    }
+
+    /// Bring the project's side of the conflict into the copy. `then` gets the
+    /// message that asks the agent to settle it (Rust writes it).
+    func takeConflicts(then: @escaping (String) -> Void) {
+        guard let h = handle, !merging, !busy else { return }
+        merging = true
+        queue.async { [weak self] in
+            let r = Self.decode(CopyResult.self, Self.string(from: chorus_copy_take_conflicts(h.raw)))
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.merging = false
+                guard r?.ok == true else {
+                    self.lastError = "ดึงจุดที่ชนมาไว้ในสำเนาไม่ได้: \(r?.error ?? "unknown")"
+                    return
+                }
+                self.copyConflict = []
+                if r?.files?.isEmpty == false, let prompt = r?.prompt {
+                    then(prompt)
+                } else {
+                    // Settled meanwhile: nothing for an agent to do.
+                    self.mergeCopy()
+                }
+            }
         }
     }
 

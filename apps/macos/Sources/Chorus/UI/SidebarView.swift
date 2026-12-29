@@ -191,8 +191,9 @@ struct SidebarView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(shell.title(of: r.session)).lineLimit(1)
                         .foregroundStyle(selected ? Palette.text : Palette.text2)
-                    if showsFolder || status.isAttention {
+                    if showsFolder || status.isAttention || r.session.copy == true {
                         Text([status.isAttention ? status.text : nil,
+                              r.session.copy == true ? "สำเนาแยก" : nil,
                               showsFolder ? (r.folder as NSString).lastPathComponent : nil]
                             .compactMap { $0 }.joined(separator: " · "))
                             .font(Typo.tiny).foregroundStyle(status.isAttention ? status.color : Palette.text3)
@@ -212,10 +213,10 @@ struct SidebarView: View {
                 engine.renameSessionWithAI(db: shell.dbPath(for: r.folder), id: r.session.id, sampleText: shell.title(of: r.session))
             }
             Button("เปิดโฟลเดอร์ใน Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: r.folder)])
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: r.session.copy == true ? r.session.cwd : r.folder)])
             }
             Divider()
-            Button("ลบ session…", role: .destructive) { shell.pendingDelete = .init(session: r.session, folder: r.folder) }
+            Button("ลบ session…", role: .destructive) { shell.askToDelete(r.session, in: r.folder) }
         }
     }
 

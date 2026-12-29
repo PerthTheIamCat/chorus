@@ -90,7 +90,29 @@ final class ShellModel: ObservableObject {
     struct PendingDelete: Identifiable {
         let session: Engine.SessionSummary
         let folder: String
+        /// What happens to files, in words.
+        let loss: String
         var id: String { "\(folder)#\(session.id)" }
+    }
+
+    /// Ask before deleting, saying which work would go with the session.
+    func askToDelete(_ s: Engine.SessionSummary, in folder: String) {
+        guard s.copy == true else {
+            pendingDelete = .init(session: s, folder: folder, loss: "ไฟล์ในโฟลเดอร์ไม่ถูกแตะ")
+            return
+        }
+        Task {
+            let files = await engine.unmergedFiles(db: dbPath(for: folder), id: s.id)
+            pendingDelete = .init(session: s, folder: folder, loss: Self.copyLoss(files))
+        }
+    }
+
+    static func copyLoss(_ files: [String]?) -> String {
+        guard let files else { return "ตรวจสำเนาแยกไม่ได้ งานที่ยังไม่ได้รวมเข้าโปรเจกต์จะหายไปด้วย" }
+        guard !files.isEmpty else { return "ไฟล์ในโปรเจกต์ไม่ถูกแตะ" }
+        let shown = files.prefix(5).joined(separator: ", ")
+        let more = files.count > 5 ? " และอีก \(files.count - 5) ไฟล์" : ""
+        return "งานในสำเนาแยกที่ยังไม่ได้รวมเข้าโปรเจกต์จะหายด้วย \(files.count) ไฟล์: \(shown)\(more)"
     }
     @Published var showSettings = false
     @Published var showShip = false
@@ -588,6 +610,14 @@ final class ShellModel: ObservableObject {
             rt.sendPlan(prompt, agents: names.joined(separator: ","), attachments: attachments)
         } else {
             rt.sendAuto(prompt, agents: names.joined(separator: ","), attachments: attachments)
+        }
+    }
+
+    /// Settle a conflicting merge inside the session's copy, by its own agent.
+    func settleConflicts() {
+        let rt = engine.current
+        rt.takeConflicts { [weak self] prompt in
+            self?.dispatch(rt.composer.model, prompt, in: rt)
         }
     }
 

@@ -631,16 +631,16 @@ unsafe fn empty_sessions_call(db_path: *const c_char, keep: i64, delete: bool) -
     if !Path::new(db).exists() {
         return out(serde_json::json!({ "ok": true, "ids": [] }).to_string());
     }
-    let r = catch_unwind(AssertUnwindSafe(|| -> chorus_core::Result<Vec<i64>> {
-        let store = chorus_core::store::Store::open(Path::new(db))?;
+    let r = catch_unwind(AssertUnwindSafe(|| -> Result<Vec<i64>, String> {
+        let store = chorus_core::store::Store::open(Path::new(db)).map_err(|e| e.to_string())?;
         // A new session writes its first message only once its turn may start.
         let mut keep_ids = chorus_cli::turns::sessions_in(&chorus_core::agent_control::db_key(store.conn()));
         keep_ids.push(keep);
         let keep = keep_ids;
         Ok(if delete {
-            chorus_core::session_cleanup::delete_empty_sessions(store.conn(), &keep)?
+            chorus_cli::session::delete_empty_sessions(Path::new(db), &keep).map_err(|e| format!("{e:#}"))?
         } else {
-            chorus_core::session_cleanup::empty_sessions(store.conn(), &keep)?
+            chorus_core::session_cleanup::empty_sessions(store.conn(), &keep).map_err(|e| e.to_string())?
         })
     }));
     match r {
@@ -2991,6 +2991,7 @@ struct SessionSummaryJson {
     goal: String,
     forked_from: Option<i64>,
     cost_usd: Option<f64>,
+    copy: bool,
 }
 
 /// Every session in `db_path`, newest activity first — the shell's session
@@ -3024,6 +3025,7 @@ pub unsafe extern "C" fn chorus_list_sessions(db_path: *const c_char) -> *mut c_
                     goal: s.goal,
                     forked_from: s.forked_from,
                     cost_usd: s.cost_usd,
+                    copy: s.copy,
                 })
                 .collect();
             out(serde_json::json!({ "ok": true, "sessions": sessions }).to_string())
@@ -3407,22 +3409,118 @@ pub unsafe extern "C" fn chorus_rename_session(
     }
 }
 
-/// Delete a session and its events. Refused if another session forked from
-/// it. Close the session first if it is open. JSON: {"ok":true}
+/// Delete a session and its events, and the copy of the project it worked in.
+/// Refused if another session forked from it, or — unless `force` — while the
+/// copy holds work the project does not have (`chorus_unmerged_files`). Close
+/// the session first if it is open. JSON: {"ok":true}
 ///
 /// # Safety
 /// `db_path` must be a valid NUL-terminated UTF-8 string.
 #[no_mangle]
-pub unsafe extern "C" fn chorus_delete_session(db_path: *const c_char, id: i64) -> *mut c_char {
+pub unsafe extern "C" fn chorus_delete_session(db_path: *const c_char, id: i64, force: i32) -> *mut c_char {
     let Some(db) = borrow(db_path) else {
         return err("db_path must be valid UTF-8");
     };
     match catch_unwind(AssertUnwindSafe(|| {
-        chorus_cli::session::delete_session(&PathBuf::from(db), id)
+        chorus_cli::session::delete_session(&PathBuf::from(db), id, force != 0)
     })) {
         Ok(Ok(())) => out(serde_json::json!({ "ok": true }).to_string()),
         Ok(Err(e)) => err(format!("{e:#}")),
         Err(_) => err("panic in delete_session"),
+    }
+}
+
+/// Files that would be lost with session `id`: work in its own copy of the
+/// project that was never merged. JSON: {"ok":true,"files":["..."]}
+///
+/// # Safety
+/// `db_path` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_unmerged_files(db_path: *const c_char, id: i64) -> *mut c_char {
+    let Some(db) = borrow(db_path) else {
+        return err("db_path must be valid UTF-8");
+    };
+    let r = catch_unwind(AssertUnwindSafe(|| chorus_cli::session::unmerged_files(Path::new(db), id)));
+    match r {
+        Ok(Ok(files)) => out(serde_json::json!({ "ok": true, "files": files }).to_string()),
+        Ok(Err(e)) => err(format!("{e:#}")),
+        Err(_) => err("panic in unmerged_files"),
+    }
+}
+
+/// Where this session works. `project` is the project folder when the session
+/// has its own copy of it, else null.
+/// JSON: {"ok":true,"cwd":"...","project":"..."|null}
+///
+/// # Safety
+/// `e` must be a live handle from `chorus_engine_open`/`_reopen`.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_session_place(e: *const ChorusEngine) -> *mut c_char {
+    let Some(e) = e.as_ref() else { return err("null engine") };
+    let s = &e.session;
+    out(serde_json::json!({ "ok": true, "cwd": s.cwd(), "project": s.copy_of() }).to_string())
+}
+
+/// What the copy at `cwd` has that its project does not. Takes no handle:
+/// it only reads, so it may run beside a turn.
+/// JSON: {"ok":true,"files":[...],"left_out":[...],"conflicts":[...]}
+///
+/// # Safety
+/// `cwd` must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_copy_status(cwd: *const c_char) -> *mut c_char {
+    let Some(cwd) = borrow(cwd) else {
+        return err("cwd must be valid UTF-8");
+    };
+    match catch_unwind(AssertUnwindSafe(|| chorus_core::session_copy::status(Path::new(cwd)))) {
+        Ok(Ok(s)) => out(serde_json::json!({
+            "ok": true, "files": s.files, "left_out": s.left_out, "conflicts": s.conflicts,
+        })
+        .to_string()),
+        Ok(Err(e)) => err(format!("{e:#}")),
+        Err(_) => err("panic in copy_status"),
+    }
+}
+
+/// Bring the session's copy into its project as uncommitted edits. `conflict`
+/// means both sides changed `files` and the project was not touched.
+/// JSON: {"ok":true,"result":"merged"|"nothing"|"conflict","files":[...]}
+///
+/// # Safety
+/// `e` must be a live handle, used from one thread at a time.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_copy_merge(e: *mut ChorusEngine) -> *mut c_char {
+    use chorus_core::session_copy::Merge;
+    let Some(e) = e.as_mut() else { return err("null engine") };
+    match catch_unwind(AssertUnwindSafe(|| e.session.merge_copy())) {
+        Ok(Ok(m)) => {
+            let (result, files) = match m {
+                Merge::Nothing => ("nothing", Vec::new()),
+                Merge::Merged(f) => ("merged", f),
+                Merge::Conflict(f) => ("conflict", f),
+            };
+            out(serde_json::json!({ "ok": true, "result": result, "files": files }).to_string())
+        }
+        Ok(Err(e)) => err(format!("{e:#}")),
+        Err(_) => err("panic in copy_merge"),
+    }
+}
+
+/// Put the project's side of a conflict into the copy, for the agent to settle
+/// there. `prompt` is the message to send it. No files = nothing conflicts now.
+/// JSON: {"ok":true,"files":[...],"prompt":"..."}
+///
+/// # Safety
+/// `e` must be a live handle, used from one thread at a time.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_copy_take_conflicts(e: *mut ChorusEngine) -> *mut c_char {
+    let Some(e) = e.as_mut() else { return err("null engine") };
+    match catch_unwind(AssertUnwindSafe(|| e.session.take_conflicts())) {
+        Ok(Ok((files, prompt))) => {
+            out(serde_json::json!({ "ok": true, "files": files, "prompt": prompt }).to_string())
+        }
+        Ok(Err(e)) => err(format!("{e:#}")),
+        Err(_) => err("panic in copy_take_conflicts"),
     }
 }
 

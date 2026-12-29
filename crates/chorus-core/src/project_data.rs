@@ -44,9 +44,7 @@ pub fn data_dir(workspace: &Path) -> PathBuf {
         Ok(v) if v == "legacy" => return workspace.join(LEGACY_DIR),
         Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
         _ => {
-            let app = crate::worktrees::default_worktrees_dir()
-                .parent()
-                .map(Path::to_path_buf);
+            let app = crate::worktrees::app_support_dir();
             let in_worktrees = canonical(workspace)
                 .starts_with(canonical(&crate::worktrees::default_worktrees_dir()));
             match app {

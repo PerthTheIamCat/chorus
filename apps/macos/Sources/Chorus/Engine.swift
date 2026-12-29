@@ -334,11 +334,29 @@ final class Engine: ObservableObject, CoreJSON {
         }
     }
 
-    /// Delete a session for good, stopping it first if it is working.
-    func deleteSession(db: String, id: Int64) {
+    private struct FilesResult: Decodable { let ok: Bool; let files: [String]?; let error: String? }
+
+    /// Work that exists only in this session's own copy of the project. `nil`
+    /// when it could not be read.
+    func unmergedFiles(db: String, id: Int64) async -> [String]? {
+        await withCheckedContinuation { done in
+            ioQueue.async {
+                let r = Self.decode(FilesResult.self, db.withCString { Self.string(from: chorus_unmerged_files($0, id)) })
+                done.resume(returning: r?.ok == true ? r?.files ?? [] : nil)
+            }
+        }
+    }
+
+    /// Delete a session for good, stopping it first if it is working. Rust
+    /// refuses while its copy holds unmerged work, unless `force`.
+    func deleteSession(db: String, id: Int64, force: Bool = false) {
         let key = StoreSession(db: db, id: id)
         SpotlightIndexer.shared.deleteSession(id: id)
         parkedComposers[key] = nil
+        if let s = sessionsByDB[db]?.first(where: { $0.id == id }), s.copy == true {
+            // Shells opened in its copy lose their folder.
+            TerminalStore.shared.tabs(for: s.cwd).forEach(TerminalStore.shared.close)
+        }
         let done: (String?) -> Void = { [weak self] error in
             if let error { self?.lastError = "ลบไม่ได้: \(error)" }
             self?.loadSessions(db: db)
@@ -346,11 +364,11 @@ final class Engine: ObservableObject, CoreJSON {
         if let rt = runtime(key) {
             if rt.busy { rt.cancel() }
             leave(rt)
-            rt.closeThenDelete(done: done)
+            rt.closeThenDelete(force: force, done: done)
             return
         }
         ioQueue.async {
-            let json = db.withCString { Self.string(from: chorus_delete_session($0, id)) }
+            let json = db.withCString { Self.string(from: chorus_delete_session($0, id, force ? 1 : 0)) }
             let r = Self.decode(SimpleResult.self, json)
             DispatchQueue.main.async { done(r?.ok == true ? nil : r?.error ?? "unknown") }
         }
@@ -1158,6 +1176,8 @@ final class Engine: ObservableObject, CoreJSON {
         let goal: String
         let forked_from: Int64?
         let cost_usd: Double?
+        /// Works in its own copy of the project (`cwd` is that copy).
+        var copy: Bool? = nil
     }
 
     private struct AgentsResult: Codable { let ok: Bool?; let agents: [AgentInfo]? }

@@ -600,7 +600,7 @@ private struct RewindTab: View {
     private func rewind(_ c: Engine.CheckpointRecord) {
         let mode = chat && files ? "code_and_ledger" : (files ? "code_only" : "ledger_only")
         status = "กำลังย้อน…"
-        engine.current.rewindCheckpoint(db: shell.currentDB, ws: shell.workspace, sessionID: engine.sessionID,
+        engine.current.rewindCheckpoint(db: shell.currentDB, ws: engine.current.workdir, sessionID: engine.sessionID,
                                 targetSeq: c.seq, mode: mode) { ok, err in
             status = ok ? "ย้อนแล้ว" : "ย้อนไม่สำเร็จ: \(err ?? "เกิดข้อผิดพลาด")"
             if ok { picked = nil }

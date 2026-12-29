@@ -59,11 +59,12 @@ impl TrustStore {
     }
 
     /// Whether the user trusted `workspace`. Unknown, unreadable or missing = no.
+    /// A session's own copy of a project counts as that project.
     pub fn is_trusted(&self, workspace: &Path) -> bool {
-        match Self::key(workspace) {
-            Some(k) => self.load().contains(&k),
-            None => false,
-        }
+        let list = self.load();
+        let listed = |p: &Path| Self::key(p).is_some_and(|k| list.contains(&k));
+        !list.is_empty()
+            && (listed(workspace) || crate::session_copy::origin(workspace).is_some_and(|o| listed(&o)))
     }
 
     /// Record the user's decision for `workspace`.

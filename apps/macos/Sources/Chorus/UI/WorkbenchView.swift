@@ -35,7 +35,7 @@ struct WorkbenchView: View {
             } else {
                 switch shell.workbenchTab {
                 case .changes: DiffReview()
-                case .files: FileBrowser(workspace: shell.workspace)
+                case .files: FileBrowser(workspace: engine.current.workdir)
                 case .preview: PreviewPane()
                 }
             }
@@ -126,7 +126,7 @@ private struct DiffReview: View {
                     Text("\(list.count) ก้อน").font(Typo.caption).foregroundStyle(Palette.text3)
                     Spacer()
                     Button("เปิดใน Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: shell.workspace).appendingPathComponent(f)])
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: engine.current.workdir).appendingPathComponent(f)])
                     }
                     .buttonStyle(QuietButtonStyle(small: true))
                 }

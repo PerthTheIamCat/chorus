@@ -173,4 +173,23 @@ final class SessionRuntimeTests: XCTestCase {
         engine.loadSessions(db: b.db)
         try await wait("b's list") { self.engine.sessionsByDB[b.db]?.count == 1 }
     }
+
+    /// Deleting a session names the work that would go with its own copy, and
+    /// does not claim there is none when it could not look.
+    func testDeletingACopyNamesWhatIsLost() {
+        XCTAssertEqual(ShellModel.copyLoss([]), "ไฟล์ในโปรเจกต์ไม่ถูกแตะ")
+        XCTAssertTrue(ShellModel.copyLoss(nil).contains("ตรวจสำเนาแยกไม่ได้"))
+        let text = ShellModel.copyLoss((1...7).map { "f\($0).rs" })
+        XCTAssertTrue(text.contains("7 ไฟล์: f1.rs") && text.hasSuffix("และอีก 2 ไฟล์"), text)
+    }
+
+    /// A session in the project folder itself has no copy.
+    func testAnOrdinarySessionWorksInItsProject() async throws {
+        let p = try project("plain", sessions: 1)
+        let rt = try await open(p, 1)
+        XCTAssertNil(rt.copyPath)
+        XCTAssertEqual(rt.workdir, p.folder)
+        let unmerged = await engine.unmergedFiles(db: p.db, id: 1)
+        XCTAssertEqual(unmerged, [])
+    }
 }

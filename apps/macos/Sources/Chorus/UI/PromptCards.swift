@@ -16,7 +16,7 @@ struct PromptStack: View {
             if let v = engine.pendingVariants { VariantsCard(offer: v) }
             if let agents = engine.pendingPlanAgents, !engine.busy { PlanCard(agents: agents) }
             if !engine.busy, engine.pendingAsk == nil, engine.pendingQuestion == nil,
-               !engine.diffFiles.isEmpty {
+               engine.copyPath != nil || !engine.diffFiles.isEmpty {
                 ChangesBar()
             }
         }
@@ -31,25 +31,79 @@ private struct ChangesBar: View {
     @EnvironmentObject private var shell: ShellModel
 
     var body: some View {
+        if engine.copyPath != nil { copy } else { project }
+    }
+
+    /// A session in its own copy: what is left to bring into the project.
+    @ViewBuilder
+    private var copy: some View {
+        let s = engine.copyStatus
+        let files = s?.files ?? []
+        let marked = s?.conflicts ?? []
+        let clash = marked.isEmpty ? engine.copyConflict : marked
+        bar(symbol: clash.isEmpty ? "square.on.square" : "exclamationmark.triangle",
+            tone: clash.isEmpty ? Palette.text2 : Palette.warn,
+            title: !clash.isEmpty ? "แก้ชนกับโปรเจกต์ \(clash.count) ไฟล์"
+                : files.isEmpty ? "ทำงานในสำเนาแยก" : "สำเนาแยกมีงานที่ยังไม่ได้รวม \(files.count) ไฟล์",
+            detail: !clash.isEmpty ? names(clash)
+                : !files.isEmpty ? names(files)
+                : engine.mergeNote ?? "มีอีก session ทำงานในโปรเจกต์นี้ตอนเริ่ม ไฟล์จึงแยกกันจนกว่าจะรวม") {
+            if engine.merging { ProgressView().controlSize(.small) }
+            if !files.isEmpty { diffButton }
+            if !clash.isEmpty {
+                Button("ให้ agent แก้จุดที่ชน") { shell.settleConflicts() }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(engine.merging)
+            } else if !files.isEmpty {
+                Button("รวมเข้าโปรเจกต์") { engine.current.mergeCopy() }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(engine.merging)
+                    .help("ใส่งานจากสำเนาลงในโฟลเดอร์โปรเจกต์ โดยยังไม่ commit ถ้าชนกันโปรเจกต์จะไม่ถูกแตะ")
+            }
+        }
+        .help("สำเนาไม่มีไฟล์ที่ git ไม่เก็บ เช่น node_modules, ผล build และ .env (เพิ่มได้ใน .worktreeinclude)")
+        if let kept = s?.left_out, !kept.isEmpty {
+            Text("ไม่รวมให้เพราะอาจเป็นความลับ: \(names(kept)) — ถ้าต้องใช้ให้คัดลอกเอง")
+                .font(Typo.caption).foregroundStyle(Palette.text3)
+        }
+    }
+
+    private func names(_ files: [String]) -> String {
+        files.prefix(3).map { ($0 as NSString).lastPathComponent }.joined(separator: " · ")
+            + (files.count > 3 ? " +\(files.count - 3)" : "")
+    }
+
+    @ViewBuilder
+    private var project: some View {
         let files = engine.diffFiles
-        let shown = files.prefix(3).map { ($0 as NSString).lastPathComponent }.joined(separator: " · ")
-        let more = files.count > 3 ? " +\(files.count - 3)" : ""
-        HStack(spacing: 10) {
-            Image(systemName: "doc.badge.ellipsis").foregroundStyle(Palette.text2)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("เซสชันนี้แก้ \(files.count) ไฟล์").font(Typo.small)
-                Text(shown + more).font(Typo.caption).foregroundStyle(Palette.text3).lineLimit(1)
-            }
-            Spacer()
-            Button("ดู diff") {
-                shell.workbenchTab = .changes
-                shell.stage = .workbench
-            }
-            .buttonStyle(SecondaryButtonStyle())
+        bar(symbol: "doc.badge.ellipsis", tone: Palette.text2,
+            title: "เซสชันนี้แก้ \(files.count) ไฟล์", detail: names(files)) {
+            diffButton
             Button { shell.showShip = true } label: {
                 HStack(spacing: 6) { Image(systemName: "arrow.triangle.branch"); Text("Commit & PR") }
             }
             .buttonStyle(PrimaryButtonStyle())
+        }
+    }
+
+    private var diffButton: some View {
+        Button("ดู diff") {
+            shell.workbenchTab = .changes
+            shell.stage = .workbench
+        }
+        .buttonStyle(SecondaryButtonStyle())
+    }
+
+    private func bar(symbol: String, tone: Color, title: String, detail: String,
+                     @ViewBuilder buttons: () -> some View) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol).foregroundStyle(tone)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(Typo.small)
+                Text(detail).font(Typo.caption).foregroundStyle(Palette.text3).lineLimit(1)
+            }
+            Spacer()
+            buttons()
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))

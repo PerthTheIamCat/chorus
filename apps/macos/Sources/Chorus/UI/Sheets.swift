@@ -705,7 +705,7 @@ struct ShipSheet: View {
         VStack(spacing: 0) {
             SheetHeader(title: "Commit & PR", subtitle: "เฉพาะก้อนที่คุณเก็บ · push ทำนอก sandbox ด้วยสิทธิ์ของคุณ") { dismiss() }
             Hairline()
-            GitShipSheet(workspace: shell.workspace, sessionFiles: engine.diffFiles,
+            GitShipSheet(workspace: engine.current.workdir, sessionFiles: engine.diffFiles,
                          goal: TaskSection.parse(engine.taskState).first?.items.first ?? "") { dismiss() }
         }
         .frame(width: 640)
