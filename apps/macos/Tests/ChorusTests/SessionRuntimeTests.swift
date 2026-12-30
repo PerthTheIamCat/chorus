@@ -133,6 +133,41 @@ final class SessionRuntimeTests: XCTestCase {
         try await wait("badge gone") { self.engine.attention[key] == nil }
     }
 
+    /// A phone uses a session without changing what is on screen, and its
+    /// answer counts only for the question it was shown.
+    func testAPhoneWorksBehindTheWindow() async throws {
+        let p = try project("a", sessions: 2)
+        let shown = try await open(p, 2)
+        var used: [SessionRuntime?] = []
+        engine.withSession(db: p.db, sessionID: 1, folder: p.folder) { used.append($0) }
+        engine.withSession(db: p.db, sessionID: 1, folder: p.folder) { used.append($0) }
+        try await wait("opened") { used.count == 2 }
+        let behind = try XCTUnwrap(used[0])
+        XCTAssertTrue(used[1] === behind, "opened once")
+        XCTAssertTrue(engine.current === shown)
+        XCTAssertFalse(engine.switching)
+
+        let answered = expectation(description: "answered")
+        DispatchQueue.global().async {
+            XCTAssertEqual(behind.askQuestionBlocking(#"{"question":"สีไหน","options":["แดง"],"ask_id":"q7"}"#), "แดง")
+            answered.fulfill()
+        }
+        try await wait("card") { behind.pendingQuestion != nil }
+        XCTAssertFalse(behind.answerFromPhone("q6", "เขียว"))
+        XCTAssertTrue(behind.answerFromPhone("q7", "แดง"))
+        XCTAssertFalse(behind.answerFromPhone("q7", "แดง"))
+        await fulfillment(of: [answered], timeout: 5)
+    }
+
+    /// After Stop the last line is Chorus's; who answers here is still Codex.
+    func testChorusItselfIsNotTheAgentThatAnswered() async throws {
+        let rt = try await open(try project("a", sessions: 1), 1)
+        rt.events = [("user", "ทำ"), ("codex", "กำลังทำ"), ("chorus", "คุณหยุดเทิร์นนี้")].enumerated().map {
+            LedgerEvent(seq: Int64($0), kind: "msg", actor: $1.0, body: $1.1, model_id: nil)
+        }
+        XCTAssertEqual(rt.lastAnsweringAgent, "codex")
+    }
+
     /// Stop ends a turn that waits for a permission answer, also when the
     /// question arrives just after the press; the next turn is asked again.
     func testStopClosesAPermissionQuestion() async throws {

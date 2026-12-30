@@ -350,12 +350,32 @@ pub fn call(conn: &Connection, sess: i64, agent: &str, args: &Value) -> Result<V
         .ok_or("no one is available to choose right now; pick one yourself and say why")?;
     let mut offer = parse(args, &reg.roots)?;
     offer.agent = agent.to_string();
-    let text = match (reg.asker)(&offer) {
-        Some(choice) => render_choice(&offer, &choice),
+    let choice = (reg.asker)(&offer);
+    let text = match &choice {
+        Some(choice) => render_choice(&offer, choice),
         None => "The user closed the choice without picking. Do not offer again; pick the \
                  recommended one (or your best) and say what you assumed."
             .to_string(),
     };
+    let chosen = choice.as_ref().and_then(|c| c.chosen).filter(|&i| i < offer.variants.len());
+    crate::journal::note_asked(
+        conn,
+        sess,
+        &crate::journal::Asked {
+            kind: "variants",
+            agent,
+            title: &offer.title,
+            options: offer.variants.iter().map(|v| v.label.clone()).collect(),
+            chosen,
+            answer: match (chosen, &choice) {
+                (Some(i), _) => &offer.variants[i].label,
+                (None, Some(_)) => "none",
+                (None, None) => "",
+            },
+            sent: &text,
+            ..Default::default()
+        },
+    );
     Ok(json!({ "content": [{ "type": "text", "text": text }] }))
 }
 

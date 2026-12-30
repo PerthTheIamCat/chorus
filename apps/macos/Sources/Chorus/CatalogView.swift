@@ -137,12 +137,6 @@ struct CatalogView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("เครื่องมือเสริม").font(.title2.bold())
-                Text("ติดตั้งครั้งเดียว เปิดใช้แยกตามโปรเจกต์ · ลบได้ในคลิกเดียว")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-
             if let backgroundStatus {
                 HStack(spacing: 9) {
                     ProgressView().controlSize(.small)
@@ -160,7 +154,7 @@ struct CatalogView: View {
             }
 
             SettingsGroup(title: "การอัปเดต") {
-                SettingsRow(title: "อัปเดตผ่าน Homebrew อัตโนมัติ",
+                SettingsRow(title: "อัปเดตเครื่องมืออัตโนมัติ",
                             detail: "เฉพาะเวอร์ชันที่ Chorus ตรวจแล้ว") {
                     Toggle("", isOn: Binding(
                         get: { automaticUpdates },
@@ -172,9 +166,11 @@ struct CatalogView: View {
                 }
             }
 
-            TextField("ค้นหาเครื่องมือ…", text: $query)
-                .textFieldStyle(.roundedBorder)
-                .accessibilityLabel("ค้นหาเครื่องมือ")
+            if entries.count > 5 {
+                TextField("ค้นหาเครื่องมือ", text: $query, prompt: Text("ค้นหาเครื่องมือ"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+            }
 
             if filteredEntries.isEmpty {
                 ContentUnavailableView.search(text: query)

@@ -1,9 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Every key Settings owns, with the default decided for it. Several back
-/// features that have not shipped yet (orchestra caps, route preset, trusted
-/// projects, THB rate): they are stored now so those features can read them.
+/// Every key Settings owns. Each one is read somewhere outside Settings: a
+/// switch that changes nothing does not belong here.
 enum SettingsKey {
     // การส่งงาน
     static let defaultMode = "chorus.defaultMode"                 // "manual" | "auto" | "orchestra"
@@ -15,14 +14,7 @@ enum SettingsKey {
     static let orchestraConcurrency = "chorus.orchestrationLimit"
     static let orchestraMaxChildren = "chorus.orchestraMaxChildren"
     static let orchestraMaxMinutes = "chorus.orchestraMaxMinutes"
-    static let orchestraAskBeforePlan = "chorus.orchestraAskBeforePlan"
-    static let orchestraAutoMerge = "chorus.orchestraAutoMerge"
-    static let orchestraCopyEnv = "chorus.orchestraCopyEnv"
-    // สิทธิ์และความปลอดภัย
-    static let trustedProjects = "chorus.trustedProjects"         // newline-separated paths
-    static let dictationOnDevice = "chorus.dictationOnDevice"
     // ข้อมูล
-    static let showChorusFiles = "chorus.showChorusWrittenFiles"
     static let thbRate = "chorus.thbRate"                         // "" = not set; baht per 1 USD
 }
 
@@ -40,31 +32,46 @@ struct SettingsGroup<Content: View>: View {
         } header: {
             Text(title)
         } footer: {
-            if let footer { Text(footer) }
+            if let footer {
+                Text(footer).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 }
 
-/// One row: a label, an optional one-line status under it, the control on the
-/// right, and the long explanation as the hover help.
+/// One row: a label, an optional short line under it, the control on the
+/// right, and the long explanation behind an "i" people can see and press.
 struct SettingsRow<Trailing: View>: View {
     let title: String
     var detail: String?
     var info: String?
     @ViewBuilder var trailing: () -> Trailing
+    @State private var explaining = false
 
     var body: some View {
         LabeledContent {
             trailing()
         } label: {
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
+                HStack(spacing: 5) {
+                    Text(title)
+                    if let info {
+                        Button { explaining = true } label: {
+                            Image(systemName: "info.circle").font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("อธิบาย \(title)")
+                        .popover(isPresented: $explaining, arrowEdge: .bottom) {
+                            Text(info).font(.callout).fixedSize(horizontal: false, vertical: true)
+                                .frame(width: 300, alignment: .leading).padding(14)
+                        }
+                    }
+                }
                 if let detail {
                     Text(detail).font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
-        .help(info ?? "")
     }
 }
 
@@ -105,15 +112,14 @@ func resetText(_ unix: Int64?) -> String {
 
 struct GeneralSettings: View {
     @EnvironmentObject private var engine: Engine
-    @AppStorage("chorus.thinkingOpen") private var thinkingOpen = false
     /// 0 = what suits this Mac (Rust decides).
     @AppStorage(Engine.turnLimitKey) private var turnLimit = 0
     @State private var limits: Engine.TurnLimit?
 
     var body: some View {
-        SettingsGroup(title: "การทำงาน") {
-            SettingsRow(title: "session ที่ทำงานพร้อมกัน",
-                        info: "เกินจำนวนนี้จะรอคิวแล้วเริ่มเอง · session ในโฟลเดอร์เดียวกันผลัดกันแก้ไฟล์ทีละตัวเสมอ") {
+        DisplaySettingsView()
+        SettingsGroup(title: "การทำงานพร้อมกัน") {
+            SettingsRow(title: "session ที่ทำงานพร้อมกัน", detail: "เกินจำนวนนี้จะรอคิวแล้วเริ่มเอง") {
                 Picker("session ที่ทำงานพร้อมกัน", selection: $turnLimit) {
                     Text("ตามเครื่องนี้ (\(limits?.default ?? 0))").tag(0)
                     ForEach(1...10, id: \.self) { Text("\($0)").tag($0) }
@@ -123,12 +129,6 @@ struct GeneralSettings: View {
         }
         .onAppear { limits = engine.setTurnLimit(turnLimit) }
         .onChange(of: turnLimit) { _, n in limits = engine.setTurnLimit(n) }
-        SettingsGroup(title: "แชท") {
-            SettingsRow(title: "เปิดกล่องความคิดไว้",
-                        info: "แสดงสิ่งที่ agent คิดระหว่างทำงาน ปิดไว้ก็กดเปิดดูทีหลังได้") {
-                Toggle("เปิดกล่องความคิดไว้", isOn: $thinkingOpen).labelsHidden()
-            }
-        }
     }
 }
 
@@ -139,58 +139,54 @@ struct RoutingSettings: View {
     let workspace: String
     @AppStorage(SettingsKey.defaultMode) private var defaultMode = "manual"
     @AppStorage(SettingsKey.defaultRoutePreset) private var defaultPreset = "balanced"
-    @AppStorage("chorus.autoRoute") private var autoRoute = true
     @AppStorage("chorus.failoverAccounts") private var failoverAccounts = true
     @AppStorage("chorus.failoverProviders") private var failoverProviders = true
     @AppStorage("chorus.conserveBatteryOnInference") private var conserveBattery = true
     @State private var showLearnedRoutes = false
 
+    private var modeDetail: String {
+        switch defaultMode {
+        case "auto": "ดูงานแล้วเลือกให้ทุกข้อความ · เปลี่ยนราย session ได้ที่ช่องพิมพ์"
+        case "orchestra": "ตัวหนึ่งวางแผน แล้วแจกงานให้ agent ย่อย · เปลี่ยนราย session ได้ที่ช่องพิมพ์"
+        default: "ใช้โมเดลล่าสุดที่คุณเลือก · เปลี่ยนราย session ได้ที่ช่องพิมพ์"
+        }
+    }
+
     var body: some View {
         SettingsGroup(title: "ค่าเริ่มต้นของ session ใหม่") {
-            SettingsRow(title: "โหมด",
-                        info: "เลือกเอง: ใช้โมเดลที่ใช้ล่าสุด · Auto route: router เลือกโมเดลให้ทุกเทิร์น · Orchestra: โมเดลหลักวางแผนแล้วแจกงานให้ agent ย่อย เปลี่ยนราย session ได้ที่ช่องพิมพ์") {
-                Picker("โหมด", selection: $defaultMode) {
-                    Text("เลือกเอง").tag("manual")
-                    Text("Auto route").tag("auto")
-                    Text("Orchestra").tag("orchestra")
+            SettingsRow(title: "ใครเลือกโมเดล", detail: modeDetail) {
+                Picker("ใครเลือกโมเดล", selection: $defaultMode) {
+                    Text("ฉันเลือกเอง").tag("manual")
+                    Text("Chorus เลือก").tag("auto")
+                    Text("แบ่งงานหลายตัว").tag("orchestra")
                 }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 270)
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
             }
-            RowDivider()
-            SettingsRow(title: "Route preset",
-                        info: "ประหยัด: โมเดลเล็กลงหนึ่งขั้น · สมดุล: ตามความยากของงาน · เต็มกำลัง: ใหญ่ขึ้นหนึ่งขั้น") {
-                Picker("Route preset", selection: $defaultPreset) {
+            SettingsRow(title: "เลือกให้แบบไหน", detail: "ใช้เมื่อให้ Chorus เลือกโมเดล") {
+                Picker("เลือกให้แบบไหน", selection: $defaultPreset) {
                     Text("ประหยัด").tag("economy")
                     Text("สมดุล").tag("balanced")
                     Text("เต็มกำลัง").tag("max")
                 }
                 .pickerStyle(.segmented).labelsHidden().frame(width: 230)
             }
-            RowDivider()
-            SettingsRow(title: "ให้ router เลือกโมเดล",
-                        info: "ปิด = ใช้โมเดลที่เลือกเองในช่องพิมพ์ทุกเทิร์น") {
-                Toggle("ให้ router เลือกโมเดล", isOn: $autoRoute).labelsHidden().toggleStyle(.switch)
-            }
         }
-        SettingsGroup(title: "เมื่อชนลิมิต") {
-            SettingsRow(title: "สลับบัญชีของเจ้าเดิมก่อน",
-                        info: "เช่น Claude งาน → Claude ส่วนตัว Chorus ส่ง brief (เป้าหมาย สิ่งที่ทำแล้ว diff) ให้ทำต่อจากจุดเดิม") {
+        SettingsGroup(title: "เมื่อติดลิมิต", footer: "ตัวที่รับช่วงได้สรุปงานและทำต่อจากจุดเดิม") {
+            SettingsRow(title: "สลับบัญชีของเจ้าเดิมก่อน", detail: "เช่น Claude งาน ไป Claude ส่วนตัว") {
                 Toggle("สลับบัญชีของเจ้าเดิมก่อน", isOn: $failoverAccounts).labelsHidden().toggleStyle(.switch)
             }
             RowDivider()
-            SettingsRow(title: "แล้วสลับไปเจ้าอื่น", info: "เช่น Claude → Codex ความจำและ session เป็นชุดเดียวกัน") {
-                Toggle("แล้วสลับไปเจ้าอื่น", isOn: $failoverProviders).labelsHidden().toggleStyle(.switch)
+            SettingsRow(title: "สลับไปเจ้าอื่น", detail: "เช่น Claude ไป Codex") {
+                Toggle("สลับไปเจ้าอื่น", isOn: $failoverProviders).labelsHidden().toggleStyle(.switch)
             }
         }
-        SettingsGroup(title: "Router") {
-            SettingsRow(title: "ประหยัดแบตตอนถอดสาย",
-                        info: "ใช้ตัวจัดประเภทแบบเร็วแทนโมเดลในเครื่อง เมื่อเปิด Low Power Mode หรือเครื่องร้อน") {
-                Toggle("ประหยัดแบตตอนถอดสาย", isOn: $conserveBattery).labelsHidden().toggleStyle(.switch)
+        SettingsGroup(title: "เมื่อ Chorus เลือกโมเดล") {
+            SettingsRow(title: "ประหยัดแบต", detail: "ใช้วิธีเลือกแบบเบาเมื่อเปิด Low Power Mode หรือเครื่องร้อน") {
+                Toggle("ประหยัดแบต", isOn: $conserveBattery).labelsHidden().toggleStyle(.switch)
             }
             RowDivider()
-            SettingsRow(title: "สิ่งที่เรียนรู้แล้ว",
-                        detail: engine.learnedRoutes.isEmpty ? "ยังไม่มี" : "\(engine.learnedRoutes.count) รายการ",
-                        info: "จำจากตอนที่คุณเปลี่ยนโมเดลเอง เพื่อเลือกให้ตรงใจขึ้นในงานแบบเดียวกัน") {
+            SettingsRow(title: "จำจากที่คุณเคยเลือก",
+                        detail: engine.learnedRoutes.isEmpty ? "ยังไม่มี · จำเมื่อคุณเปลี่ยนโมเดลเอง" : "\(engine.learnedRoutes.count) รายการ") {
                 Button("ดู") { showLearnedRoutes = true }
             }
         }
@@ -211,9 +207,10 @@ struct SecretsSettings: View {
     @State private var entries: [Engine.SecretEntry] = []
 
     var body: some View {
-        SettingsGroup(title: "Secret",
-                      footer: "key/token/รหัสผ่านที่พิมพ์ แปะ หรือ agent พูดออกมา จะถูกแทนด้วยชื่ออย่าง $CHORUS_SECRET_GITHUB_1 ก่อนเข้าแชท ประวัติ และโมเดล · ค่าจริงเก็บใน Keychain ของเครื่องนี้ และถูกส่งให้ agent เป็นตัวแปร environment ตอนที่มันต้องใช้เท่านั้น") {
+        SettingsGroup(title: "รหัสผ่านและ key",
+                      footer: "key หรือรหัสผ่านที่อยู่ในข้อความจะถูกแทนด้วยชื่อก่อนส่งให้ agent และก่อนบันทึก · ค่าจริงอยู่ใน Keychain ของเครื่องนี้") {
             SettingsRow(title: "ซ่อนไฟล์ .env และไฟล์ key จาก agent",
+                        detail: "agent ยังใช้ค่าในนั้นได้ แต่เปิดอ่านไฟล์ไม่ได้",
                         info: "agent เปิดอ่าน .env, .env.local, *.pem, *.key ในโปรเจกต์ไม่ได้ (ยังเห็นชื่อไฟล์และเขียนได้) — Chorus อ่าน .env เองแล้วส่งตัวแปรให้ agent แทน · .env.example อ่านได้ปกติ · framework ที่อ่าน .env จากไฟล์เองอาจต้องใช้ตัวแปร environment แทน") {
                 Toggle("ซ่อนไฟล์ secret", isOn: Binding(
                     get: { hideFiles },
@@ -242,8 +239,8 @@ struct ProviderBrowserSettings: View {
     @AppStorage(Engine.claudeChromeKey) private var claudeChrome = false
 
     var body: some View {
-        SettingsGroup(title: "Browser ของ agent",
-                      footer: "agent ใช้ browser ผ่าน extension ของเจ้าตัวเอง ไม่ใช่ browser ใน Chorus · ข้อความบนเว็บอาจหลอก agent ได้ — เว็บที่ login ค้างไว้ agent ทำแทนคุณได้ทุกอย่าง") {
+        SettingsGroup(title: "เบราว์เซอร์",
+                      footer: "ข้อความบนเว็บอาจหลอก agent ได้ และ agent ทำแทนคุณได้ทุกอย่างในเว็บที่ login ค้างไว้") {
             SettingsRow(title: "Claude in Chrome",
                         detail: "ใช้ Chrome ของคุณผ่าน extension ของ Claude",
                         info: "ต้องมีแพ็กเกจ Pro/Max/Team/Enterprise · login Claude Code แบบ /login (ไม่ใช่ API key) · ติดตั้ง extension \"Claude\" จาก Chrome Web Store · ครั้งแรกให้รัน claude --chrome ใน Terminal หนึ่งครั้งเพื่อให้ Chrome รู้จัก Claude Code (Chorus ไม่ให้ agent เขียนไฟล์นี้เอง เพราะ Chrome รันมันนอก sandbox)") {
@@ -254,10 +251,10 @@ struct ProviderBrowserSettings: View {
             }
             RowDivider()
             SettingsRow(title: "Codex",
-                        detail: "extension Chrome ของ Codex ใช้ได้เฉพาะในแอป Codex — CLI ที่ Chorus ใช้ยังไม่รองรับ") { EmptyView() }
+                        detail: "ใช้เบราว์เซอร์ได้เฉพาะในแอป Codex เอง") { Text("ยังไม่รองรับ").foregroundStyle(.secondary) }
             RowDivider()
             SettingsRow(title: "Antigravity",
-                        detail: "มี browser subagent ในตัว (Chrome profile แยกของ Antigravity) — ยังไม่ได้ทดสอบผ่าน Chorus") { EmptyView() }
+                        detail: "มีเบราว์เซอร์แยกของตัวเอง ยังไม่ได้ทดสอบกับ Chorus") { Text("มีในตัว").foregroundStyle(.secondary) }
         }
     }
 }
@@ -271,10 +268,9 @@ struct ClaudeMemorySettings: View {
 
     var body: some View {
         SettingsGroup(title: "ความจำของ Claude",
-                      footer: "ปิดอยู่ = Claude ไม่อ่าน/ไม่เขียนความจำส่วนตัวใน ~/.claude/projects/…/memory ทุกอย่างที่ควรจำจะผ่านความจำร่วมของ Chorus ที่ทุก agent เห็นเหมือนกัน · มีผลตั้งแต่เทิร์นถัดไป") {
-            SettingsRow(title: "ให้ Claude จำเองด้วย auto memory",
-                        info: "เปิดแล้ว Claude อาจเก็บบันทึกที่ agent ตัวอื่นไม่เห็น ทำให้ความจำแยกกัน ตั้ง CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 เมื่อปิด") {
-                Toggle("ให้ Claude จำเองด้วย auto memory", isOn: Binding(
+                      footer: "ปิดไว้ = ทุกอย่างที่ควรจำอยู่ในความจำของ Chorus ที่ agent ทุกตัวเห็นเหมือนกัน") {
+            SettingsRow(title: "ให้ Claude จดความจำของตัวเองด้วย", detail: "agent ตัวอื่นจะไม่เห็นสิ่งที่ Claude จดเอง") {
+                Toggle("ให้ Claude จดความจำของตัวเองด้วย", isOn: Binding(
                     get: { allowAutoMemory },
                     set: { allowAutoMemory = $0; engine.setClaudeAutoMemory($0) }))
                     .labelsHidden().toggleStyle(.switch)
@@ -297,9 +293,9 @@ struct ComputerUseSettings: View {
     private var needed: Bool { enabled || !outside.agents.isEmpty }
 
     var body: some View {
-        SettingsGroup(title: "ควบคุมคอมพิวเตอร์",
-                      footer: "agent กดปุ่มและพิมพ์ในแอปได้โดยไม่ขยับเมาส์ของคุณ ถามครั้งเดียวต่อแอปในแต่ละเทิร์น · ถ้าต้องใช้เมาส์จริงจะถามทุกครั้ง · แอปรหัสผ่าน, System Settings, Terminal, โปรแกรมเขียนโค้ด, แอป AI อื่น และ Chorus ใช้ไม่ได้ · ใช้ได้กับ Claude และ Codex · เทิร์น /plan ดูหน้าจอได้อย่างเดียว · หยุดเทิร์นได้ทุกเมื่อด้วยปุ่มหยุด") {
-            SettingsRow(title: "ให้ agent ดูหน้าจอ ใช้เมาส์และคีย์บอร์ด",
+        SettingsGroup(title: "แอปในเครื่องนี้",
+                      footer: "Chorus ถามก่อนใช้แต่ละแอป และถามทุกครั้งที่ต้องใช้เมาส์จริงของคุณ · แอปรหัสผ่าน, System Settings, Terminal, โปรแกรมเขียนโค้ด และแอป AI อื่นใช้ไม่ได้ · ใช้ได้กับ Claude และ Codex") {
+            SettingsRow(title: "ให้ agent กดและพิมพ์ในแอป",
                         info: "agent จะคลิก พิมพ์ และเปิดแอปได้เหมือนคุณ ข้อความบนหน้าเว็บหรือในแอปอาจหลอกให้ agent ทำสิ่งที่คุณไม่ได้สั่ง — อย่าเปิดหน้าที่มีรหัสผ่านหรือข้อมูลการเงินไว้ระหว่างที่ agent ทำงาน") {
                 Toggle("ให้ agent ควบคุมคอมพิวเตอร์", isOn: Binding(
                     get: { enabled },
@@ -367,10 +363,10 @@ struct TestLockSettings: View {
 
     var body: some View {
         SettingsGroup(title: "ล็อกเทสต์",
-                      footer: "กัน agent แก้เทสต์ให้ผ่านแทนที่จะแก้โค้ด · เปิดแล้ว sandbox ไม่ให้ agent เขียน สร้าง ลบ หรือย้ายไฟล์เทสต์ (เช่น tests/, *_test.go, *.spec.ts, test_*.py) ในโปรเจกต์นี้ — ตัดสินจากชื่อไฟล์และโฟลเดอร์เท่านั้น · ไฟล์ .md/.txt ในโฟลเดอร์เทสต์ และ node_modules/target เขียนได้ตามปกติ · มีผลตั้งแต่เทิร์นถัดไป") {
+                      footer: "กัน agent แก้เทสต์ให้ผ่านแทนที่จะแก้โค้ด") {
             SettingsRow(title: "ไม่ให้ agent แก้ไฟล์เทสต์",
-                        detail: workspace.isEmpty ? "เลือก workspace ก่อน" : URL(fileURLWithPath: workspace).lastPathComponent,
-                        info: "ปิดเป็นค่าเริ่มต้น ตั้งแยกรายโปรเจกต์ · ถ้าอยากให้ agent เขียนเทสต์ใหม่ ให้ปิดชั่วคราว") {
+                        detail: workspace.isEmpty ? "เปิดโปรเจกต์ก่อน" : "เฉพาะ \(URL(fileURLWithPath: workspace).lastPathComponent)",
+                        info: "ดูจากชื่อไฟล์และโฟลเดอร์ เช่น tests/, *_test.go, *.spec.ts, test_*.py · ถ้าอยากให้ agent เขียนเทสต์ใหม่ ให้ปิดชั่วคราว") {
                 Toggle("ล็อกเทสต์", isOn: Binding(
                     get: { locked },
                     set: { locked = engine.setLockTests(ws: workspace, $0) }))
@@ -382,124 +378,59 @@ struct TestLockSettings: View {
     }
 }
 
-struct SafetySettings: View {
-    let workspace: String
-    @AppStorage(SpotlightIndexer.settingKey) private var spotlightIndexing = false
-    @AppStorage(SettingsKey.dictationOnDevice) private var dictationOnDevice = true
-    @AppStorage(SettingsKey.trustedProjects) private var trustedRaw = ""
-
-    private var projects: [String] {
-        var seen = Set<String>()
-        let recents = UserDefaults.standard.stringArray(forKey: "chorus.recentWorkspaces") ?? []
-        return ([workspace] + recents).filter { !$0.isEmpty && seen.insert($0).inserted }.prefix(4).map { $0 }
-    }
-
-    private var trusted: Set<String> { Set(trustedRaw.split(separator: "\n").map(String.init)) }
-
-    private func setTrusted(_ path: String, _ on: Bool) {
-        var t = trusted
-        if on { t.insert(path) } else { t.remove(path) }
-        trustedRaw = t.sorted().joined(separator: "\n")
-    }
-
+/// Agents using this Mac's apps and the browser, inside Chorus or not.
+struct AppUseSettings: View {
     var body: some View {
-        TestLockSettings(workspace: workspace)
         ComputerUseSettings()
         OutsideAgentSettings()
         ProviderBrowserSettings()
-        ClaudeMemorySettings()
-        SecretsSettings()
+    }
+}
+
+struct SafetySettings: View {
+    let workspace: String
+    @EnvironmentObject private var engine: Engine
+    @EnvironmentObject private var shell: ShellModel
+    @AppStorage(SpotlightIndexer.settingKey) private var spotlightIndexing = false
+    /// What the core says; only a trusted project's checks and hooks run.
+    @State private var trusted: Set<String> = []
+
+    private var projects: [String] {
+        var seen = Set<String>()
+        return ([workspace] + shell.projects.projects.flatMap(\.folders)).filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    var body: some View {
         SettingsGroup(title: "โปรเจกต์ที่เชื่อถือ",
-                      footer: "repo ใหม่จะไม่รันอะไรจนกว่าคุณเปิดเอง") {
+                      footer: "เปิดแล้ว Chorus รันการตรวจของโปรเจกต์ (เช่น cargo check, linter, .chorus/hooks) ให้หลัง agent ทำงานเสร็จ · เปิดเฉพาะโค้ดที่คุณไว้ใจ") {
             if projects.isEmpty {
                 SettingsRow(title: "ยังไม่มีโปรเจกต์") { EmptyView() }
             }
-            ForEach(Array(projects.enumerated()), id: \.element) { i, path in
-                if i > 0 { RowDivider() }
-                SettingsRow(title: URL(fileURLWithPath: path).lastPathComponent,
-                            info: i == 0 ? "เปิดแล้ว Chorus จะรัน cargo check / linter / .chorus/hooks หลังทุกเทิร์น ภายใน sandbox" : nil) {
-                    Toggle("เชื่อถือ \(URL(fileURLWithPath: path).lastPathComponent)",
-                           isOn: Binding(get: { trusted.contains(path) }, set: { setTrusted(path, $0) }))
-                        .labelsHidden().toggleStyle(.switch)
-                        .help(path)
+            ForEach(projects, id: \.self) { path in
+                let name = URL(fileURLWithPath: path).lastPathComponent
+                SettingsRow(title: name, detail: (path as NSString).abbreviatingWithTildeInPath) {
+                    Toggle("เชื่อถือ \(name)", isOn: Binding(get: { trusted.contains(path) }, set: { on in
+                        engine.setProjectTrusted(ws: path, on)
+                        load()
+                    }))
+                    .labelsHidden().toggleStyle(.switch)
                 }
             }
         }
+        .onAppear(perform: load)
+        TestLockSettings(workspace: workspace)
+        SecretsSettings()
         SettingsGroup(title: "ความเป็นส่วนตัว") {
-            SettingsRow(title: "ให้ Spotlight ค้นหา session",
-                        info: "ชื่อและเป้าหมายของ session จะไปอยู่ใน index ของระบบ ซึ่งอยู่นอกข้อมูลของ Chorus ปิดแล้วลบออกทันที") {
+            SettingsRow(title: "ให้ Spotlight ค้นหา session", detail: "ชื่อและเป้าหมายของ session จะไปอยู่ในการค้นหาของ macOS") {
                 Toggle("ให้ Spotlight ค้นหา session", isOn: $spotlightIndexing).labelsHidden().toggleStyle(.switch)
                     .onChange(of: spotlightIndexing) { _, on in
                         if !on { SpotlightIndexer.shared.clearAll() }
                     }
             }
-            RowDivider()
-            SettingsRow(title: "พิมพ์ด้วยเสียงในเครื่องเท่านั้น",
-                        info: "ถอดเสียงบน Mac ไม่ส่งเสียงออกไปนอกเครื่อง ถ้าภาษานั้นไม่มีโมเดลในเครื่อง การพิมพ์ด้วยเสียงจะใช้ไม่ได้") {
-                Toggle("พิมพ์ด้วยเสียงในเครื่องเท่านั้น", isOn: $dictationOnDevice).labelsHidden().toggleStyle(.switch)
-            }
         }
     }
-}
 
-// MARK: Review และ checkpoint
-
-struct ReviewSettings: View {
-    @AppStorage(SettingsKey.showChorusFiles) private var showChorusFiles = false
-
-    var body: some View {
-        SettingsGroup(title: "Review") {
-            SettingsRow(title: "แสดงไฟล์ที่ Chorus เขียนเอง",
-                        info: "CLAUDE.md, AGENTS.md, GEMINI.md และ .claude/skills ที่ Chorus ฉายจากความจำ ปิด = ซ่อนจากรายการที่แก้") {
-                Toggle("แสดงไฟล์ที่ Chorus เขียนเอง", isOn: $showChorusFiles).labelsHidden().toggleStyle(.switch)
-            }
-        }
-        SettingsGroup(title: "Checkpoint") {
-            SettingsRow(title: "จุดย้อนกลับก่อนทุกเทิร์น",
-                        info: "Chorus snapshot โปรเจกต์ลง repo เงาที่ .chorus/ckpt ก่อน agent เริ่ม ตาม .gitignore ของคุณ ย้อนได้จากแผง Changes") {
-                Text("เปิดเสมอ").foregroundStyle(.secondary)
-            }
-        }
-    }
-}
-
-// MARK: การใช้งานและค่าใช้จ่าย
-
-struct CostSettings: View {
-    @AppStorage(SettingsKey.thbRate) private var thbRate = ""
-
-    private var rateIsValid: Bool {
-        let t = thbRate.trimmingCharacters(in: .whitespaces)
-        return t.isEmpty || (Double(t).map { $0 > 0 } ?? false)
-    }
-
-    var body: some View {
-        SettingsGroup(title: "สกุลเงิน") {
-            SettingsRow(title: "อัตราบาท",
-                        detail: rateIsValid ? nil : "ใส่ตัวเลขมากกว่า 0",
-                        info: "แสดง USD ก่อนเสมอ ใส่อัตราแล้วจะแปลงเป็นบาทให้ด้วย Chorus ไม่ดึงอัตราจากเน็ต") {
-                HStack(spacing: 6) {
-                    Text("1 USD =").foregroundStyle(.secondary)
-                    TextField("ยังไม่ตั้ง", text: $thbRate)
-                        .textFieldStyle(.roundedBorder)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 80)
-                        .accessibilityLabel("อัตราบาทต่อ 1 USD")
-                    Text("บาท").foregroundStyle(.secondary)
-                }
-            }
-        }
-        SettingsGroup(title: "ตัวเลขที่แสดง") {
-            SettingsRow(title: "Token", info: "แสดงทุกเจ้า ทั้งต่อเทิร์นและต่อ session") {
-                Text("เสมอ").foregroundStyle(.secondary)
-            }
-            RowDivider()
-            SettingsRow(title: "มูลค่าเทียบ API",
-                        info: "แสดงเฉพาะเมื่อ bridge รายงานราคามาเอง (ตอนนี้มีแค่ Claude) ผู้ใช้แบบ subscription ไม่ได้จ่ายตาม token จริง") {
-                Text("เมื่อมีข้อมูล").foregroundStyle(.secondary)
-            }
-        }
-    }
+    private func load() { trusted = Set(projects.filter(engine.isTrusted)) }
 }
 
 // MARK: พื้นที่และประสิทธิภาพ
@@ -510,14 +441,10 @@ struct StorageSettings: View {
     var body: some View {
         let totalRamGB = Int(round(Double(ProcessInfo.processInfo.physicalMemory) / (1024 * 1024 * 1024)))
         let isCompactRam = totalRamGB <= 16
-        SettingsGroup(title: "โมเดลในเครื่อง") {
+        SettingsGroup(title: "โมเดลในเครื่อง (ไม่บังคับ)", footer: "รันบน Mac เครื่องนี้ ไม่ใช้โควตา ไม่ส่งข้อมูลออก") {
             SettingsRow(title: "หน่วยความจำ \(totalRamGB) GB",
-                        info: isCompactRam
-                            ? "เหมาะกับ router 0.8B (529 MB) คู่กับการย่อแบบ Extractive (0 MB) เพื่อไม่ให้เครื่อง swap"
-                            : "พอสำหรับรันทั้ง router และตัวย่อบริบทในเครื่องพร้อมกัน") {
-                Label(isCompactRam ? "แนะนำ 0.8B" : "พร้อมทุกโมเดล", systemImage: "memorychip")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(isCompactRam ? .orange : .green)
+                        detail: isCompactRam ? "ใช้ตัวช่วยเลือกโมเดลได้ ส่วนตัวย่ออาจทำให้เครื่องช้า" : "พอสำหรับทุกตัวข้างล่าง") {
+                EmptyView()
             }
             RowDivider()
             routerRow
@@ -529,7 +456,7 @@ struct StorageSettings: View {
             compactorRow(isCompactRam: isCompactRam)
         }
         SettingsGroup(title: "ข้อมูล") {
-            SettingsRow(title: "โฟลเดอร์ข้อมูล", info: "~/.chorus เก็บบัญชีเพิ่มเติมและสถานะลิมิต") {
+            SettingsRow(title: "โฟลเดอร์ข้อมูลของ Chorus", detail: "~/.chorus") {
                 Button("เปิด") {
                     let u = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".chorus")
                     try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
@@ -543,7 +470,7 @@ struct StorageSettings: View {
     @ViewBuilder private var routerRow: some View {
         if let rm = engine.localModels.first(where: { $0.id.contains("openthai") }) {
             if engine.isDownloadingLocalModel {
-                SettingsRow(title: "กำลังดาวน์โหลด router", detail: engine.localModelDownloadStatusText) {
+                SettingsRow(title: "กำลังดาวน์โหลดตัวช่วยเลือกโมเดล", detail: engine.localModelDownloadStatusText) {
                     HStack(spacing: 8) {
                         ProgressView(value: engine.localModelDownloadProgress)
                             .progressViewStyle(.linear).frame(width: 120)
@@ -552,20 +479,18 @@ struct StorageSettings: View {
                     }
                 }
             } else if rm.isInstalled {
-                SettingsRow(title: "Router (OpenThai 0.8B)",
-                            detail: rm.size_bytes.map { String(format: "%.0f MB · ติดตั้งแล้ว", Double($0) / (1024 * 1024)) } ?? "ติดตั้งแล้ว",
-                            info: "โมเดลเล็กที่ใช้เลือก agent และโมเดลให้แต่ละเทิร์น รันบน Metal ไม่ใช้โควตา ไม่ส่งข้อมูลออก") {
+                SettingsRow(title: "ตัวช่วยเลือกโมเดล (OpenThai 0.8B)",
+                            detail: rm.size_bytes.map { String(format: "%.0f MB · ติดตั้งแล้ว", Double($0) / (1024 * 1024)) } ?? "ติดตั้งแล้ว") {
                     Button("ลบ") { engine.deleteLocalModel(modelId: rm.id) }
                 }
             } else {
-                SettingsRow(title: "Router (OpenThai 0.8B)",
-                            info: "เลือก agent และโมเดลให้แต่ละเทิร์น ภาษาไทยและอังกฤษ ยังไม่ติดตั้งก็ใช้ตัวจัดประเภทแบบเร็ว (3–8 ms) แทน") {
+                SettingsRow(title: "ตัวช่วยเลือกโมเดล (OpenThai 0.8B)",
+                            detail: "เข้าใจงานละเอียดกว่าวิธีเลือกแบบเร็วที่มีอยู่แล้ว") {
                     Button("ดาวน์โหลด 529 MB") { engine.downloadLocalModel(rm.spec) }
-                        .buttonStyle(.borderedProminent)
-                }
+                        }
             }
         } else {
-            SettingsRow(title: "Router", detail: "กำลังตรวจ…") {
+            SettingsRow(title: "ตัวช่วยเลือกโมเดล", detail: "กำลังตรวจ…") {
                 Button("ตรวจใหม่") { engine.loadLocalModels() }
             }
         }
@@ -574,16 +499,12 @@ struct StorageSettings: View {
     @ViewBuilder private func compactorRow(isCompactRam: Bool) -> some View {
         if let cm = engine.localModels.first(where: { $0.id.contains("qwen2.5-coder") }) {
             if cm.isInstalled {
-                SettingsRow(title: "ตัวย่อบริบท (Qwen 2.5 Coder)", detail: "ติดตั้งแล้ว",
-                            info: "ย่อประวัติแชทเก่าด้วย AI ตอนเครื่องว่าง") {
+                SettingsRow(title: "ตัวย่อบทสนทนา (Qwen 2.5 Coder)", detail: "ติดตั้งแล้ว") {
                     Button("ลบ") { engine.deleteLocalModel(modelId: cm.id) }
                 }
             } else {
-                SettingsRow(title: "ตัวย่อบริบท (ไม่บังคับ)",
-                            detail: "ตอนนี้ใช้ Extractive",
-                            info: isCompactRam
-                                ? "Extractive ย่อได้เร็วและไม่กินแรม เหมาะกับเครื่องนี้ โหลด Qwen 2.5 Coder ถ้าอยากได้สรุปที่ละเอียดกว่า"
-                                : "Extractive ย่อได้เร็วและไม่กินแรม โหลด Qwen 2.5 Coder เพื่อสรุปที่ละเอียดกว่า") {
+                SettingsRow(title: "ตัวย่อบทสนทนา (Qwen 2.5 Coder)",
+                            detail: "สรุปข้อความเก่าละเอียดกว่าวิธีย่อแบบเร็วที่มีอยู่แล้ว") {
                     Button("ดาวน์โหลด 893 MB") { engine.downloadLocalModel(cm.spec) }
                         .disabled(engine.isDownloadingLocalModel)
                 }
@@ -596,7 +517,6 @@ struct StorageSettings: View {
 
 struct AboutSettings: View {
     @ObservedObject private var updater = Updater.shared
-    var showChangelog: () -> Void = {}
 
     var body: some View {
         SettingsGroup(title: "Chorus") {
@@ -607,14 +527,9 @@ struct AboutSettings: View {
             }
             RowDivider()
             SettingsRow(title: "ตรวจหาอัปเดต",
-                        detail: updater.lastCheck.map { "ตรวจล่าสุด " + $0.formatted(.relative(presentation: .named).locale(Locale(identifier: "th"))) },
-                        info: "Sparkle ตรวจลายเซ็นของไฟล์อัปเดตก่อนติดตั้งทุกครั้ง") {
-                Button("Check for Updates…") { updater.checkForUpdates() }
+                        detail: updater.lastCheck.map { "ตรวจล่าสุด " + $0.formatted(.relative(presentation: .named).locale(Locale(identifier: "th"))) }) {
+                Button("ตรวจตอนนี้") { updater.checkForUpdates() }
                     .disabled(!updater.canCheck)
-            }
-            RowDivider()
-            SettingsRow(title: "มีอะไรใหม่", detail: "สิ่งที่เปลี่ยนในแต่ละเวอร์ชัน") {
-                Button("ดู changelog", action: showChangelog)
             }
         }
         SettingsGroup(title: "สัญญาอนุญาต") {
@@ -628,6 +543,7 @@ struct AboutSettings: View {
                 .accessibilityLabel("เปิดหน้า Catppuccin Icons")
             }
         }
+        SettingsGroup(title: "มีอะไรใหม่") { ChangelogSettings() }
     }
 }
 
@@ -639,28 +555,26 @@ struct AccountsSettings: View {
     @State private var removing: Engine.Account?
 
     var body: some View {
-        SettingsGroup(title: "ลำดับส่งไม้",
-                      footer: "Chorus ตรวจแค่ว่ามีไฟล์ login อยู่ไหม ไม่อ่านหรือเก็บ token") {
+        SettingsGroup(title: "ใครรับช่วงเมื่อติดลิมิต") {
             RelayOrder(agents: engine.agents.filter(\.ready))
         }
         ForEach(engine.agents) { agent in
             let rows = engine.accounts.filter { $0.agent == agent.id }
             SettingsGroup(title: agent.label,
                           footer: agent.id == "claude"
-                              ? "Claude ไม่บอกเปอร์เซ็นต์การใช้งานออกมา Chorus รู้แค่ตอนที่ติดลิมิตและเวลารีเซ็ตที่มันแจ้ง"
+                              ? "Claude ไม่บอกว่าใช้ไปกี่ % Chorus จึงรู้ตอนที่ติดลิมิตแล้วเท่านั้น"
                               : agent.id == "antigravity"
-                              ? "โควตาแยกตามกลุ่มโมเดล อ่านจากไฟล์ที่ AIUsageBar (หรือ statusline อื่น) บันทึกไว้ ถ้าเก่ากว่า 10 นาทีจะขึ้นว่าไม่ทราบ"
-                              : "ตัวเลขมาจาก log ของ Codex เอง อัปเดตทุกครั้งที่บัญชีนั้นตอบ") {
+                              ? "โควตามาจาก AIUsageBar ถ้าไม่ได้เปิดไว้จะขึ้นว่าไม่ทราบ"
+                              : "อัปเดตทุกครั้งที่บัญชีนั้นตอบ") {
                 // One view per row: a ForEach row that is sometimes one view and
                 // sometimes two crashes the grouped Form's section layout.
                 ForEach(rows) { acc in
-                    AccountRow(account: acc, onEdit: { editor = .edit(acc) }, onRemove: { removing = acc })
+                    AccountRow(account: acc, several: rows.count > 1, onEdit: { editor = .edit(acc) }, onRemove: { removing = acc })
                 }
                 Button { editor = .create(agent: agent.id) } label: {
-                    Label("เพิ่มบัญชี \(agent.label)", systemImage: "plus.circle")
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Label("เพิ่มบัญชี \(agent.label)", systemImage: "plus")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderless)
             }
         }
         HStack {
@@ -689,10 +603,16 @@ struct AccountRow: View {
     let account: Engine.Account
     let onEdit: () -> Void
     let onRemove: () -> Void
+    /// Which goes first is only a question when there are two.
+    let several: Bool
     @AppStorage private var preferred: String
 
-    init(account: Engine.Account, onEdit: @escaping () -> Void, onRemove: @escaping () -> Void) {
+    private var isFirst: Bool { preferred == account.name || (preferred.isEmpty && account.account.isEmpty) }
+    private var installed: Bool { engine.agents.first { $0.id == account.agent }?.auth != "missing_cli" }
+
+    init(account: Engine.Account, several: Bool, onEdit: @escaping () -> Void, onRemove: @escaping () -> Void) {
         self.account = account
+        self.several = several
         self.onEdit = onEdit
         self.onRemove = onRemove
         _preferred = AppStorage(wrappedValue: "", "chorus.preferred.\(account.agent)")
@@ -715,37 +635,32 @@ struct AccountRow: View {
                         Text(account.name).font(.caption2).foregroundStyle(.secondary)
                     }
                 }
-                if preferred == account.name || (preferred.isEmpty && account.account.isEmpty) {
+                if several, isFirst {
                     Text("ใช้ก่อน").font(.caption2.weight(.semibold)).foregroundStyle(Color.accentColor)
                         .padding(.horizontal, 6).padding(.vertical, 1)
                         .background(Color.accentColor.opacity(0.15), in: Capsule())
                 }
                 Spacer()
-                if engine.agents.first(where: { $0.id == account.agent })?.auth == "missing_cli" {
-                    Text("ยังไม่ได้ติดตั้ง CLI").font(.caption).foregroundStyle(.secondary)
+                if !installed {
+                    EmptyView()
                 } else if !account.ready || engine.logins[account.name] != nil {
                     LoginControl(agent: account.agent, account: account.account, terminal: account.login)
-                } else if preferred != account.name {
+                } else if several, !isFirst {
                     Button("ใช้บัญชีนี้ก่อน") { preferred = account.name }
                         .buttonStyle(.link).font(.caption)
                 }
-                Button(action: onEdit) { Image(systemName: "pencil") }
-                    .buttonStyle(.bordered)
-                    .help("เปลี่ยนชื่อและไอคอน")
-                    .accessibilityLabel("แก้ไขบัญชี \(account.title)")
-                if account.ready, engine.logins[account.name] == nil {
-                    Button { engine.startLogin(agent: account.agent, account: account.account) } label: {
-                        Image(systemName: "person.badge.key")
+                Menu {
+                    Button("เปลี่ยนชื่อและไอคอน…", action: onEdit)
+                    if account.ready, engine.logins[account.name] == nil {
+                        Button("login ใหม่หรือเปลี่ยนบัญชี…") { engine.startLogin(agent: account.agent, account: account.account) }
                     }
-                    .buttonStyle(.bordered)
-                    .help("login ใหม่หรือเปลี่ยนเป็นบัญชีอื่น")
-                    .accessibilityLabel("login ใหม่ \(account.title)")
-                }
-                if !account.account.isEmpty {
-                    Button(role: .destructive, action: onRemove) { Image(systemName: "trash") }
-                        .buttonStyle(.bordered)
-                        .help("ลบบัญชีนี้")
-                }
+                    if !account.account.isEmpty {
+                        Divider()
+                        Button("ลบบัญชีนี้…", role: .destructive, action: onRemove)
+                    }
+                } label: { Image(systemName: "ellipsis") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel("ตัวเลือกของ \(account.title)")
             }
             if let rl = account.rate_limits {
                 if let groups = rl.groups, !groups.isEmpty {
@@ -781,7 +696,7 @@ struct AccountRow: View {
                     Image(systemName: "questionmark.circle").foregroundStyle(.secondary)
                     Text(note).font(.caption).foregroundStyle(.secondary)
                 }
-                .help("Chorus ไม่อ่าน token ของ Antigravity เอง — ตัวเลขจะขึ้นเมื่อมี statusline (เช่น AIUsageBar) เขียนข้อมูลภายใน 10 นาทีล่าสุด")
+
             } else if let hit = account.hit, account.limited {
                 HStack(spacing: 6) {
                     Image(systemName: "hourglass").foregroundStyle(.red)
@@ -790,10 +705,10 @@ struct AccountRow: View {
             } else if account.ready {
                 Text("ยังไม่ติดลิมิต").font(.caption).foregroundStyle(.secondary)
             } else {
-                Text("ยังไม่ได้ login").font(.caption).foregroundStyle(.secondary)
+                Text(installed ? "ยังไม่ได้ login" : "ยังไม่ได้ติดตั้ง ดูที่หน้า Agent และโมเดล").font(.caption).foregroundStyle(.secondary)
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 10)
+        .padding(.vertical, 4)
     }
 
     private func window(_ label: String, _ w: Engine.UsageWindow) -> some View {
@@ -830,8 +745,7 @@ struct AgentsSettings: View {
     var body: some View {
         ForEach(engine.agents) { a in
             SettingsGroup(title: a.label) {
-                SettingsRow(title: a.ready ? "พร้อมใช้" : (a.auth == "needs_login" ? "ยังไม่ได้ login" : "ยังไม่ได้ติดตั้ง CLI"),
-                            detail: a.detail) {
+                SettingsRow(title: a.stateText, detail: a.ready ? nil : a.detail) {
                     if a.auth == "needs_login" || engine.logins[a.id] != nil {
                         LoginControl(agent: a.id, terminal: a.hint)
                     } else if !a.ready {
@@ -839,20 +753,17 @@ struct AgentsSettings: View {
                             .help("เปิด Terminal พร้อมคำสั่งติดตั้ง")
                     }
                 }
-                Divider().padding(.leading, 12)
-                SettingsRow(title: "โมเดล", detail: a.baseModels.map(\.label).joined(separator: " · ")) {
-                    Button {
-                        engine.refreshModels(force: true)
-                    } label: {
-                        if engine.refreshingModels { ProgressView().controlSize(.small) }
-                        else { Image(systemName: "arrow.clockwise") }
-                    }
-                    .help("ถามรายการโมเดลล่าสุดจาก agent")
+                SettingsRow(title: "โมเดล", detail: a.baseModels.map(\.label).joined(separator: " · ")) { EmptyView() }
+            }
+        }
+        SettingsGroup(title: "รายชื่อโมเดล") {
+            SettingsRow(title: "ถามรายชื่อล่าสุดจาก agent ทุกตัว") {
+                HStack(spacing: 8) {
+                    if engine.refreshingModels { ProgressView().controlSize(.small) }
+                    Button("ตรวจใหม่") { engine.refreshModels(force: true) }.disabled(engine.refreshingModels)
                 }
             }
         }
-        Text("CLI ของแต่ละเจ้าเป็นคน login และเก็บ token เอง Chorus แค่เปิดหน้า login ให้")
-            .font(.caption).foregroundStyle(.secondary)
     }
 }
 
@@ -875,22 +786,28 @@ struct SkillsSettings: View {
         return lines.joined(separator: "\n")
     }
 
+    private func openSkillsFolder() {
+        let dir = URL(fileURLWithPath: workspace).appendingPathComponent(".chorus/skills", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
+    }
+
     var body: some View {
         let q = query.trimmingCharacters(in: .whitespaces)
         let shown = engine.skills.filter {
             q.isEmpty || $0.name.localizedCaseInsensitiveContains(q) || $0.description.localizedCaseInsensitiveContains(q)
         }
         let titles = [
-            "chorus": "Chorus — ส่งให้ทุก agent",
-            "project": "โปรเจกต์นี้ (.claude/skills, .agents/skills)",
-            "agents": "Global ใช้ร่วมกัน (~/.agents/skills)",
-            "user": "Claude (~/.claude/skills)",
-            "codex": "Codex (~/.codex/skills)",
-            "gemini": "Gemini / Antigravity (~/.gemini/skills)",
+            "chorus": "ใช้ได้กับทุก agent",
+            "project": "โปรเจกต์นี้",
+            "agents": "ของเครื่องนี้ ใช้ร่วมกัน",
+            "user": "เฉพาะ Claude",
+            "codex": "เฉพาะ Codex",
+            "gemini": "เฉพาะ Antigravity",
         ]
-        TextField("ค้นหา skill…", text: $query).textFieldStyle(.roundedBorder)
-        Text("\(engine.skills.count) skill ที่ agent ในโฟลเดอร์นี้มองเห็น")
-            .font(.caption).foregroundStyle(.secondary)
+        if engine.skills.count > 5 {
+            TextField("ค้นหา", text: $query, prompt: Text("ค้นหา skill")).labelsHidden().textFieldStyle(.roundedBorder)
+        }
         ForEach(["chorus", "project", "agents", "user", "codex", "gemini"], id: \.self) { src in
             let group = shown.filter { $0.source == src }
             if !group.isEmpty {
@@ -898,27 +815,28 @@ struct SkillsSettings: View {
                     ForEach(group) { sk in
                         SettingsRow(title: sk.name, detail: skillDetail(sk)) {
                             Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: sk.path)]) } label: {
-                                Image(systemName: "arrow.up.forward.square")
+                                Image(systemName: "folder")
                             }
-                            .buttonStyle(.bordered)
-                            .help(sk.path)
+                            .buttonStyle(.borderless)
+                            .help("แสดงใน Finder")
+                            .accessibilityLabel("แสดง \(sk.name) ใน Finder")
                         }
                     }
                 }
             }
         }
         if shown.isEmpty {
-            Text("ไม่พบ skill — วางไว้ที่ .chorus/skills/<ชื่อ>/SKILL.md เพื่อให้ทุก agent ใช้ร่วมกัน")
-                .font(.caption).foregroundStyle(.secondary)
+            SettingsRow(title: q.isEmpty ? "ยังไม่มี skill" : "ไม่เจอ “\(q)”",
+                        detail: q.isEmpty ? "วางไว้ที่ .chorus/skills/<ชื่อ>/SKILL.md ในโปรเจกต์ แล้วทุก agent จะใช้ร่วมกัน" : nil) {
+                if q.isEmpty, !workspace.isEmpty { Button("เปิดโฟลเดอร์") { openSkillsFolder() } }
+            }
         }
     }
 }
 
 // MARK: Orchestra
 
-/// Defaults from the Orchestra mode decision: caps 3 / 10 / 30 min, plan
-/// starts without asking, merges wait for Review, `.env` stays put. Rust will
-/// enforce the caps; these are only what it reads.
+/// Which model leads, and the caps Rust enforces.
 struct OrchestrationSettings: View {
     let workspace: String
     @EnvironmentObject var engine: Engine
@@ -928,19 +846,16 @@ struct OrchestrationSettings: View {
     @AppStorage(SettingsKey.orchestraConcurrency) private var concurrency = 3
     @AppStorage(SettingsKey.orchestraMaxChildren) private var maxChildren = 10
     @AppStorage(SettingsKey.orchestraMaxMinutes) private var maxMinutes = 30
-    @AppStorage(SettingsKey.orchestraAskBeforePlan) private var askBeforePlan = false
-    @AppStorage(SettingsKey.orchestraAutoMerge) private var autoMerge = false
-    @AppStorage(SettingsKey.orchestraCopyEnv) private var copyEnv = false
     @State private var showRoles = false
 
     var body: some View {
         SettingsGroup(title: "โมเดลหลัก") {
-            SettingsRow(title: "Orchestrator", info: "วางแผน ตอบคำถามง่าย และแจกงาน แต่ไม่เขียนไฟล์เอง") {
-                modelPicker("Orchestrator", selection: $orchestrator, automatic: "Claude Opus 5.5 · medium")
+            SettingsRow(title: "ตัวที่วางแผนและแจกงาน", detail: "ไม่แก้ไฟล์เอง") {
+                modelPicker("ตัวที่วางแผนและแจกงาน", selection: $orchestrator, automatic: "อัตโนมัติ (Claude Opus 5.5)")
             }
             RowDivider()
-            SettingsRow(title: "ตัวสำรอง", info: "ใช้เมื่อตัวหลักชนลิมิต ส่งต่อด้วย handoff brief และบอกใน thread") {
-                modelPicker("ตัวสำรอง", selection: $backup, automatic: "อัตโนมัติ (แรงสุดของเจ้าอื่น)")
+            SettingsRow(title: "ตัวสำรอง", detail: "ใช้เมื่อตัวแรกติดลิมิต") {
+                modelPicker("ตัวสำรอง", selection: $backup, automatic: "อัตโนมัติ (ตัวเก่งสุดของเจ้าอื่น)")
             }
         }
         SettingsGroup(title: "ขีดจำกัด") {
@@ -948,32 +863,19 @@ struct OrchestrationSettings: View {
                 Stepper("\(concurrency) ตัว", value: $concurrency, in: 1...8)
             }
             RowDivider()
-            SettingsRow(title: "agent ย่อยต่อครั้ง") {
+            SettingsRow(title: "agent ย่อยต่อหนึ่งงาน") {
                 Stepper("\(maxChildren) ตัว", value: $maxChildren, in: 1...50)
             }
             RowDivider()
-            SettingsRow(title: "เวลาสูงสุด", info: "ถึงเพดานแล้วจะหยุดรอถาม ไม่ตัดทิ้ง") {
+            SettingsRow(title: "เวลาสูงสุด", detail: "ครบแล้วหยุดถามคุณก่อน งานไม่หาย") {
                 Stepper("\(maxMinutes) นาที", value: $maxMinutes, in: 5...240, step: 5)
             }
         }
-        SettingsGroup(title: "การรวมงาน") {
-            SettingsRow(title: "ถามก่อนเริ่มแผน", info: "ปิด = แผนขึ้นใน thread แล้วเริ่มทันที กด Stop ได้ตลอด") {
-                Toggle("ถามก่อนเริ่มแผน", isOn: $askBeforePlan).labelsHidden().toggleStyle(.switch)
-            }
-            RowDivider()
-            SettingsRow(title: "Merge อัตโนมัติเมื่อไม่มี conflict", info: "ปิด = ต้องกดอนุมัติใน Review ทุกครั้ง") {
-                Toggle("Merge อัตโนมัติ", isOn: $autoMerge).labelsHidden().toggleStyle(.switch)
-            }
-            RowDivider()
-            SettingsRow(title: "คัดลอก .env ไป worktree", info: "ปิดไว้เพื่อไม่ให้ secret กระจายไปทุก worktree") {
-                Toggle("คัดลอก .env ไป worktree", isOn: $copyEnv).labelsHidden().toggleStyle(.switch)
-            }
-        }
-        SettingsGroup(title: "คลังบทบาท (Role Library)", footer: "บทบาท agent ที่กำหนดเองจะถูกบันทึกใน .chorus/agents/*.md") {
+        SettingsGroup(title: "บทบาทของ agent ย่อย") {
             if !workspace.isEmpty {
                 RoleLibrary(workspace: workspace)
             } else {
-                Text("เลือก workspace เพื่อจัดการบทบาท").font(.caption).foregroundStyle(.secondary)
+                Text("เปิดโปรเจกต์ก่อน แล้วค่อยจัดการบทบาท").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -1057,9 +959,9 @@ struct LearnedRoutesSheet: View {
                         .foregroundStyle(.purple)
                 }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("สิ่งที่ Auto Route เรียนรู้แล้ว")
+                    Text("จำจากที่คุณเคยเลือก")
                         .font(.headline)
-                    Text("ความจำการเลือกโมเดลและ agent ที่ระบบบันทึกไว้ ช่วยให้ Chorus แนะนำโมเดลสำหรับงานลักษณะเดียวกันได้ทันที (<5ms)")
+                    Text("งานแบบเดียวกันครั้งหน้า Chorus จะเลือกตามนี้")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1145,25 +1047,15 @@ struct LearnedRoutesSheet: View {
                     Image(systemName: search.isEmpty ? "sparkles" : "magnifyingglass")
                         .font(.system(size: 38))
                         .foregroundStyle(.tertiary)
-                    Text(search.isEmpty ? "ยังไม่มีประวัติการเรียนรู้" : "ไม่พบรายการที่ตรงกับ \"\(search)\"")
+                    Text(search.isEmpty ? "ยังไม่มี" : "ไม่พบรายการที่ตรงกับ \"\(search)\"")
                         .font(.callout.weight(.medium))
                     Text(search.isEmpty
-                         ? "เมื่อคุณส่งคำถามหรือเลือกเปลี่ยนโมเดลในกล่องแชท Auto Route จะจดจำไว้เพื่อแนะนำโมเดลที่แม่นยำยิ่งขึ้นในครั้งถัดไป"
+                         ? "เมื่อคุณเปลี่ยนโมเดลที่ Chorus เลือกให้ จะจำไว้ตรงนี้"
                          : "ลองเปลี่ยนคำค้นหาหรือเลือกดู agent ทั้งหมด")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 380)
-
-                    if search.isEmpty && engine.learnedRoutes.isEmpty {
-                        Button {
-                            seedExampleRoutes()
-                        } label: {
-                            Label("สร้างตัวอย่างข้อมูลเพื่อทดสอบ", systemImage: "plus.bubble")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .padding(.top, 6)
-                    }
                 }
                 .padding(32)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1198,7 +1090,7 @@ struct LearnedRoutesSheet: View {
         }
         .frame(minWidth: 640, idealWidth: 700, minHeight: 480, idealHeight: 540)
         .confirmationDialog(
-            "คุณต้องการล้างประวัติที่ Auto Route เรียนรู้ไว้ทั้งหมดหรือไม่?",
+            "ล้างที่จำไว้ทั้งหมด?",
             isPresented: $showClearConfirm,
             titleVisibility: .visible
         ) {
@@ -1207,22 +1099,7 @@ struct LearnedRoutesSheet: View {
             }
             Button("ยกเลิก", role: .cancel) {}
         } message: {
-            Text("เมื่อล้างแล้ว Auto Route จะเริ่มเรียนรู้ใหม่จากคำสั่งและตัวเลือกถัดไปของคุณ")
-        }
-    }
-
-    /// Example routes use whatever the agents actually report (7.19), so the
-    /// seeded history never points at a model id that no longer exists.
-    private func seedExampleRoutes() {
-        let examples: [(prompt: String, agent: String, reason: String)] = [
-            ("ช่วยรีแฟกเตอร์ฟังก์ชันใน Rust ให้เป็น async หน่อย", "claude", "งานเขียนโค้ด Rust ลึกซึ้ง เหมาะกับ Claude"),
-            ("ออกแบบ UI Settings ด้วย SwiftUI บน macOS", "codex", "งานออกแบบ Swift/macOS เหมาะกับ Codex"),
-            ("อธิบายความหมายของ FFI สั้นๆ ให้หน่อย", "antigravity", "คำถามสั้นต้องการคำตอบเร็ว เหมาะกับโมเดลเร็ว")
-        ]
-        for ex in examples {
-            guard let agent = engine.agents.first(where: { $0.id == ex.agent }) else { continue }
-            engine.recordLearnedRoute(workspace: workspace, prompt: ex.prompt, model: agent.defaultModel,
-                                      agent: ex.agent, reason: ex.reason, preset: engine.routePreset)
+            Text("Chorus จะเริ่มจำใหม่จากครั้งถัดไป กู้คืนไม่ได้")
         }
     }
 
@@ -1330,9 +1207,6 @@ struct LearnedRouteCard: View {
 
             // Prompt preview
             VStack(alignment: .leading, spacing: 3) {
-                Text("ข้อความงาน / Prompt:")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
                 Text(route.prompt)
                     .font(.callout)
                     .foregroundStyle(.primary)
@@ -1369,17 +1243,22 @@ struct LearnedRouteCard: View {
 /// it comes from and how it installs all live in `grammars.rs`.
 struct LanguagesSettings: View {
     @EnvironmentObject private var engine: Engine
+    @State private var query = ""
 
     var body: some View {
-        let installed = engine.grammars.filter(\.installed)
-        let available = engine.grammars.filter { !$0.installed }
+        let shown = engine.grammars.filter {
+            query.isEmpty || $0.label.localizedCaseInsensitiveContains(query) || $0.extensions.contains(query.lowercased())
+        }
+        let installed = shown.filter(\.installed)
+        let available = shown.filter { !$0.installed }
+        TextField("ค้นหาภาษา", text: $query, prompt: Text("ค้นหาภาษาหรือนามสกุลไฟล์")).labelsHidden().textFieldStyle(.roundedBorder)
         if let e = engine.grammarError {
             Label(e, systemImage: "exclamationmark.triangle.fill")
                 .font(.callout).foregroundStyle(.orange)
                 .textSelection(.enabled)
         }
         SettingsGroup(title: "ติดตั้งแล้ว (\(installed.count))",
-                      footer: "ภาษาที่ไม่ได้ติดตั้งยังมีสีแบบพื้นฐานจากตัวแยกคำในแอป · ติดตั้งแล้วจะลงสีตามไวยากรณ์จริงด้วย tree-sitter") {
+                      footer: "ภาษาที่ไม่ได้ติดตั้งยังมีสีแบบพื้นฐาน") {
             if installed.isEmpty {
                 SettingsRow(title: "ยังไม่มี", detail: "กดติดตั้งจากรายการด้านล่าง") { EmptyView() }
             }
@@ -1389,7 +1268,7 @@ struct LanguagesSettings: View {
             }
         }
         SettingsGroup(title: "ติดตั้งได้ (\(available.count))",
-                      footer: "ดาวน์โหลด source ของ grammar จาก GitHub แล้ว compile ในเครื่อง — ต้องมี Command Line Tools (`xcode-select --install`) · เก็บที่ ~/.chorus/grammars") {
+                      footer: "ดาวน์โหลดจาก GitHub แล้วสร้างในเครื่องนี้ · ต้องมี Command Line Tools ของ Apple") {
             ForEach(Array(available.enumerated()), id: \.element.id) { i, g in
                 if i > 0 { RowDivider() }
                 row(g)
@@ -1404,7 +1283,8 @@ struct LanguagesSettings: View {
                 Link(destination: URL(string: g.source)!) {
                     Image(systemName: "arrow.up.right.square")
                 }
-                .help(g.source)
+                .help("เปิดหน้าโครงการบน GitHub")
+                .accessibilityLabel("เปิดหน้าโครงการของ \(g.label)")
                 if engine.grammarWorking.contains(g.id) {
                     ProgressView().controlSize(.small)
                     Text(g.installed ? "กำลังลบ…" : "กำลังติดตั้ง…").font(.caption).foregroundStyle(.secondary)

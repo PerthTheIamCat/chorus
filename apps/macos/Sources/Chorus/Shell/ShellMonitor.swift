@@ -9,11 +9,11 @@ struct MonitorTool: View {
     @EnvironmentObject private var engine: Engine
     @StateObject private var model = MonitorModel()
     @StateObject private var projects = ProjectStore()
-    @State private var tab: Tab = .services
+    @State private var tab: Tab = .chorus
     @State private var confirming: MonRow?
 
     enum Tab: String, CaseIterable, Identifiable {
-        case services = "บริการ", chorus = "Chorus", disk = "พื้นที่"
+        case chorus = "Chorus", services = "พอร์ตในเครื่อง", disk = "พื้นที่"
         var id: String { rawValue }
     }
 
@@ -21,10 +21,10 @@ struct MonitorTool: View {
         VStack(spacing: 0) {
             HStack {
                 Picker("แท็บ", selection: $tab) { ForEach(Tab.allCases) { Text($0.rawValue).tag($0) } }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 260)
+                    .pickerStyle(.segmented).labelsHidden().fixedSize()
                 Spacer()
                 if let s = model.snapshot {
-                    Text("Chorus \(MonFormat.bytes(s.chorusFootprint)) · CPU \(Int(s.chorusCpuPct))%")
+                    Text("Chorus ใช้แรม \(MonFormat.bytes(s.chorusFootprint)) · CPU \(Int(s.chorusCpuPct))%")
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
             }
@@ -50,14 +50,14 @@ struct MonitorTool: View {
         .onDisappear { model.setVisible(false) }
         .confirmationDialog("หยุด \(confirming?.name ?? "")?", isPresented: Binding(
             get: { confirming != nil }, set: { if !$0 { confirming = nil } })) {
-            Button("หยุด (SIGTERM)", role: .destructive) {
+            Button("หยุด", role: .destructive) {
                 if let r = confirming { model.stop(r) }
                 confirming = nil
             }
             Button("ยกเลิก", role: .cancel) { confirming = nil }
         } message: {
             if let r = confirming {
-                Text("pid \(r.pid) · \(r.path)").font(.caption)
+                Text("งานที่ยังไม่บันทึกในโปรแกรมนี้อาจหาย · \(r.path)")
             }
         }
     }
@@ -69,18 +69,18 @@ struct MonitorTool: View {
 
     private var services: some View {
         List {
-            Toggle("รวมพอร์ต UDP", isOn: $model.udp)
+            Toggle("แสดงพอร์ต UDP ด้วย", isOn: $model.udp)
             ForEach(model.snapshot?.services ?? []) { s in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(verbatim: "\(s.port)").font(.callout.monospacedDigit().weight(.semibold))
                             Text(s.service?.name ?? s.process.name).font(.callout)
-                            Text(s.reach == "network" ? "เครือข่าย" : "localhost")
+                            Text(s.reach == "network" ? "เครื่องอื่นเข้าถึงได้" : "เฉพาะเครื่องนี้")
                                 .font(.caption2)
                                 .foregroundStyle(s.reach == "network" ? Color.orange : Color.secondary)
                         }
-                        Text("\(s.process.name) · pid \(s.process.pid) · \(originTitle(s.origin))")
+                        Text("\(s.process.name) · \(originTitle(s.origin))")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -96,7 +96,7 @@ struct MonitorTool: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(r.name).font(.callout)
-                    Text("\(MonFormat.role(r.role)) · pid \(r.pid) · \(MonFormat.uptime(r.uptimeS))")
+                    Text("\(MonFormat.role(r.role)) · เปิดมา \(MonFormat.uptime(r.uptimeS))")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -146,12 +146,12 @@ private struct DiskPane: View {
         List {
             if let d = model.disk {
                 Section("ที่ Chorus เก็บ · \(MonFormat.bytes(d.total))") {
-                    row("ledger", d.categories.ledger)
-                    row("checkpoint", d.categories.checkpoints)
-                    row("worktree", d.categories.worktrees)
-                    row("โมเดล local", d.categories.models)
+                    row("บทสนทนา", d.categories.ledger)
+                    row("จุดย้อนกลับ", d.categories.checkpoints)
+                    row("สำเนาแยกของ session", d.categories.worktrees)
+                    row("โมเดลในเครื่อง", d.categories.models)
                     row("ความจำ", d.categories.memory)
-                    row("cache", d.categories.cache)
+                    row("ไฟล์ชั่วคราว", d.categories.cache)
                     row("อื่น ๆ", d.categories.other)
                 }
             } else if model.diskLoading {
@@ -163,16 +163,16 @@ private struct DiskPane: View {
                         ForEach(workspaces, id: \.self) { Text(($0 as NSString).lastPathComponent).tag($0) }
                     }
                 }
-                cleanup("ล้าง blob ที่ไม่มีใครอ้าง", ["action": "blob_gc", "workspace": workspace])
-                cleanup("บีบฐานข้อมูล (vacuum)", ["action": "vacuum", "workspace": workspace])
-                cleanup("แพ็ก checkpoint", ["action": "pack_checkpoints", "workspace": workspace])
+                cleanup("ลบข้อมูลที่ไม่มี session ไหนใช้แล้ว", ["action": "blob_gc", "workspace": workspace])
+                cleanup("ย่อไฟล์บทสนทนา", ["action": "vacuum", "workspace": workspace])
+                cleanup("ย่อจุดย้อนกลับ", ["action": "pack_checkpoints", "workspace": workspace])
                 HStack {
-                    cleanup("ลบ checkpoint เก่ากว่า \(days) วัน", ["action": "prune_checkpoints", "workspace": workspace, "days": days])
+                    cleanup("ลบจุดย้อนกลับที่เก่ากว่า \(days) วัน", ["action": "prune_checkpoints", "workspace": workspace, "days": days])
                     Stepper("", value: $days, in: 1...365).labelsHidden()
                 }
-                cleanup("ลบ worktree ที่เลิกใช้", ["action": "prune_worktrees", "workspace": workspace])
-                cleanup("เอาโมเดลออกจากหน่วยความจำ", ["action": "unload_model"])
-                cleanup("ล้าง cache", ["action": "clear_caches"])
+                cleanup("ลบสำเนาแยกที่เลิกใช้", ["action": "prune_worktrees", "workspace": workspace])
+                cleanup("คืนแรมจากโมเดลในเครื่อง", ["action": "unload_model"])
+                cleanup("ลบไฟล์ชั่วคราว", ["action": "clear_caches"])
                 cleanup("ลบโมเดลที่ดาวน์โหลดไว้", ["action": "delete_models"])
             }
             if let p = preview {

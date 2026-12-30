@@ -3,14 +3,8 @@ import WebKit
 
 /// Generated artifacts run with an opaque origin and no ambient native/browser authority.
 enum ArtifactPreviewSecurity {
-    static let mermaidScriptURL = "https://cdn.jsdelivr.net/npm/mermaid@10.9.8/dist/mermaid.min.js"
-    static let mermaidIntegrity = "sha384-N3QqR/7q+xm3BGX+CBbNI8AUmRRqcsDzToy+0z1NLDI0QmTKW8zvwLvqulJgk3dP"
-    static let mermaidScriptTag = "<script src=\"\(mermaidScriptURL)\" integrity=\"\(mermaidIntegrity)\" crossorigin=\"anonymous\"></script>"
-
-    static func sandboxedHTML(_ html: String, rendererScript: Bool = false) -> String {
-        // Mermaid's trusted template needs its renderer; ordinary artifact scripts are inline only.
-        let renderer = rendererScript ? " \(mermaidScriptURL)" : ""
-        let policy = "default-src 'none'; script-src 'unsafe-inline'\(renderer); style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    static func sandboxedHTML(_ html: String) -> String {
+        let policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
         // srcdoc inherits its parent's CSP; the child may tighten it but cannot relax it.
         let parentPolicy = policy.replacingOccurrences(of: "frame-src 'none'", with: "frame-src about:")
         let child = "<meta http-equiv=\"Content-Security-Policy\" content=\"\(policy)\">" + html

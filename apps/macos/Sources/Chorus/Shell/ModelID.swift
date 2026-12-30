@@ -29,7 +29,33 @@ struct ModelID: Hashable {
     }
 }
 
+/// Reasoning levels in words.
+enum Effort {
+    static func name(_ id: String) -> String {
+        switch id {
+        case "minimal": "น้อยที่สุด"
+        case "low": "น้อย"
+        case "medium": "ปานกลาง"
+        case "high": "มาก"
+        case "xhigh": "มากพิเศษ"
+        case "max", "ultra": "สูงสุด"
+        default: id
+        }
+    }
+}
+
 extension Engine.AgentInfo {
+    /// Why it cannot be used yet.
+    var stateText: String {
+        ready ? "พร้อม" : auth == "needs_login" ? "ต้อง login" : "ยังไม่ได้ติดตั้ง"
+    }
+
+    /// A model as the picker names it; nil when it is only "the default".
+    func modelName(_ id: String?) -> String? {
+        guard let base = id.map({ ModelID($0).base }), !base.isEmpty, base != "default" else { return nil }
+        return baseModels.first { $0.id == base }?.label ?? base
+    }
+
     /// Distinct base models, in the order the agent reported them.
     var baseModels: [(id: String, label: String)] {
         var seen = Set<String>()

@@ -126,8 +126,22 @@ fn weight_of(conn: &Connection, id: i64) -> Option<String> {
         .and_then(|m| m.as_ref().and_then(|m| m.get(&key).cloned()))
 }
 
+/// Which agent is answering in a session right now. Its first ledger row lands
+/// when the turn ends, and people watch the turn. Same process-memory caveat
+/// as [`WEIGHTS`].
+static ANSWERING: std::sync::Mutex<Option<HashMap<RunnerKey, String>>> =
+    std::sync::Mutex::new(None);
+
+pub fn note_answering(conn: &Connection, sess: i64, agent: &str) {
+    if let Ok(mut m) = ANSWERING.lock() {
+        m.get_or_insert_with(HashMap::new)
+            .insert((db_key(conn), sess), agent.to_string());
+    }
+}
+
 /// Summary prefix of a child paused at the wall-time cap. Resuming one of
 /// these restarts the orchestration's clock; any other resume leaves it.
+const CAP: &str = "Orchestration cap reached";
 pub const WALL_TIME_PAUSE: &str = "Orchestration cap reached: wall time";
 
 /// When the wall clock of `parent_sess`'s orchestration was last (re)started,
@@ -733,10 +747,30 @@ fn attach_model(conn: &Connection, sub: &mut Subagent) {
             [child],
             |r| r.get(0),
         );
-        if let Ok(m) = model {
-            sub.model = Some(m);
-        }
+        sub.model = model.ok().or_else(|| {
+            let key = (db_key(conn), child);
+            ANSWERING.lock().ok()?.as_ref()?.get(&key).cloned()
+        });
     }
+}
+
+/// `sub` as a person reads it: the goal without the fields that ride behind
+/// it, and a pause said in words instead of the note the lead gets.
+pub fn for_people(mut sub: Subagent) -> Subagent {
+    sub.task = TaskSpec::split(&sub.task).0.trim().to_string();
+    if let Some(s) = sub.summary.as_deref().filter(|s| s.starts_with(CAP)) {
+        sub.summary = Some(
+            if s.starts_with(WALL_TIME_PAUSE) {
+                "ครบเวลาที่ตั้งไว้แล้ว กด \"ทำต่อ\" เพื่อให้ทำต่อ"
+            } else if s.contains("concurrency") {
+                "รอคิวอยู่: ทำพร้อมกันครบจำนวนที่ตั้งไว้แล้ว กด \"ทำต่อ\" เพื่อเริ่มเลย"
+            } else {
+                "ใช้ agent ย่อยครบจำนวนที่ตั้งไว้แล้ว กด \"ทำต่อ\" ถ้าต้องการเพิ่ม"
+            }
+            .to_string(),
+        );
+    }
+    sub
 }
 
 /// Fetch a single subagent by ID.

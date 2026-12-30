@@ -145,7 +145,7 @@ final class LearnModel: ObservableObject {
                 if r?.ok != true {
                     self.message = r?.error ?? "ทำรายการไม่สำเร็จ"
                 } else if accept {
-                    self.message = "เก็บเป็น skill แล้ว — จะถูกใช้กับทุก agent ในโปรเจกต์นี้ตั้งแต่เทิร์นถัดไป"
+                    self.message = "เก็บเป็น skill แล้ว agent ทุกตัวในโปรเจกต์นี้ใช้ได้ตั้งแต่ข้อความถัดไป"
                 }
                 self.load(workspace: workspace)
             }
@@ -174,56 +174,21 @@ enum LearnIdle {
     }
 }
 
+/// What Chorus noticed in this project's past work. The how-much-by-itself
+/// choice sits above it, in `AskingSettings`.
 struct LearnSettings: View {
     let workspace: String
-    @StateObject private var model = LearnModel()
+    @ObservedObject var model: LearnModel
     @State private var openDraft: String?
 
-    private var autonomy: Binding<String> {
-        Binding(
-            get: { model.state?.autonomy ?? "auto" },
-            set: { model.setAutonomy($0, workspace: workspace) })
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            if workspace.isEmpty {
-                Text("เปิดโปรเจกต์ก่อน แล้วจะเห็นสิ่งที่ Chorus เรียนรู้จากงานในโปรเจกต์นั้น")
-                    .foregroundStyle(.secondary)
-            } else {
-                autonomyGroup
-                draftsGroup
-                outcomesGroup
-                notesGroup
-                if let m = model.message {
-                    Text(m).font(.callout).foregroundStyle(.secondary)
-                        .accessibilityLabel(m)
-                }
-            }
-        }
-        .onAppear { model.load(workspace: workspace) }
-    }
-
-    private var autonomyGroup: some View {
-        SettingsGroup(title: "ให้เรียนรู้เองได้แค่ไหน",
-                      footer: "Skill ที่ร่างจากงานเก่าต้องให้คุณอ่านก่อนเสมอ ไม่ว่าเลือกโหมดไหน — skill ที่ไม่มีคนรีวิวไม่ช่วยให้ agent เก่งขึ้น") {
-            SettingsRow(title: "โหมด",
-                        info: "อัตโนมัติ = จำเลยโดยไม่ต้องกดรับ (ข้อที่มาจากเว็บหรือ session ที่นำเข้ายังต้องถาม) · ถามทุกครั้ง = ทุกอย่างที่เรียนรู้ได้รอให้คุณกดรับ · รับเองเมื่อมีผลเทสต์ผ่าน = บทเรียนที่มีหลักฐานเป็นเทสต์ผ่านถูกรับเลย แต่ของที่มาจากเว็บหรือ session ที่นำเข้ายังต้องถามเสมอ · ปิด = ไม่ร่างอะไรเลย") {
-                Picker("โหมด", selection: autonomy) {
-                    Text("อัตโนมัติ").tag("auto")
-                    Text("ถามทุกครั้ง").tag("ask")
-                    Text("รับเองเมื่อเทสต์ผ่าน").tag("auto_with_tests")
-                    Text("ปิด").tag("off")
-                }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 400)
-            }
-            RowDivider()
-            SettingsRow(title: "เรียนรู้จากงานล่าสุดตอนนี้",
-                        info: "ปกติ Chorus ทำเองเบื้องหลังตอนคุณไม่ได้ใช้งาน ไม่กระทบเทิร์นที่กำลังรัน") {
-                HStack(spacing: 8) {
-                    if model.working { ProgressView().controlSize(.small) }
-                    Button("เรียนรู้ตอนนี้") { model.learnNow(workspace: workspace) }
-                        .disabled(model.working)
+        if !workspace.isEmpty {
+            draftsGroup
+            outcomesGroup
+            if let notes = model.state?.notes, model.state?.notes_enabled == true {
+                SettingsGroup(title: "โน้ตโปรเจกต์", footer: "สรุปด้วยโมเดลในเครื่องจากคำสั่งที่เคยรัน ไม่ใช่จากบทสนทนา") {
+                    Text(notes).font(.callout).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
@@ -231,14 +196,16 @@ struct LearnSettings: View {
 
     private var draftsGroup: some View {
         let drafts = model.state?.drafts ?? []
-        return SettingsGroup(title: drafts.isEmpty ? "ร่าง Skill" : "ร่าง Skill รอคุณดู \(drafts.count) ข้อ",
-                             footer: "ร่างขึ้นเมื่อลำดับคำสั่งเดียวกันเกิดขึ้นในอย่างน้อย 3 session ของโปรเจกต์นี้ และทุก session จบด้วยเทสต์ผ่าน · เก็บแล้วจะอยู่ใน .chorus/skills และฉายให้ทุก agent") {
-            if drafts.isEmpty {
-                SettingsRow(title: "ยังไม่มีร่าง", detail: "เมื่อทำงานซ้ำรูปแบบเดิมหลายรอบ จะมีร่างมาให้ตรงนี้") { EmptyView() }
-            }
-            ForEach(Array(drafts.enumerated()), id: \.element.id) { i, d in
-                if i > 0 { RowDivider() }
-                draftRow(d)
+        return SettingsGroup(title: drafts.isEmpty ? "ร่าง skill จากงานที่ทำซ้ำ" : "ร่าง skill รอคุณดู \(drafts.count) ข้อ",
+                             footer: "ร่างเมื่อทำขั้นตอนเดิมสำเร็จอย่างน้อย 3 session · เก็บแล้วทุก agent ในโปรเจกต์นี้ใช้ได้") {
+            ForEach(drafts) { draftRow($0) }
+            SettingsRow(title: drafts.isEmpty ? "ยังไม่มีร่าง" : "ดูจากงานล่าสุดอีกครั้ง",
+                        detail: "ปกติ Chorus ทำเองตอนคุณไม่ได้ใช้งาน") {
+                HStack(spacing: 8) {
+                    if model.working { ProgressView().controlSize(.small) }
+                    Button("ตรวจตอนนี้") { model.learnNow(workspace: workspace) }
+                        .disabled(model.working)
+                }
             }
         }
     }
@@ -269,49 +236,25 @@ struct LearnSettings: View {
                     .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
+        .padding(.vertical, 4)
         .accessibilityElement(children: .contain)
     }
 
     private var outcomesGroup: some View {
         let o = model.state?.outcomes
-        return SettingsGroup(title: "ผลจริงที่ใช้เลือกโมเดล",
-                             footer: "นับเฉพาะเทิร์นที่มีหลักฐาน: รันเทสต์แล้วผ่าน/ไม่ผ่าน, ถูกย้อนกลับ, หรือต้องส่งต่อเพราะ context เต็ม/ผิดพลาด · ไม่นับตอนส่งต่อเพราะโควตาหมด · ต้องมีอย่างน้อย \(o?.min_samples ?? 5) เทิร์นต่อโมเดลต่อประเภทงานก่อนจะมีผลต่อการเลือก และเลือกได้เฉพาะภายในระดับราคาเดียวกัน") {
-            if let o, o.enabled == false {
-                SettingsRow(title: "ปิดอยู่", detail: "ตั้ง CHORUS_ROUTER_OUTCOMES=off ไว้") { EmptyView() }
-            } else if let o, !o.cells.isEmpty {
-                ForEach(Array(o.cells.enumerated()), id: \.element.id) { i, c in
-                    if i > 0 { RowDivider() }
-                    SettingsRow(title: "\(c.task_label) · \(c.agent)",
-                                detail: c.model) {
-                        HStack(spacing: 8) {
-                            Text("ผ่าน \(c.passed)/\(c.n)").monospacedDigit()
-                            Text(c.steers ? "ใช้ตัดสินใจแล้ว" : "ยังน้อยไป")
-                                .font(.caption)
-                                .padding(.horizontal, 6).padding(.vertical, 2)
-                                .background((c.steers ? Color.green : Color.gray).opacity(0.15), in: Capsule())
-                        }
+        let cells = o?.enabled == false ? [] : o?.cells ?? []
+        return SettingsGroup(title: "โมเดลไหนทำงานแบบไหนได้ผล",
+                             footer: "ใช้ช่วยเลือกโมเดลเมื่อมีผลอย่างน้อย \(o?.min_samples ?? 5) ครั้งต่อโมเดล · นับเฉพาะงานที่รู้ผล เช่น เทสต์ผ่านหรือถูกย้อนกลับ") {
+            if cells.isEmpty {
+                SettingsRow(title: "ยังไม่มีข้อมูล") { EmptyView() }
+            }
+            ForEach(cells) { c in
+                SettingsRow(title: c.task_label, detail: "\(c.agent) · \(c.model)") {
+                    HStack(spacing: 8) {
+                        Text("ผ่าน \(c.passed) จาก \(c.n)").monospacedDigit()
+                        Text(c.steers ? "ใช้เลือกแล้ว" : "ข้อมูลยังน้อย").font(.caption).foregroundStyle(.secondary)
                     }
                 }
-            } else {
-                SettingsRow(title: "ยังไม่มีข้อมูล", detail: "จะเริ่มสะสมเมื่อมีเทิร์นที่รันเทสต์ ถูกย้อนกลับ หรือส่งต่อ") { EmptyView() }
-            }
-        }
-    }
-
-    private var notesGroup: some View {
-        SettingsGroup(title: "โน้ตโปรเจกต์ (ทดลอง)",
-                      footer: "โมเดลในเครื่อง (Ollama) สรุปคำสั่ง build/test ที่เคยใช้ได้ ไฟล์ที่แก้บ่อย และคำสั่งที่ล้มซ้ำ ๆ จากประวัติ ไม่ใช่จากบทสนทนา · ปิดอยู่เป็นค่าเริ่มต้น เปิดโดยตั้ง CHORUS_SUMMARY_MODEL") {
-            if model.state?.notes_enabled != true {
-                SettingsRow(title: "ปิดอยู่", detail: "ยังไม่ได้ตั้ง CHORUS_SUMMARY_MODEL") { EmptyView() }
-            } else if let notes = model.state?.notes {
-                Text(notes)
-                    .font(.callout)
-                    .textSelection(.enabled)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                SettingsRow(title: "ยังไม่มีโน้ต", detail: "จะเขียนให้เมื่อมีประวัติพอและคุณไม่ได้ใช้งาน") { EmptyView() }
             }
         }
     }

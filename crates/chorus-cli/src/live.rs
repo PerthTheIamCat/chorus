@@ -63,11 +63,11 @@ pub fn enabled() -> bool {
     !std::env::var("CHORUS_LIVE_AGENT").is_ok_and(|v| matches!(v.as_str(), "off" | "0" | "false"))
 }
 
-/// Whether the agent's bridge keeps a conversation at all. Antigravity's
-/// starts `agy` anew for every prompt.
+/// Whether the agent's bridge keeps a conversation at all. Antigravity's does
+/// when `agy` has an ACP server; otherwise it starts `agy` anew every prompt.
 pub fn remembers(agent_name: &str) -> bool {
     let n = agent_name.to_lowercase();
-    !(n.contains("antigravity") || n.contains("agy"))
+    !(n.contains("antigravity") || n.contains("agy")) || chorus_acp::agy::remembers()
 }
 
 /// Whether a context of `used` out of `window` leaves room for more turns.
@@ -174,8 +174,9 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_does_not_remember() {
+    fn antigravity_remembers_only_through_its_own_acp_server() {
         assert!(remembers("codex@work") && remembers("claude"));
-        assert!(!remembers("antigravity") && !remembers("agy"));
+        assert_eq!(remembers("antigravity"), chorus_acp::agy::remembers());
+        assert_eq!(remembers("agy"), chorus_acp::agy::remembers());
     }
 }

@@ -12,6 +12,14 @@ struct RoleLibrary: View {
     @State private var creating = false
     @State private var deleting: Engine.AgentRole?
 
+    /// The built-in roles are written in English for the agents that read them.
+    private static let builtin = [
+        "Coordinates complex workflows by breaking down objectives and steering child subagents.": "แตกงานใหญ่เป็นงานย่อย แล้วคุม agent ย่อย",
+        "Codebase exploration, architectural tracing, and root-cause bug diagnosis.": "สำรวจโค้ดและหาต้นเหตุของบั๊ก",
+        "Implements focused code modifications, verifies builds, and runs unit tests.": "แก้โค้ดตามที่มอบหมาย แล้ว build และรันเทสต์",
+        "Audits diffs for correctness, security vulnerabilities, edge cases, and test coverage.": "ตรวจสิ่งที่แก้ หาข้อผิดพลาดและช่องโหว่",
+    ]
+
     var body: some View {
         Group {
             ForEach(roles) { r in
@@ -27,7 +35,7 @@ struct RoleLibrary: View {
                     Label {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(r.name)
-                            Text(r.description).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            Text(Self.builtin[r.description] ?? r.description).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                         }
                     } icon: { Image(systemName: r.iconName) }
                 }

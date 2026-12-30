@@ -4,13 +4,13 @@ import XCTest
 final class TurnNoticeTests: XCTestCase {
     func testSuccessShowsTheFirstLineOfTheReply() {
         let n = TurnNotice.content(lastError: nil, lastReply: "\n  Done: added the tests.\nMore detail", agent: "codex")
-        XCTAssertEqual(n.title, "Chorus: เทิร์นเสร็จแล้ว · codex")
+        XCTAssertEqual(n.title, "Chorus: งานเสร็จแล้ว · codex")
         XCTAssertEqual(n.body, "Done: added the tests.")
     }
 
     func testFailureWinsOverTheReply() {
         let n = TurnNotice.content(lastError: "agent turn: rate limit", lastReply: "old reply", agent: nil)
-        XCTAssertEqual(n.title, "Chorus: เทิร์นล้มเหลว")
+        XCTAssertEqual(n.title, "Chorus: งานไม่สำเร็จ")
         XCTAssertEqual(n.body, "agent turn: rate limit")
     }
 

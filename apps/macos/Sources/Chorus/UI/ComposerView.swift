@@ -1,8 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-// Design board "Session" — the composer: a status line while an agent works
-// (with ⌘. to stop), notices and the prepared handoff, then one card holding the
+// Design board "Session" — the composer: notices and the prepared handoff, then one card holding the
 // field and a single row of choices: attach · Auto→model · คิดลึก · context ring · mic · send. Picking another provider's model
 // prepares the handoff; sending carries it (Rust decides all of it).
 
@@ -11,6 +10,12 @@ struct ComposerView: View {
     @EnvironmentObject private var shell: ShellModel
     @AppStorage(DisplayKey.currency) private var currency = "auto"
     @AppStorage(SettingsKey.thbRate) private var thbRate = ""
+    @AppStorage(MetricsKey.tokPerS) private var showTokPerS = MetricsToggles().tokPerS
+    @AppStorage(MetricsKey.ttft) private var showTtft = MetricsToggles().ttft
+    @AppStorage(MetricsKey.cache) private var showCache = MetricsToggles().cache
+    @AppStorage(MetricsKey.cost) private var showCost = MetricsToggles().cost
+    @AppStorage(MetricsKey.context) private var showContext = MetricsToggles().context
+    @AppStorage(MetricsKey.limit) private var showLimit = MetricsToggles().limit
     @ObservedObject private var voice = VoiceDictationManager.shared
     @FocusState private var focused: Bool
     @State private var picking = false
@@ -49,27 +54,12 @@ struct ComposerView: View {
 
     @ViewBuilder
     private var statusLine: some View {
-        if engine.busy {
-            HStack(spacing: 8) {
-                if let a = engine.liveAgent { ProviderIcon(provider: ProviderTint.provider(of: a), size: 12) }
-                if engine.isQueued {
-                    Text("รอคิว · จะเริ่มเองเมื่อ session อื่นในโฟลเดอร์นี้ทำเสร็จหรือมีช่องว่าง")
-                } else {
-                    Text("\(shell.agentLabel(engine.liveAgent ?? "agent")) กำลังทำงาน · ข้อความถัดไปจะรอคิว")
-                }
-                Spacer()
-                Button { shell.stop() } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "stop.fill").font(.system(size: 8))
-                        Text("หยุด")
-                        Kbd("⌘.")
-                    }
-                }
-                .buttonStyle(QuietButtonStyle(small: true))
-                .keyboardShortcut(".", modifiers: .command)
-            }
-            .font(Typo.caption).foregroundStyle(Palette.text3)
-            .padding(.horizontal, 6)
+        // The thread says who is working; only waiting needs explaining.
+        if engine.busy && engine.isQueued {
+            Label("รอคิว · เริ่มเองเมื่อ session อื่นในโฟลเดอร์นี้ทำเสร็จ", systemImage: "clock")
+                .font(Typo.caption).foregroundStyle(Palette.text3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 6)
         }
     }
 
@@ -78,7 +68,7 @@ struct ComposerView: View {
     private var card: some View {
         VStack(alignment: .leading, spacing: 10) {
             if !shell.attachments.isEmpty || shell.importing > 0 { attachments }
-            TextField(engine.nextHint ?? "สั่งงาน · @ อ้างไฟล์หรือ agent · / คำสั่ง", text: $shell.text, axis: .vertical)
+            TextField(engine.busy ? "พิมพ์ต่อได้เลย ข้อความจะส่งเมื่องานนี้เสร็จ" : engine.nextHint ?? "สั่งงาน · @ อ้างไฟล์หรือ agent · / คำสั่ง", text: $shell.text, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(Typo.body)
                 .lineLimit(2...10)
@@ -155,14 +145,15 @@ struct ComposerView: View {
     @ViewBuilder
     private var sendButton: some View {
         let empty = shell.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && shell.attachments.isEmpty
-        if engine.busy && empty {
+        if engine.busy {
             Button { shell.stop() } label: {
                 Image(systemName: "stop.fill").font(.system(size: 11)).foregroundStyle(.white)
                     .frame(width: 32, height: 32)
                     .background(Palette.bad, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
             .buttonStyle(.plain).help("หยุด (⌘.)").accessibilityLabel("หยุด")
-        } else {
+        }
+        if !engine.busy || !empty {
             Button { shell.send() } label: {
                 Image(systemName: "arrow.up").font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
                     .frame(width: 32, height: 32)
@@ -234,7 +225,9 @@ struct ComposerView: View {
 
     @ViewBuilder
     private var metrics: some View {
-        let chips = MetricsChips.make(engine.metrics, MetricsToggles(currency: currency, thbRate: Money.rate(thbRate)))
+        let chips = MetricsChips.make(engine.metrics, MetricsToggles(
+            tokPerS: showTokPerS, ttft: showTtft, cache: showCache, cost: showCost, limit: showLimit, context: showContext,
+            currency: currency, thbRate: Money.rate(thbRate)))
         if !chips.isEmpty {
             HStack(spacing: 14) {
                 ForEach(chips) { c in
@@ -278,15 +271,15 @@ private struct RouteChip: View {
                             }
                         }
                     } else {
-                        Text(a.auth == "needs_login" ? "ต้อง login ในตั้งค่า" : "ไม่พบ CLI")
+                        Text(a.stateText)
                     }
                 }
             }
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: shell.sessionMode == .orchestra ? "point.3.connected.trianglepath.dotted" : "arrow.triangle.branch")
-                    .font(.system(size: 11))
                 if shell.sessionMode != .manual {
+                    Image(systemName: shell.sessionMode == .orchestra ? "point.3.connected.trianglepath.dotted" : "wand.and.stars")
+                        .font(.system(size: 11))
                     Text(shell.sessionMode == .orchestra ? "Orchestra" : "Auto")
                     Image(systemName: "arrow.right").font(.system(size: 9)).foregroundStyle(Palette.text3)
                 }
@@ -317,8 +310,8 @@ private struct RouteChip: View {
         switch shell.routeStatus {
         case .thinking(_, let n): return "Auto กำลังเทียบ \(n) ตัวเลือกกับงานนี้"
         case .chosen(let agent, let model, let effort, _, let reason) where shell.sessionMode != .manual:
-            return "Auto เลือก \(agent) \(model)\(effort.isEmpty ? "" : " · คิด \(effort)")\n\(reason)"
-        default: return "เลือกโมเดล · เลือกของเจ้าอื่น = เตรียมส่งไม้ให้ทันที"
+            return "Auto เลือก \(agent) \(model)\(effort.isEmpty ? "" : " · คิด\(Effort.name(effort))")\n\(reason)"
+        default: return "เลือก agent และโมเดล · เปลี่ยนเจ้าได้กลางงาน ตัวใหม่รู้เรื่องที่คุยไว้"
         }
     }
 
@@ -345,11 +338,11 @@ private struct EffortChip: View {
             Menu {
                 ForEach(levels, id: \.self) { e in
                     Toggle(isOn: Binding(get: { id.effort == e }, set: { if $0 { shell.choose(ModelID.compose(id.base, e)) } })) {
-                        Text(e)
+                        Text(Effort.name(e))
                     }
                 }
             } label: {
-                Text("คิดลึก · \(id.effort ?? levels.first ?? "")")
+                Text("คิด\(Effort.name(id.effort ?? levels.first ?? ""))")
                     .font(.system(size: 12.5)).foregroundStyle(Palette.text2)
                     .padding(.horizontal, 10).frame(height: 28)
                     .overlay(Capsule().strokeBorder(Palette.line))
@@ -376,7 +369,7 @@ private struct ContextRing: View {
                 .frame(width: 16, height: 16)
                 Text("\(Int(pct.rounded()))%").font(Typo.tiny.monospacedDigit()).foregroundStyle(Palette.text3)
             }
-            .help("คอนเท็กซ์ใช้ไป \(Int(pct.rounded()))%")
+            .help("บทสนทนาใช้พื้นที่ของโมเดลไป \(Int(pct.rounded()))%")
             .accessibilityElement(children: .combine)
         }
     }
@@ -395,14 +388,14 @@ private struct HandoffStrip: View {
         case .preparing(let to):
             Strip(tone: .neutral) {
                 ProgressView().controlSize(.small)
-                Text("กำลังเตรียมส่งไม้ให้ \(shell.agentLabel(to))… พิมพ์ต่อได้เลย")
+                Text("กำลังเตรียมส่งงานต่อให้ \(shell.agentLabel(to))… พิมพ์ต่อได้เลย")
             }
         case .ready(let p):
             Strip(tone: .accent) {
                 ProviderIcon(provider: p.to ?? "", size: 13)
-                Text("พร้อมส่งไม้ให้ \(shell.agentLabel(p.to ?? "")) · ทำแล้ว \((p.done ?? []).count) · ค้าง \((p.pending ?? []).count)")
+                Text("ข้อความถัดไปจะส่งงานต่อให้ \(shell.agentLabel(p.to ?? "")) · ทำแล้ว \((p.done ?? []).count) · ค้าง \((p.pending ?? []).count)")
                 Spacer()
-                Button("ดู brief") { showBrief = true }
+                Button("ดูสรุปที่ส่ง") { showBrief = true }
                     .buttonStyle(QuietButtonStyle(small: true))
                     .popover(isPresented: $showBrief) {
                         ScrollView {
@@ -416,7 +409,7 @@ private struct HandoffStrip: View {
         case .failed:
             Strip(tone: .warn) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.warn)
-                Text("เตรียมส่งไม้ไม่สำเร็จ ส่งข้อความได้ตามปกติ ระบบจะสรุปให้ตอนส่ง")
+                Text("เตรียมสรุปงานไม่สำเร็จ ส่งข้อความได้ตามปกติ")
             }
         }
     }
@@ -430,10 +423,25 @@ private struct Notices: View {
     var body: some View {
         VStack(spacing: 6) {
             if let err = engine.lastError, !err.isEmpty {
+                let plain = Engine.explain(err)
                 Strip(tone: .warn) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.warn)
-                    Text(err).lineLimit(3).textSelection(.enabled)
+                    Text(plain.text).lineLimit(3).textSelection(.enabled)
                     Spacer()
+                    if let detail = plain.detail {
+                        Button("รายละเอียด") { showDetail = true }
+                            .buttonStyle(QuietButtonStyle(small: true))
+                            .popover(isPresented: $showDetail) {
+                                ScrollView {
+                                    Text(detail).font(Typo.monoSmall).textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                                }
+                                .frame(width: 420, height: 180)
+                            }
+                    }
+                    if plain.retry && !shell.lastPrompt.isEmpty && !engine.busy {
+                        Button("ลองอีกครั้ง") { shell.retry() }.buttonStyle(SecondaryButtonStyle(small: true))
+                    }
                     Button { engine.lastError = nil } label: { Image(systemName: "xmark") }
                         .buttonStyle(IconButtonStyle()).accessibilityLabel("ปิด")
                 }
@@ -450,20 +458,38 @@ private struct Notices: View {
                 Strip(tone: .neutral) { Image(systemName: "info.circle"); Text(hint) }
             }
             if limited {
+                let name = shell.agentLabel(shell.agent(for: shell.model)?.id ?? "")
                 Strip(tone: .warn) {
                     Image(systemName: "gauge.with.dots.needle.100percent").foregroundStyle(Palette.warn)
-                    Text("\(shell.agentLabel(shell.agent(for: shell.model)?.id ?? "")) ติดลิมิต เลือกโมเดลอื่นหรือกดส่งไม้ ข้อความที่พิมพ์ไว้ไม่หาย")
-                    Spacer()
-                    Button("ส่งไม้…") { shell.showHandoff = true }.buttonStyle(SecondaryButtonStyle(small: true))
+                    if let next = standIn {
+                        Text("\(name) ติดลิมิต")
+                        Spacer()
+                        Button("ใช้ \(next.label) ต่อ") { shell.choose(next.defaultModel) }
+                            .buttonStyle(SecondaryButtonStyle(small: true))
+                    } else {
+                        Text("\(name) ติดลิมิต ยังไม่มี agent อื่นที่พร้อมใช้")
+                        Spacer()
+                        Button("เพิ่ม agent…") { RootView.openSettings() }.buttonStyle(SecondaryButtonStyle(small: true))
+                    }
                 }
             }
         }
     }
 
-    private var limited: Bool {
-        guard let id = shell.agent(for: shell.model)?.id else { return false }
+    @State private var showDetail = false
+
+    private var limited: Bool { shell.agent(for: shell.model).map { isLimited($0.id) } ?? false }
+
+    private func isLimited(_ id: String) -> Bool {
         let own = engine.accounts.filter { $0.agent == id }
         return !own.isEmpty && own.allSatisfy(\.limited)
+    }
+
+    /// Who can go on instead: the one that already took over, else the first ready.
+    private var standIn: Engine.AgentInfo? {
+        let id = shell.agent(for: shell.model)?.id
+        let free = engine.agents.filter { $0.ready && $0.id != id && !isLimited($0.id) }
+        return free.first { $0.id == engine.lastAnsweringAgent } ?? free.first
     }
 }
 

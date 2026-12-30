@@ -65,7 +65,7 @@ relay auto-failover 429/quota · compare (fork ต่อ agent) · projector เ
 
 **ยังต้องเพื่อน (แต่ไม่บล็อกอะไร)**:
 - **Gemini CLI — เอาออกแล้ว (20 ต.ค. 2026)** ไม่เคยมีใน `list_agents` ไม่ได้ติดตั้งบนเครื่องเพื่อน และไม่เคยถูกทดสอบ ฝั่ง Google ใช้ **Antigravity (`agy`)** ผ่าน `antigravity-acp` · การนำเข้า transcript ของ Gemini CLI (7.23) ยังอยู่
-- **ทดสอบกับ agent จริงทั้ง flow** — `scripts/smoke-real-agents.sh [claude codex antigravity]` บน Mac ที่ login แล้ว: เขียนไฟล์ได้ · agent ตัวที่สองรู้ว่าตัวแรกทำอะไร (จาก ledger) · relay ข้าม bridge ที่พัง — **ผ่านครบบน Mac ของเพื่อน 20 ต.ค. 2026** (claude/codex/antigravity เขียนไฟล์ได้ · codex รู้ไฟล์ของ claude จาก ledger · claude พัง → relay ไป codex) · ที่เจอระหว่างทาง: `~/.codex/config.toml` ตั้ง `gpt-6-astra` ซึ่งบัญชี ChatGPT ใช้ไม่ได้ (codex ตอบเป็นข้อความ `end_turn` ไม่ใช่ error → เดิม failover ไม่ทำงาน · แก้แล้วด้วย `handoff::is_refused_configuration` เฉพาะคำตอบสั้น ≤ 400 ตัวอักษร) · Antigravity ต้องเขียน `~/.gemini` ได้ และ bridge ต้องรับโหมด (`--dangerously-skip-permissions` เฉพาะโหมด agent) · โหมด "ถามก่อน" Antigravity ยังเขียนไม่ได้ (headless ถามสิทธิ์ไม่ได้)
+- **ทดสอบกับ agent จริงทั้ง flow** — `scripts/smoke-real-agents.sh [claude codex antigravity]` บน Mac ที่ login แล้ว: เขียนไฟล์ได้ · agent ตัวที่สองรู้ว่าตัวแรกทำอะไร (จาก ledger) · relay ข้าม bridge ที่พัง — **ผ่านครบบน Mac ของเพื่อน 20 ต.ค. 2026** (claude/codex/antigravity เขียนไฟล์ได้ · codex รู้ไฟล์ของ claude จาก ledger · claude พัง → relay ไป codex) · ที่เจอระหว่างทาง: `~/.codex/config.toml` ตั้ง `gpt-6-astra` ซึ่งบัญชี ChatGPT ใช้ไม่ได้ (codex ตอบเป็นข้อความ `end_turn` ไม่ใช่ error → เดิม failover ไม่ทำงาน · แก้แล้วด้วย `handoff::is_refused_configuration` เฉพาะคำตอบสั้น ≤ 400 ตัวอักษร) · Antigravity ต้องเขียน `~/.gemini` ได้ และ bridge ต้องรับโหมด (`--dangerously-skip-permissions` เฉพาะโหมด agent)
 - **Claude bridge** — `@agentclientprotocol/claude-agent-acp` (เดิมอยู่ใต้ `@zed-industries` รุ่นนั้นหยุดที่ Opus 4.6) · ติดตั้งไว้ใน `~/.chorus/bridges` (7.39) · เปลี่ยนเองได้ด้วย `CHORUS_CLAUDE_BRIDGE`
 - **Ollama compaction** — ใช้ได้จริงแล้วผ่าน `chorus compact` (ไม่อยู่บน turn path อีกต่อไป) · `brew install ollama && ollama pull qwen2.5:3b` แล้วตั้ง `CHORUS_SUMMARY_MODEL`
 - **embedding + sqlite-vec** — ต้องตัดสิน dep (MLX / `NLEmbedding` / sqlite-vec)
@@ -176,6 +176,7 @@ crates/chorus-acp/src/bin/acp_probe.rs  สไปก์ที่ 1 (probe)
 crates/chorus-ffi/src/lib.rs           C ABI: engine_open/reopen/run_turn/events_since/handoff (+ include/chorus.h)
 apps/macos/Sources/Chorus/             SwiftUI shell — ChorusApp / ContentView / Engine (glue เท่านั้น)
 crates/chorus-acp/examples/codex_smoke.rs  ยิง CodexAgent กับ bridge จริง (ต้อง codex login)
+apps/ios · apps/android · apps/mobile-mock  แอปมือถือและ Mac จำลอง (7.45)
 evals/handoff/                          สไปก์ที่ 2 (README + เกณฑ์ + score.py + cases)
 ```
 
@@ -209,7 +210,7 @@ evals/handoff/                          สไปก์ที่ 2 (README + เ
 | MCP body | เพดาน 64 KB → 413 · `Origin` ใด ๆ → 403 · read timeout 30 นาที | `vec![0u8; content_length]` ตาม header = OOM จาก header บรรทัดเดียว · Origin guard คือกัน DNS-rebinding ตามที่ MCP spec แนะนำ |
 | plan mode | เทิร์นปกติ + `Policy::ReadOnly` + `PLAN_MODE_GUIDANCE` ต่อท้าย prompt (ไม่ลง ledger) · อนุมัติ = ส่ง `PLAN_APPROVED_PROMPT` ด้วยสิทธิ์ปกติของ user | ใช้ sandbox ที่มีอยู่บังคับ ไม่ใช่คำขอร้อง · ข้อความอนุมัติอยู่ใน ledger เพื่อให้ agent ถัดไปรู้ว่าแผนผ่านแล้ว |
 | rewind | ย้อนแชท = `ledger::fork` ก่อนข้อความนั้น (ไม่ลบ) · ย้อนไฟล์ = sha ของ turn guard ที่ bind กับ seq ของข้อความ user (`checkpoint_turn`) + snapshot ก่อนย้อนเป็น backup | ledger เป็น SoT (2.2) — `CheckpointDag::rewind_to_seq` เดิมใช้ `DELETE FROM event` ตอนนี้แอปไม่เรียกแล้ว **อย่ากลับไปใช้** |
-| browser | **extension ของแต่ละเจ้า ไม่ใช่ browser ของเรา** (เพื่อนตัดสิน 20 ต.ค. 2026 — เอา Playwright ออกแล้ว) · Claude = `CLAUDE_CODE_ENABLE_CFC=1` บน bridge (`provider_browser_env`) · Codex: extension มีเฉพาะในแอป Codex · Google ในแอปคือ **Antigravity (`agy`)** ไม่ใช่ Gemini CLI — มี browser subagent ในตัว ไม่ต้องเปิดอะไรจากเรา แต่ยังไม่ได้ทดสอบว่ารันได้ใต้ `--input-format stream-json` + Seatbelt · Chrome DevTools ยังอยู่ใน catalog (`--isolated --no-usage-statistics --no-performance-crux`) | **ห้ามเปิดให้ Seatbelt เขียน `NativeMessagingHosts/`** — Chrome รัน binary ที่ manifest ชี้นอก sandbox = ทางหนี sandbox ให้ user รัน `claude --chrome` ใน Terminal เองครั้งแรก |
+| browser | **browser ในแอป (WebKit) ที่ agent ขับและคนดูในแผงพรีวิว** (เพื่อนตัดสิน 30 ธ.ค. 2026 แทน "extension ของแต่ละเจ้า" ของ 20 ต.ค.) · MCP tool `browser` (`chorus-core/src/browser.rs` + `browser/page.js`,`record.js`) ตัดสินใจทุกอย่าง · Swift (`Shell/Browser.swift`) แค่ทำตามสั่ง · เว็บในเครื่องเปิดได้เลย เว็บนอกถามครั้งเดียวต่อ session · รหัสกรอกด้วยชื่อ (`fill_secret`) ลงช่องรหัสผ่านเท่านั้น · Claude ยังใช้ extension ของมันได้ (`provider_browser_env`) | **ห้ามเปิดให้ Seatbelt เขียน `NativeMessagingHosts/`** — Chrome รัน binary ที่ manifest ชี้นอก sandbox = ทางหนี sandbox · browser ของแต่ละเจ้าใช้ไม่ได้เหมือนกันทุกตัว และ Chrome ใต้ Seatbelt เปิดหน้าไม่ได้ (7.43) |
 | computer use | MCP tool `computer` ของ Chorus เอง (`chorus-core/src/computer.rs`) ไม่ใช้ community server · CoreGraphics + `screencapture`/`sips` ไม่มี dep ใหม่ | สิทธิ์ TCC อยู่กับ Chorus.app เท่านั้น · ทุก action ผ่าน gate: ปิดเป็นดีฟอลต์ · read-only/plan/orchestrator = ดูได้อย่างเดียว · ถามก่อน = ถามทุก action ผ่าน callback เดียวกับ permission · cap 300/เทิร์น · `TurnGuard` ปิด gate เมื่อเทิร์นจบ |
 | คุมแอปโดยไม่ใช้เมาส์ | MCP tool `app` (Accessibility) · อนุญาตรายแอปจนจบเทิร์น เห็นเฉพาะหน้าต่างของแอปนั้น · `blocked()` ห้ามแอปรหัสผ่าน/System Settings/Terminal/โปรแกรมเขียนโค้ด/แอป AI อื่น/Chorus · ช่องรหัสผ่านไม่อ่านและไม่กรอก | Perth เลือก 29 ธ.ค. 2026 |
 | agent นอก Chorus | `outside.rs`: MCP HTTP ที่ `127.0.0.1:47831` (`CHORUS_OUTSIDE_PORT`) มีแค่ tool `app` · ผู้ใช้จับคู่ใน Settings ได้ token ครั้งเดียว ดิสก์เก็บแค่ BLAKE3 (`~/.chorus/outside-agents.json`, 0600) · ไม่มีใครจับคู่ = ไม่เปิดพอร์ต · สิทธิ์ผูกกับ MCP session หมดเมื่อว่าง 5 นาที/ถอน/กดหยุด (หยุด = ปฏิเสธต่ออีก 60 วิ) | Perth เลือก 29 ธ.ค. 2026 · แอปต้องเปิดอยู่เพราะสิทธิ์ TCC กับคนตอบอยู่ที่นั่น · ไม่ให้ `computer` เพราะเป็นเมาส์จริงของผู้ใช้ |
@@ -564,7 +565,7 @@ cache ใน `RepoMapCache` (หน่วยความจำ ไม่ลง�
 - แถบลอย/เคอร์เซอร์ของ agent (`AppControlOverlay.swift`) เป็น non-activating panel: กดอนุญาตแล้ว Chorus ไม่ขึ้นหน้า
 - **agent นอก Chorus** (ลองกับ Claude Code 2.1.352 และ codex-cli 0.180 จริงแล้ว): `codex exec` ยกเลิก MCP call เองถ้าไม่ตั้ง `default_tools_approval_mode = "approve"` — ข้อความตั้งค่าที่เราให้ใส่ไว้แล้วเพราะ Chorus ถามเอง · ไม่ตอบใน 120 วิ = ปฏิเสธ (คำถามถือ `DESK` อยู่ ไม่ให้ agent ใน Chorus ค้าง) · โปรแกรมเขียนโค้ด/แอป AI ถูกห้ามเพราะ agent กดอนุมัติคำขอของตัวเองในนั้นได้
 - **`set_memory_db` เคยสร้าง MCP server ใหม่บน `memory.db` ที่ไม่มี session** → ทุก session ในแอปเหลือแค่ `memory_propose` (CLI/เทสต์ไม่เจอเพราะไม่ผูกโปรเจกต์) · ตอนนี้เปลี่ยนแค่ที่เก็บความจำผ่าน `McpServer::set_memory_db` — tool ใหม่ต้องลองในแอปจริงที่ผูกโปรเจกต์ ไม่ใช่แค่ harness
-- **ยังไม่แก้ (เฉพาะ `computer`):** กดอนุญาตในหน้าต่าง Chorus ทำให้ Chorus มาอยู่หน้าสุด คลิกถัดไปอาจโดน Chorus เองแทนแอปเป้าหมาย · Antigravity ไม่ได้รับ MCP ของเรา
+- **ยังไม่แก้ (เฉพาะ `computer`):** กดอนุญาตในหน้าต่าง Chorus ทำให้ Chorus มาอยู่หน้าสุด คลิกถัดไปอาจโดน Chorus เองแทนแอปเป้าหมาย
 - ทดสอบโดยไม่ส่งจอจริงให้โมเดล: เปิดหน้าต่างทึบเต็มจอ แล้วให้ harness ตายทันทีที่หน้าต่างหาย
 
 - action ตามคำศัพท์ของ computer-use tool ของ Anthropic (`left_click`, `key` แบบ `cmd+s`, `coordinate` เป็น pixel ของ screenshot)
@@ -688,7 +689,7 @@ cache ใน `RepoMapCache` (หน่วยความจำ ไม่ลง�
 ### 7.39 agent เปิดค้างระหว่างเทิร์น — `chorus-cli/src/live.rs` (29 ธ.ค. 2026 · ลองกับ Codex/Claude จริงผ่าน FFI ใต้ Seatbelt)
 
 - หลังเทิร์นที่จบดี โปรเซสของ agent อยู่ต่อ (หนึ่งตัวต่อ session, รวมทั้งแอปไม่เกิน 2, ว่าง 10 นาทีปิด) เทิร์นถัดไปส่งเฉพาะแถว ledger/ความจำ/คำแนะนำที่มันยังไม่เห็น · **ledger ยังเป็นความจริงเดียว: สงสัยเมื่อไหร่ให้ทิ้งแล้วเริ่มจาก context เต็ม** · เปิดเฉพาะแอป (`set_keep_agents` ใน FFI) · ปิดด้วย `CHORUS_LIVE_AGENT=off`
-- ไม่ใช้ตัวเดิมเมื่อ: เปลี่ยน agent/สิทธิ์/env, กดหยุด, ย้อนไฟล์, fact ที่เคยบอกไปถูกลบหรือแก้, context เกิน 70% หรือไม่รู้ขนาด, มีคำสั่งค้างเบื้องหลัง (`strays.rs`), Antigravity (bridge เปิด `agy` ใหม่ทุก prompt)
+- ไม่ใช้ตัวเดิมเมื่อ: เปลี่ยน agent/สิทธิ์/env, กดหยุด, ย้อนไฟล์, fact ที่เคยบอกไปถูกลบหรือแก้, context เกิน 70% หรือไม่รู้ขนาด, มีคำสั่งค้างเบื้องหลัง (`strays.rs`), Antigravity รุ่นที่ไม่มี `agy acp` (7.44)
 - ทางส่งข้อความใหม่ต้องส่ง `TurnText { full, new }`: `new: None` = เริ่มใหม่เสมอ (handoff, reviewer) · ข้อความที่เพิ่มท้าย prompt ต้องอยู่ใน `sections` ไม่งั้นถูกส่งซ้ำทุกเทิร์น
 - taint ติดไปกับโปรเซส ไม่ใช่กับเทิร์น · agent ที่ตายก่อนส่งเฟรมแรกถูกลองใหม่หนึ่งครั้งด้วย context เต็ม
 - bridge: `chorus-acp/src/bridges.rs` ตรึงเวอร์ชันไว้ ติดตั้งเองเบื้องหลังครั้งแรก (`CHORUS_BRIDGE_INSTALL=off` ปิด) · ลำดับที่หา: env, ที่ติดตั้งไว้, PATH, `npx` · **ขยับเวอร์ชันต้องลองกับ agent จริงก่อน** · Claude รุ่นนี้บอกรายชื่อโมเดลทาง `configOptions` เท่านั้น และค่าใช้จ่ายเป็นยอดสะสมของโปรเซส
@@ -704,6 +705,55 @@ cache ใน `RepoMapCache` (หน่วยความจำ ไม่ลง�
 - login เสร็จ = ทิ้ง agent ที่เปิดค้างของบัญชีนั้นกับตัวที่อุ่นไว้ทั้งหมด (ยังถือ login เก่าอยู่)
 - login ที่ถูกปฏิเสธจำแยกตามบัญชี (`claude@work` ไม่ใช่ `claude`) · Antigravity ไม่มีทางรู้ว่า login อยู่ไหม จึงขึ้น "พร้อม" จนกว่าเทิร์นจะล้ม
 - โปรเซสลูกใหม่ทุกตัวต้องผ่าน `chorus_acp::own_group` (กลุ่มของตัวเอง + ล้าง signal mask) ไม่งั้นปุ่มยกเลิกไม่ถึง
+
+### 7.41 รอบ QA ทั้งแอป — กับดักที่เจอ (30 ธ.ค. 2026 · ลองในแอปกับ agent ปลอม)
+
+- **เธรดแชตห้ามใช้ `LazyVStack`**: มันเดาความสูงแถวแล้วแก้ตำแหน่งเลื่อนเอง พอหน้าเลื่อนตามคำตอบ การแก้วนไม่จบในเฟรมเดียว = หน้าต่างค้าง 80–100% CPU (sample เห็นแต่ `ScrollViewCommitMutation`/`LazySubviewPlacements` ไม่มีโค้ดเรา จึงกันจากฝั่งเราไม่ได้) · ใช้ `VStack` ที่วาด 60 แถวท้าย + ปุ่ม "ดูข้อความก่อนหน้า" · `TailGuard` ยังกันกรณี scroll bar ทำให้ข้อความตัดบรรทัดใหม่สลับไปมา · ทำซ้ำได้ด้วย session ใหม่ในโปรเจกต์ที่ยังไม่มีการแก้ แล้วให้ agent แก้ไฟล์ — ลองหลายรอบก่อนบอกว่าหาย
+- หยุดเทิร์นกลางคัน = เก็บสิ่งที่ทำไปแล้วลง ledger (`keep_partial` + `STOPPED_NOTE`) ห้ามกลับไปทิ้ง
+- ข้อความผิดพลาดที่ผู้ใช้เห็นผ่าน `chorus-core/src/plain_error.rs` (`chorus_explain_error`) — logic อยู่ Rust
+- สวิตช์ใน Settings ต้องมีคนอ่านค่า: เคยมี 7 ตัวที่ไม่มีผล และ "เชื่อถือโปรเจกต์" เขียน key ที่ไม่มีใครอ่าน · ตอนนี้เขียน `trusted-projects.json` ผ่าน `chorus_set_project_trusted`
+- `Checkpoint::apply_reverse` ตัดบรรทัดว่างท้าย patch ก่อน ไม่งั้น hunk สุดท้ายถูกปฏิเสธเสมอ
+- `chorus_working_diff` มี `uncommitted` (null = ไม่ใช่ git) แยกจาก diff เทียบ base ของ session ซึ่งยังมีอยู่หลัง commit
+- กดสวิตช์ SwiftUI ผ่าน Accessibility (AXPress) ตอบ ok แต่ค่าไม่เปลี่ยน — ทดสอบสวิตช์ต้องคลิกจริง
+
+### 7.42 ภาพทีม, การแสดงผล, สิ่งที่ถูกถาม (30 ธ.ค. 2026 · ลองในแอปกับ agent ปลอม)
+
+- คำถาม/คำขอทุกแบบจดลง ledger เป็น `Decision` marker `chorus:asked ` (`journal::note_asked`: ask_user, variants, request_secret, permission, computer) — secret จดแค่ชื่อ ห้ามจดค่า · Swift วาดด้วย `UI/AskedCard.swift` และวางไว้ตรงที่ agent เรียก (`ThreadView.fold`)
+- ป้ายว่าใครเป็นเจ้าของเครื่องมือดูจากชื่อ tool (`ToolStep.Owner`) เพิ่ม MCP tool ของเราแล้วต้องเพิ่มชื่อไทยใน `ChorusTool.of`
+- mermaid/KaTeX อยู่ใน `Resources/Rich/` (MIT, ~6 MB, ไม่ใช้ CDN) วาดใน WKWebView ซ่อนแล้วเก็บเป็นภาพ (`RichRenderer`) · ต้องโหลดฟอนต์ทุกตัวก่อนวาดสูตร ไม่งั้นตัวอักษรหาย · วาดเฉพาะบล็อกที่ข้อความมาครบแล้ว · HTML ของ agent รันในหน้าที่ต่อเน็ตและอ่านไฟล์ไม่ได้
+- ภาพทีม (`OrchestraStage.swift`) เป็น Core Animation ล้วน · เทสต์คลิก/ลากต้อง `orderFrontRegardless` ก่อน ไม่งั้น `NSWindow.sendEvent` ไม่ส่งต่อ
+- ใครกำลังตอบอยู่: `Session::answering` จดในหน่วยความจำ (`agent_control::note_answering`) และ push `agent` — ledger ของลูกว่างจนกว่าเทิร์นจบ
+- `Composer.previewTarget` เป็นของ session ไม่ใช่ของหน้าต่าง
+
+### 7.43 browser กับที่เก็บรหัส — สิ่งที่วัดได้ (30 ธ.ค. 2026 · Codex และ Claude จริงผ่าน CLI)
+
+- Chrome DevTools ใน catalog **ใช้ไม่ได้ใต้ Seatbelt** (`Requesting main frame too early!` — นอก sandbox เปิดหน้าเดียวกันได้) แต่ต่อ Chrome ที่เปิดอยู่นอก sandbox ด้วย `--browserUrl` ได้ครบถึง login
+- ก่อนมี `fill_secret` ค่าถึง agent เป็น env เท่านั้น: Codex จึง `printf` ค่าออกมา (provider เห็นค่า, ledger ไม่มีค่า) ส่วน Claude เขียนค่าลงไฟล์ชั่วคราวในโปรเจกต์แล้วลบ
+- Seatbelt ห้ามเขียน `~/Library/Keychains` → Claude ใต้ Chorus บันทึก token ที่ต่ออายุไม่ได้ (`Failed to refresh OAuth token: can't save to the Keychain`) login ใหม่จากแอปแก้ได้เพราะรันนอก sandbox
+
+- **`:hover` ไม่ติดเมื่อหน้าต่าง Chorus ไม่ได้อยู่หน้าสุด** (WebKit ข้ามถ้าไม่มีปุ่มเมาส์กดอยู่) → ส่ง `leftMouseDragged` แทน `mouseMoved` เสมอ (`isKeyWindow`/`NSApp.isActive` เชื่อไม่ได้) เทสต์ `testPointingAtSomethingHoversIt`
+- ลองจริงแล้ว: Antigravity login ด้วยรหัสที่เก็บไว้ · Claude ครบ 12 อย่าง (console, แนบ/ดาวน์โหลดไฟล์, แท็บ, alert, network, ขนาดจอ, โหมดมืด, ลาก, JavaScript, hover)
+
+### 7.44 Antigravity ผ่าน ACP ของมันเอง + เวลาของเทิร์น (30 ธ.ค. 2026 · agy 1.6.5 ใต้ Seatbelt)
+
+- `antigravity-acp` เช็ค `agy acp --help` ถ้ามีก็ส่งต่อให้ `agy acp` ทั้งหมด (`pass_through`, ปิดด้วย `CHORUS_AGY_ACP=off`) แปลแค่โหมด, id โมเดล (`x[high]` ↔ `x-high`) และชื่อ tool · ได้ MCP ของ Chorus, เปิดค้างระหว่างเทิร์น และเห็นขั้นตอนสด · รุ่นเก่ายังใช้ print mode
+- **ห้ามใช้โหมด `auto` ของ agy** — มันเปิด sandbox ของตัวเอง ซึ่ง macOS ไม่ให้ซ้อนใน Seatbelt (`sandbox_apply: Operation not permitted`) ใช้ `accept-edits` แล้ว `taint_gate` (`walled`) อนุญาตแทนคน เพราะ Seatbelt กั้นอยู่แล้ว ยกเว้นทางออกนอกเครื่องหลังอ่านของภายนอก
+- ชื่อ MCP call ของ agy คือ `MCP Tool x` kind `execute` → `name_call` เปลี่ยนเป็น `mcp__<server>__<tool>` kind `other` ไม่งั้นถูกนับเป็นคำสั่ง shell
+- Claude ส่ง argument ของ tool มาใน update ที่**ไม่มี title** — `named_call(update, known)` ต้องใช้ชื่อเดิม ไม่งั้นแถวขึ้นแค่ "ใช้เบราว์เซอร์" และ loop guard เตือนผิด
+- เทิร์นไม่มีเพดาน 10 นาทีแล้ว (เคยตัด Antigravity กลางงาน และนับเวลารอคนตอบด้วย): เงียบ 4 นาที หรือ 30 นาทีถ้ามี tool ค้าง = หยุด (`idle_timeout`) · เพดานรวม 24 ชม.
+
+### 7.45 แอปมือถือ — `apps/ios`, `apps/android` (30 ธ.ค. 2026 · เขียนโดย Codex และ Antigravity ใน Chorus)
+
+- มือถือเป็น**หน้าต่างของ Mac**: ไม่มี agent, ledger หรือ login อยู่บนเครื่อง · สัญญาอยู่ที่ `docs/mobile/api.md` แก้ที่นั่นก่อนแล้วค่อยแก้สองแอปกับ `apps/mobile-mock/server.py`
+- ฝั่ง Mac = `chorus-daemon/src/mobile.rs` รันในโปรเซสของแอป (ไม่ใช่ `chorusd`) ผ่าน FFI `chorus_mobile_start`/`chorus_mobile_json` · พอร์ต 47832 (`CHORUS_MOBILE_PORT`) เป็น HTTP ธรรมดา เปิดแค่ 127.0.0.1 **ห้ามเปิดออกเครือข่าย** · token เก็บเป็น BLAKE3 ใน `~/.chorus/phones.json` (0600)
+- อ่านจาก ledger โดยตรง ส่วนการเขียน (ส่ง/ตอบ/หยุด) กลับไปที่ Swift (`Phones.swift`) ให้วิ่งทางเดียวกับที่คนกดเอง · ข้อความจากมือถือไม่เปลี่ยน session บนจอ Mac
+- ทางเข้าจากมือถือ = Wi-Fi/LAN เดียวกัน (Perth เลือก 30 ธ.ค. 2026 แทน Tailscale): `PhoneDoor.swift` เปิด TLS ที่พอร์ตถัดไป (47833) บนที่อยู่ private ของ `en*` แล้วส่งไบต์ต่อให้ 127.0.0.1 · ใบรับรองสร้างครั้งเดียวที่ `~/.chorus/phone-key/` (ลบ = ต้องจับคู่ใหม่ทุกเครื่อง) · QR พก SHA-256 ของใบรับรองใน `#pin=` และชื่อ `.local` ใน `&host=` เผื่อ IP เปลี่ยน · แอปมือถือปฏิเสธใบรับรองอื่น และปฏิเสธ `http` ที่ไม่ใช่เครื่องตัวเอง
+- Network.framework: พอร์ตเดียวกับ loopback ใช้ซ้ำไม่ได้แม้คนละที่อยู่ · callback ของสองฝั่งต้องอยู่ queue เดียวกัน · ห้ามผสม `.defaultMessage` กับ `.finalMessage` (ก้อนสุดท้ายไม่ถูกส่ง) ใช้ `.defaultStream`
+- ลองครบกับ Codex/Claude จริงบน Android emulator และ iOS Simulator แล้ว · **ยังไม่ได้ลอง:** เครื่องจริง (ไฟร์วอลล์ของ macOS จะถามให้อนุญาตครั้งแรก), กล้องสแกน QR, และการกดสวิตช์ในตั้งค่าด้วยเมาส์จริง (ตอนลองเปิดด้วย `-chorus.phones YES`)
+- actor `chorus` ใน ledger คือหมายเหตุของแอป (เช่น "คุณหยุดเทิร์นนี้") ไม่ใช่ agent: ถามว่า "ใครตอบล่าสุด" ให้ใช้ `LedgerEvent.isReply`
+- Codex รันแต่ละคำสั่งใน process group ของตัวเอง — `killpg` ที่ bridge ไม่ถึง การหยุดจึงใช้ `kill_tree` (`strays::below`)
+- เทสต์บน JVM จับ `NetworkOnMainThreadException` ไม่ได้ (เคยเด้งเมื่อ Mac ตอบช้า) — แก้เครือข่ายแล้วต้องลองใน emulator
+- thread ของ Android เป็น `reverseLayout` และจำ `following` จากตอนคนเลื่อนเสร็จ ไม่ใช่จากตำแหน่งขณะข้อความใหม่เข้า
 
 ### 7.2c ตัวตรวจ context ต้องอ่านอย่างเดียว (21 ต.ค. 2026 → 18 พ.ย. 2026)
 `Session::assemble_report` / `inspector::inspect` ประกอบ context เหมือนเทิร์นจริงแต่ **ไม่นับ `hits` ของความจำ** (`memory::ranked_with` แยกจาก `relevant_with` ที่นับ) — ถ้านับ ทุกครั้งที่เปิดแผงจะเปลี่ยนอันดับความจำของเทิร์นถัดไป · ผล `ContextReport` มาจาก bookkeeping ของ assembler เอง ไม่มี model call · ตัวเลข cache hit มาจาก `usage` ใน reply ของ `session/prompt` (bridge ทั้งสอง `inputTokens` **ไม่รวม** cache) ไม่ใช่ `usage_update` · preview "ถ้าส่งให้ agent อื่น" ใช้ `brief_for` ตัวเดียวกับ `handoff()` จึงเพี้ยนจากของจริงไม่ได้ · ขนาดหน้าต่างของ agent ที่ยังไม่เคยรันไม่มีทางรู้ (ACP ไม่ให้ถามก่อนเปิด session) → ใช้ budget เดิมและบอกผู้ใช้ ห้ามเดาเลข

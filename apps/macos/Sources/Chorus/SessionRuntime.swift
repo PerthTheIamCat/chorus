@@ -90,6 +90,8 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     /// This session's own copy of `folder`, when it has one: started while
     /// another session was at work there (Rust decides).
     @Published private(set) var copyPath: String?
+    /// The pages of this session, for the person and for its agents.
+    let browser = BrowserModel()
     /// Where the agent's files are: the copy, or the project folder itself.
     var workdir: String { copyPath ?? folder }
     /// What the copy has that the project does not. Refreshed after each turn.
@@ -229,6 +231,8 @@ final class SessionRuntime: ObservableObject, CoreJSON {
         /// Why this ask is stricter than usual (the turn read something from
         /// outside the project); from Rust, nil for an ordinary ask.
         var tainted: String? = nil
+        /// What a paired phone calls this ask; nil when phones are not served.
+        var askID: String? = nil
     }
     @Published var pendingAsk: PermissionAsk? { didSet { app?.promptsChanged(self) } }
     nonisolated private let permGate = DispatchSemaphore(value: 0)
@@ -241,13 +245,13 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     /// Called from the C callback on the engine's background thread. Publishes
     /// the ask to the UI and blocks until `answerPermission` is called.
     nonisolated func askPermissionBlocking(_ json: String) -> Int32 {
-        struct Raw: Codable { let agent: String?; let tool: String?; let kind: String?; let detail: String?; let tainted: String? }
+        struct Raw: Codable { let agent: String?; let tool: String?; let kind: String?; let detail: String?; let tainted: String?; let ask_id: String? }
         let raw = (try? JSONDecoder().decode(Raw.self, from: Data(json.utf8)))
         Task { @MainActor in
             self.pendingAsk = PermissionAsk(
                 agent: raw?.agent ?? self.liveAgent ?? "agent",
                 tool: raw?.tool ?? "action", kind: raw?.kind ?? "", detail: raw?.detail ?? "",
-                tainted: raw?.tainted)
+                tainted: raw?.tainted, askID: raw?.ask_id)
             if !self.stopping, let ask = self.pendingAsk {
                 self.announceWaiting(AgentPromptNotice.permission(agent: ask.agent, what: ask.detail.isEmpty ? ask.tool : ask.detail))
             }
@@ -260,7 +264,11 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     func answerPermission(_ answer: PermissionAnswer) {
         // Two places show a computer-use question (thread and floating bar): a
         // second answer would be taken as the reply to the next question.
-        guard pendingAsk != nil else { return }
+        guard let ask = pendingAsk else { return }
+        let computer = ask.kind == "computer"
+        live.note(AskedRecord(kind: computer ? "computer" : "permission", agent: ask.agent,
+                              title: ask.detail.isEmpty ? ask.tool : ask.detail, tool: computer ? "" : ask.tool,
+                              answer: answer == .deny ? "deny" : answer == .session ? "session" : "once"))
         permAnswer = answer.rawValue
         pendingAsk = nil
         permGate.signal()
@@ -278,6 +286,8 @@ final class SessionRuntime: ObservableObject, CoreJSON {
         /// Index into `options` the agent suggests.
         let recommended: Int?
         let allowOther: Bool
+        /// See `PermissionAsk.askID`.
+        var askID: String? = nil
     }
     @Published var pendingQuestion: AgentQuestion? { didSet { app?.promptsChanged(self) } }
     /// Credential the agent asked for (`chorus_request_secret`) — a sheet,
@@ -317,19 +327,19 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     nonisolated func askQuestionBlocking(_ json: String) -> String? {
         struct Raw: Codable {
             let agent: String?; let question: String?; let reason: String?
-            let options: [String]?; let recommended: Int?; let allow_other: Bool?
+            let options: [String]?; let recommended: Int?; let allow_other: Bool?; let ask_id: String?
         }
         guard let raw = try? JSONDecoder().decode(Raw.self, from: Data(json.utf8)) else { return nil }
         questionLock.lock()
         defer { questionLock.unlock() }
         let agent = raw.agent, question = raw.question ?? ""
         let options = raw.options ?? [], allowOther = raw.allow_other ?? true
-        let reason = raw.reason ?? "", recommended = raw.recommended
+        let reason = raw.reason ?? "", recommended = raw.recommended, askID = raw.ask_id
         Task { @MainActor in
             let who = agent ?? self.liveAgent ?? "agent"
             self.pendingQuestion = AgentQuestion(
                 agent: who, question: question, reason: reason, options: options,
-                recommended: recommended, allowOther: allowOther)
+                recommended: recommended, allowOther: allowOther, askID: askID)
             if self.stopping { self.dismissAgentPrompts(); return }
             self.announceWaiting(AgentPromptNotice.question(agent: who, question: question))
         }
@@ -338,7 +348,9 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     }
 
     func answerQuestion(_ text: String?) {
-        guard pendingQuestion != nil else { return }
+        guard let q = pendingQuestion else { return }
+        live.note(AskedRecord(kind: "question", agent: q.agent, title: q.question, reason: q.reason, options: q.options,
+                              chosen: text.flatMap { q.options.firstIndex(of: $0) }, answer: text ?? ""))
         questionAnswer = text
         pendingQuestion = nil
         questionGate.signal()
@@ -386,6 +398,10 @@ final class SessionRuntime: ObservableObject, CoreJSON {
             var title: String
             var kind = ""
             var state = "running"
+            /// How much of the message had been written when it was called.
+            var at = 0
+            /// Not a call: something the person was asked, and their answer.
+            var asked: AskedRecord?
             var step: ToolStep {
                 var s = ToolStep(id: 0, call: "\(kind): \(title)")
                 s.state = state == "running" ? .running : state == "failed" ? .failed : .ok
@@ -396,6 +412,41 @@ final class SessionRuntime: ObservableObject, CoreJSON {
         var message = ""
         var tools: [Tool] = []
         var isEmpty: Bool { thoughts.isEmpty && message.isEmpty && tools.isEmpty }
+
+        /// Shown at once; the ledger's own record replaces it after the turn.
+        mutating func note(_ asked: AskedRecord) {
+            tools.append(Tool(title: "", state: "completed", at: message.utf8.count, asked: asked))
+        }
+
+        enum Part { case text(String), tools([ToolStep]), asked([AskedRecord]) }
+        /// What was said and done, in the order it happened.
+        var parts: [Part] {
+            var out: [Part] = []
+            var said = message.startIndex
+            func say(to end: String.Index) {
+                let t = message[said..<end].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { out.append(.text(t)) }
+                said = end
+            }
+            for tool in tools {
+                let at = message.utf8.index(message.startIndex, offsetBy: tool.at, limitedBy: message.endIndex) ?? message.endIndex
+                if at > said { say(to: at) }
+                if let asked = tool.asked {
+                    if case .asked(let before)? = out.last { out[out.count - 1] = .asked(before + [asked]) } else { out.append(.asked([asked])) }
+                    continue
+                }
+                let step = tool.step
+                // The waiting card and then the answer stand for the call.
+                if AskedRecord.kind(ofTool: step.chorusTool) != nil { continue }
+                if case .tools(let steps)? = out.last {
+                    out[out.count - 1] = .tools(steps + [step])
+                } else {
+                    out.append(.tools([step]))
+                }
+            }
+            say(to: message.endIndex)
+            return out
+        }
     }
     /// Its own observable so a streamed token re-renders the live row only,
     /// not every view that observes `Engine` (the whole ~4k-line window).
@@ -407,6 +458,12 @@ final class SessionRuntime: ObservableObject, CoreJSON {
         set { liveStream.turn = newValue }
     }
     @Published var liveAgent: String? = nil
+    /// What the person marked in the changes, kept when the panel shows something else.
+    struct ReviewNotes: Equatable {
+        var kept: Set<String> = []
+        var comments: [String: String] = [:]
+    }
+    @Published var notes = ReviewNotes()
     /// The finished turn's reasoning. Agents send it but it is not stored in
     /// the ledger, so it lives here until the next turn starts.
     @Published var lastThoughts = ""
@@ -426,6 +483,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
             let doing = live.tools.last { $0.state == "running" }.map { "\($0.step.verb) \($0.step.label)" } ?? ""
             if activity.line != doing { activity.line = doing }
         }
+        if busy, let a = f.agent?.split(separator: "@").first.map(String.init), a != liveAgent { liveAgent = a }
         // The agent's own plan, already in checklist shape (replaces the list).
         if let plan = f.plan, plan != checklist { checklist = plan }
         if f.contextUsed != contextUsed { contextUsed = f.contextUsed }
@@ -1073,6 +1131,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
                 if let diff, let hunks, diff != self.workingDiff {
                     self.setWorkingDiff(diff, hunks: hunks, testFiles: tests)
                 }
+                self.update(\.uncommitted, diffResult?.uncommitted)
                 if let s = Self.decode(MemoryState.self, memJSON) {
                     self.update(\.facts, s.facts ?? [])
                     self.update(\.pending, s.pending ?? [])
@@ -1163,7 +1222,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     func refreshMetrics(db: String) {
         let sid = sessionID
         guard sid >= 0 else { metrics = nil; return }
-        let account = events.last(where: { $0.actor != "user" })?.actor ?? ""
+        let account = events.last(where: \.isReply)?.actor ?? ""
         ioQueue.async { [weak self] in
             let json = db.withCString { d in
                 account.withCString { a in Self.string(from: chorus_session_metrics(d, sid, a)) }
@@ -1181,8 +1240,11 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     /// difference between "switch agent" being a form and being a button.
     func handoffAuto(to: String, level: Int32) {
         guard let h = handle, !busy else { return }
+        // Handing over now: nothing is left to ride with the next message.
+        cancelHandoffPrep()
         busy = true
         lastError = nil
+        liveAgent = to
         queue.async { [weak self] in
             let json = to.withCString { Self.string(from: chorus_handoff_auto(h.raw, $0, level)) }
             let r = Self.decode(HandoffAutoResult.self, json)
@@ -1226,7 +1288,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
 
     /// The agent that answered last in this session, from the ledger.
     var lastAnsweringAgent: String? {
-        guard let actor = events.last(where: { $0.kind == "msg" && $0.actor != "user" })?.actor else { return nil }
+        guard let actor = events.last(where: \.isReply)?.actor else { return nil }
         let base = String(actor.split(separator: "@", maxSplits: 1).first ?? Substring(actor))
         return app?.agents.first(where: { base == $0.id || base.hasPrefix($0.id) })?.id ?? base
     }
@@ -1341,6 +1403,9 @@ final class SessionRuntime: ObservableObject, CoreJSON {
 
     /// Changed files Rust classified as tests; the Changes pane labels them.
     @Published private(set) var testFiles: Set<String> = []
+
+    /// Changed files git has not committed; nil when the folder is not a git repo.
+    @Published fileprivate(set) var uncommitted: [String]?
 
     func setWorkingDiff(_ diff: String, hunks: [DiffHunk], testFiles: Set<String> = []) {
         workingDiff = diff
@@ -1469,7 +1534,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
             let r = patch.withCString { Self.string(from: chorus_reject_hunks(h.raw, $0)) }
             let obj = Self.decode(SimpleResult.self, r)
             DispatchQueue.main.async {
-                if obj?.ok != true { self?.lastError = obj?.error ?? "reject failed" }
+                if obj?.ok != true { self?.lastError = obj?.error ?? "เอาส่วนนี้ออกไม่ได้" }
                 self?.refresh()
             }
         }
@@ -1482,7 +1547,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
             let r = "".withCString { Self.string(from: chorus_restore(h.raw, $0)) }
             let obj = Self.decode(SimpleResult.self, r)
             DispatchQueue.main.async {
-                if obj?.ok != true { self?.lastError = obj?.error ?? "restore failed" }
+                if obj?.ok != true { self?.lastError = obj?.error ?? "ย้อนไฟล์ไม่สำเร็จ" }
                 self?.refresh()
             }
         }
@@ -1577,7 +1642,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     func rewind(beforeSeq seq: Int64, code: Bool, conversation: Bool, db: String,
                 completion: @escaping (_ text: String?, _ error: String?) -> Void) {
         guard let h = handle, !busy else {
-            completion(nil, "รอให้เทิร์นนี้จบก่อนแล้วค่อยย้อน")
+            completion(nil, "รอให้ agent ทำงานเสร็จก่อนแล้วค่อยย้อน")
             return
         }
         let current = sessionID
@@ -1651,6 +1716,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
                 chorus_set_question_callback(h, AgentPromptCallbacks.question, ctx.raw)
                 chorus_set_secret_callback(h, AgentPromptCallbacks.secret, ctx.raw)
                 chorus_set_variants_callback(h, AgentPromptCallbacks.variants, ctx.raw)
+                chorus_set_browser_callback(h, AgentPromptCallbacks.browser, ctx.raw)
                 Self.applySettings(h)
             }
             let personalResult = h.flatMap { handle in
@@ -1716,6 +1782,7 @@ final class SessionRuntime: ObservableObject, CoreJSON {
     /// after this; `Engine` drops it.
     func close() {
         compactWork?.cancel()
+        browser.closeAll()
         dismissAgentPrompts()
         if pendingAsk != nil { answerPermission(.deny) }
         if let r = reader {

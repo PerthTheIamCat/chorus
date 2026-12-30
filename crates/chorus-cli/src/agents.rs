@@ -415,7 +415,7 @@ fn check(
             model_source,
             auth: AuthState::MissingCli,
             hint: install_hint.to_string(),
-            detail: format!("`{cli}` is not on PATH."),
+            detail: format!("ยังไม่ได้ติดตั้งโปรแกรมของ {label} (คำสั่ง {cli})"),
         };
     }
     if !logged_in {
@@ -427,7 +427,7 @@ fn check(
             model_source,
             auth: AuthState::NeedsLogin,
             hint: login_hint.to_string(),
-            detail: format!("`{cli}` is installed, but not logged in yet."),
+            detail: "ติดตั้งแล้ว เหลือ login".to_string(),
         };
     }
     AgentInfo {
@@ -438,7 +438,7 @@ fn check(
         model_source,
         auth: AuthState::Ok,
         hint: login_hint.to_string(),
-        detail: format!("`{cli}` is installed and logged in."),
+        detail: "ติดตั้งและ login แล้ว".to_string(),
     }
 }
 
@@ -539,7 +539,7 @@ pub fn auth_status(agent_id: &str) -> AgentInfo {
             "Antigravity",
             "agy",
             "agy login",
-            "brew install antigravity หรือติดตั้ง agy CLI",
+            "brew install antigravity",
             antigravity_logged_in() && !crate::limits::auth_failed("antigravity"),
             agy_ids(models_for("antigravity", "CHORUS_ANTIGRAVITY_MODELS", antigravity_models)),
         )

@@ -472,6 +472,9 @@ fn dispatch(req: &Value, conn: &rusqlite::Connection, caller: &Caller) -> Value 
                     tools.push(crate::app_control::tool_schema());
                     tools.push(computer::tool_schema());
                 }
+                if session_scope.is_some_and(|s| crate::browser::available(conn, s)) {
+                    tools.push(crate::browser::tool_schema());
+                }
                 if session_scope.is_some_and(|s| crate::ask_user::available(conn, s)) {
                     tools.push(crate::ask_user::tool_schema());
                 }
@@ -660,6 +663,10 @@ fn call_tool(
         let sess = session_scope.ok_or("app control is only available in a session")?;
         return crate::app_control::call(conn, sess, &caller.actor, &args, crate::app_control::system());
     }
+    if name == "browser" {
+        let sess = session_scope.ok_or("the browser is only available in a session")?;
+        return crate::browser::call(conn, sess, &caller.actor, &args);
+    }
     if name == "computer" {
         let sess = session_scope.ok_or("computer use is only available in a session")?;
         return computer::call(conn, sess, &args, computer::system());
@@ -780,7 +787,11 @@ fn call_tool(
         let worktree = args
             .get("worktree")
             .and_then(Value::as_bool)
-            .unwrap_or(default_worktree);
+            .unwrap_or(default_worktree)
+            // A builder with files of its own edits, and only a child with its
+            // own copy may: without one it would be sent off read-only, and
+            // come back "done" with nothing written.
+            || (role == "builder" && !spec.files_owned.is_empty());
 
         let sess = require_session(caller)?;
         // Held to the lead's written plan before anything starts (F4).
@@ -1163,7 +1174,7 @@ fn spawn_agent_schema() -> Value {
                 },
                 "worktree": {
                     "type": "boolean",
-                    "description": "If true, allocates an isolated git worktree for write operations. Defaults to true for builder role."
+                    "description": "Its own git worktree. A child without one is read-only. Always on for a builder with files_owned; defaults to true for builder."
                 },
                 "model": {
                     "type": "string",

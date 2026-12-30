@@ -6,6 +6,7 @@
 use crate::error::{DaemonError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,7 +21,6 @@ pub struct PairingSession {
     pub machine_name: String,
     pub pairing_token: String,
     pub endpoint_url: String,
-    pub tailscale_ip: Option<String>,
     pub created_at: u64,
     pub expires_at: u64,
     #[serde(default = "default_attempts")]
@@ -32,39 +32,24 @@ pub struct PairingSession {
 pub struct PairedDevice {
     pub device_id: String,
     pub device_name: String,
+    /// Only in the reply to the phone that just paired; blank everywhere else.
     pub auth_token: String,
     pub paired_at: u64,
     pub last_seen_at: u64,
 }
 
 impl PairingSession {
-    /// The endpoint the phone should dial: the port the daemon actually
-    /// bound (from `endpoint_url`), on the Tailscale address when there is
-    /// one. Never a hardcoded port — another local user could bind that.
-    pub fn advertised_endpoint(&self) -> String {
-        let Some(ip) = self.tailscale_ip.as_deref().filter(|ip| !ip.is_empty()) else {
-            return self.endpoint_url.clone();
-        };
-        let hostport = self
-            .endpoint_url
-            .split_once("://")
-            .map_or(self.endpoint_url.as_str(), |(_, rest)| rest);
-        let hostport = hostport.split('/').next().unwrap_or(hostport);
-        match hostport.rsplit_once(':').map(|(_, port)| port) {
-            Some(port) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-                format!("http://{ip}:{port}")
-            }
-            _ => self.endpoint_url.clone(),
-        }
-    }
-
-    /// The `chorus://pair` URL encoded into the QR code.
-    pub fn qr_payload(&self) -> String {
-        format!(
-            "chorus://pair?token={}&endpoint={}",
-            self.pairing_token,
-            self.advertised_endpoint()
-        )
+    /// The `chorus://pair` link in the QR code, for a phone that reaches this
+    /// Mac at `endpoint`.
+    pub fn link(&self, endpoint: &str) -> String {
+        let escaped: String = endpoint
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => char::from(b).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        format!("chorus://pair?token={}&endpoint={escaped}", self.pairing_token)
     }
 }
 
@@ -78,7 +63,53 @@ pub struct PairingManager {
 struct PairingState {
     active_session: Option<PairingSession>,
     devices: HashMap<String, PairedDevice>, // device_id -> PairedDevice
-    token_to_device: HashMap<String, String>, // auth_token -> device_id
+    /// BLAKE3 of the device's token -> device_id. The token itself is not kept.
+    token_to_device: HashMap<String, String>,
+    /// Where paired devices are remembered between launches.
+    store: Option<PathBuf>,
+    saved_at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredDevice {
+    device_id: String,
+    device_name: String,
+    token_hash: String,
+    paired_at: u64,
+    last_seen_at: u64,
+}
+
+fn hash(token: &str) -> String {
+    blake3::hash(token.as_bytes()).to_hex().to_string()
+}
+
+impl PairingState {
+    fn save(&mut self) -> std::io::Result<()> {
+        self.saved_at = now_secs();
+        let Some(path) = &self.store else { return Ok(()) };
+        let list: Vec<StoredDevice> = self
+            .token_to_device
+            .iter()
+            .filter_map(|(token_hash, id)| {
+                let d = self.devices.get(id)?;
+                Some(StoredDevice {
+                    device_id: id.clone(),
+                    device_name: d.device_name.clone(),
+                    token_hash: token_hash.clone(),
+                    paired_at: d.paired_at,
+                    last_seen_at: d.last_seen_at,
+                })
+            })
+            .collect();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let mut o = std::fs::OpenOptions::new();
+        std::os::unix::fs::OpenOptionsExt::mode(o.write(true).create(true).truncate(true), 0o600);
+        std::io::Write::write_all(&mut o.open(&tmp)?, &serde_json::to_vec_pretty(&list)?)?;
+        std::fs::rename(tmp, path)
+    }
 }
 
 impl Default for PairingManager {
@@ -95,8 +126,36 @@ impl PairingManager {
                 active_session: None,
                 devices: HashMap::new(),
                 token_to_device: HashMap::new(),
+                store: None,
+                saved_at: 0,
             })),
         }
+    }
+
+    /// Remember paired devices in `path` (hashes only, owner-readable).
+    pub fn with_store(self, path: PathBuf) -> std::io::Result<Self> {
+        let list: Vec<StoredDevice> = match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let mut s = self.inner.lock().unwrap();
+        s.store = Some(path);
+        for d in list {
+            s.token_to_device.insert(d.token_hash, d.device_id.clone());
+            s.devices.insert(
+                d.device_id.clone(),
+                PairedDevice {
+                    device_id: d.device_id,
+                    device_name: d.device_name,
+                    auth_token: String::new(),
+                    paired_at: d.paired_at,
+                    last_seen_at: d.last_seen_at,
+                },
+            );
+        }
+        drop(s);
+        Ok(self)
     }
 
     pub fn with_endpoint(mut self, endpoint_url: Option<String>) -> Self {
@@ -126,7 +185,6 @@ impl PairingManager {
             machine_name,
             pairing_token,
             endpoint_url: endpoint_url.to_string(),
-            tailscale_ip: detect_tailscale_ip(),
             created_at: now,
             expires_at: now + 300, // 5 minutes
             remaining_attempts: 5,
@@ -180,8 +238,14 @@ impl PairingManager {
             last_seen_at: now,
         };
 
-        lock.devices.insert(device_id.clone(), device.clone());
-        lock.token_to_device.insert(auth_token, device_id);
+        let token_hash = hash(&auth_token);
+        lock.devices.insert(device_id.clone(), PairedDevice { auth_token: String::new(), ..device.clone() });
+        lock.token_to_device.insert(token_hash.clone(), device_id.clone());
+        if let Err(e) = lock.save() {
+            lock.devices.remove(&device_id);
+            lock.token_to_device.remove(&token_hash);
+            return Err(e.into());
+        }
 
         // Consume one-time pairing session
         lock.active_session = None;
@@ -192,12 +256,16 @@ impl PairingManager {
     /// Verify authorization bearer token from mobile request.
     pub fn verify_token(&self, auth_token: &str) -> Option<PairedDevice> {
         let mut lock = self.inner.lock().unwrap();
-        let dev_id = lock.token_to_device.get(auth_token)?.clone();
-        if let Some(dev) = lock.devices.get_mut(&dev_id) {
-            dev.last_seen_at = now_secs();
-            return Some(dev.clone());
+        let dev_id = lock.token_to_device.get(&hash(auth_token))?.clone();
+        let now = now_secs();
+        let dev = lock.devices.get_mut(&dev_id)?;
+        dev.last_seen_at = now;
+        let dev = dev.clone();
+        // "Last used" is worth a write now and then, not one per request.
+        if now.saturating_sub(lock.saved_at) >= 300 {
+            let _ = lock.save();
         }
-        None
+        Some(dev)
     }
 
     /// List all paired companion devices.
@@ -209,12 +277,12 @@ impl PairingManager {
     /// Revoke a paired companion device.
     pub fn revoke_device(&self, device_id: &str) -> bool {
         let mut lock = self.inner.lock().unwrap();
-        if let Some(dev) = lock.devices.remove(device_id) {
-            lock.token_to_device.remove(&dev.auth_token);
-            true
-        } else {
-            false
+        let known = lock.devices.remove(device_id).is_some();
+        lock.token_to_device.retain(|_, id| id != device_id);
+        if known {
+            let _ = lock.save();
         }
+        known
     }
 }
 
@@ -246,54 +314,48 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn detect_tailscale_ip() -> Option<String> {
-    // Probe for Tailscale IPv4 subnet (100.x.y.z)
-    if let Ok(output) = std::process::Command::new("tailscale")
-        .args(["ip", "-4"])
-        .output()
-    {
-        if output.status.success() {
-            let ip = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !ip.is_empty() {
-                return Some(ip);
+/// This Mac's address on the network it shares with a phone: Wi-Fi or cable,
+/// and only a private one, so it is never offered to the internet.
+pub fn lan_address() -> Option<std::net::Ipv4Addr> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `list` is only read after getifaddrs filled it, and freed once.
+    unsafe {
+        if libc::getifaddrs(&mut list) != 0 {
+            return None;
+        }
+        let mut found: Vec<(u32, std::net::Ipv4Addr)> = Vec::new();
+        let mut at = list;
+        while let Some(i) = at.as_ref() {
+            at = i.ifa_next;
+            if i.ifa_addr.is_null() || i32::from((*i.ifa_addr).sa_family) != libc::AF_INET {
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr(i.ifa_name).to_string_lossy();
+            // en0 and up are the hardware; bridges and tunnels are not.
+            let Some(n) = name.strip_prefix("en").and_then(|n| n.parse().ok()) else { continue };
+            let addr = i.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned();
+            let ip = std::net::Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+            if ip.is_private() {
+                found.push((n, ip));
             }
         }
+        libc::freeifaddrs(list);
+        found.into_iter().min().map(|(_, ip)| ip)
     }
-    None
 }
 
 #[cfg(test)]
 mod tests {
-    fn session(endpoint: &str, ts: Option<&str>) -> PairingSession {
-        PairingSession {
-            daemon_id: "d".into(),
-            machine_name: "m".into(),
-            pairing_token: "tok".into(),
-            endpoint_url: endpoint.into(),
-            tailscale_ip: ts.map(str::to_string),
-            created_at: 0,
-            expires_at: 0,
-            remaining_attempts: 5,
-        }
-    }
+    use super::*;
 
     #[test]
-    fn advertised_endpoint_uses_the_bound_port_not_24678() {
+    fn the_link_carries_the_address_as_one_value() {
+        let s = PairingManager::new().initiate_session("x").unwrap();
         assert_eq!(
-            session("http://0.0.0.0:51234", Some("100.64.0.7")).advertised_endpoint(),
-            "http://100.64.0.7:51234"
-        );
-        assert_eq!(
-            session("http://127.0.0.1:4040", None).advertised_endpoint(),
-            "http://127.0.0.1:4040"
-        );
-        assert_eq!(
-            session("http://0.0.0.0:51234", Some("100.64.0.7")).qr_payload(),
-            "chorus://pair?token=tok&endpoint=http://100.64.0.7:51234"
+            s.link("https://192.168.1.5:47832#pin=ab&host=Mac.local"),
+            format!("chorus://pair?token={}&endpoint=https%3A%2F%2F192.168.1.5%3A47832%23pin%3Dab%26host%3DMac.local", s.pairing_token)
         );
     }
-
-    use super::*;
 
     #[test]
     fn pairing_expires_at_its_deadline_and_replacement_invalidates_old_session() {

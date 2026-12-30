@@ -13,8 +13,7 @@ struct SessionKey: Hashable {
     let id: Int64
 }
 
-/// The side panel's tabs. The first four are the work itself and always shown;
-/// the rest are about the session and sit behind "…".
+/// The pages of the side panel: the work itself, then what is about the session.
 enum PanelTab: String, CaseIterable, Identifiable {
     case changes, files, preview, subagents, task, memory, context, rewind
     var id: String { rawValue }
@@ -27,7 +26,7 @@ enum PanelTab: String, CaseIterable, Identifiable {
         case .changes: "ที่แก้ไข"
         case .files: "ไฟล์"
         case .preview: "พรีวิว"
-        case .subagents: "งานย่อย"
+        case .subagents: "ทีม"
         case .task: "เป้าหมายและแผน"
         case .memory: "ความจำ"
         case .context: "คอนเท็กซ์"
@@ -40,7 +39,7 @@ enum PanelTab: String, CaseIterable, Identifiable {
         case .changes: "plus.forwardslash.minus"
         case .files: "folder"
         case .preview: "safari"
-        case .subagents: "person.2"
+        case .subagents: "point.3.connected.trianglepath.dotted"
         case .task: "checklist"
         case .memory: "brain"
         case .context: "gauge.with.dots.needle.33percent"
@@ -63,11 +62,15 @@ final class ShellModel: ObservableObject {
     @Published var workspace = ""
     @Published var selection: SessionKey?
     @Published var showPanel = false
-    @Published var panelTab: PanelTab = .changes
+    /// The page of the side panel; `nil` is its overview.
+    @Published var panelTab: PanelTab?
     /// The file "ดู" was pressed on; the review opens and scrolls to it.
     @Published var reviewFile: String?
     @Published var showTerminal = false
     @Published var showHandoff = false
+    /// The session being renamed, and the project being edited (sidebar, ⌘K).
+    @Published var renaming: SessionKey?
+    @Published var editingProject: ChorusProject?
     @Published var showSearch = false
     @Published var query = ""
     @Published var pendingDelete: PendingDelete?
@@ -115,6 +118,8 @@ final class ShellModel: ObservableObject {
         let text: String
         let attachments: [Int64]
         let explicitAgent: Bool
+        /// From a paired phone: nobody is here to choose when the router cannot.
+        var remote = false
     }
     struct PendingRoute: Identifiable {
         let id = UUID()
@@ -197,6 +202,12 @@ final class ShellModel: ObservableObject {
         showPanel = true
     }
 
+    /// Show something made in the thread, or a local address.
+    func preview(_ target: PreviewTarget) {
+        composer.previewTarget = target
+        openPanel(.preview)
+    }
+
     /// A shortcut pressed again closes what it opened.
     func togglePanel(_ tab: PanelTab) {
         if showPanel && panelTab == tab { showPanel = false } else { openPanel(tab) }
@@ -234,6 +245,7 @@ final class ShellModel: ObservableObject {
         engine.setTurnLimit(UserDefaults.standard.integer(forKey: Engine.turnLimitKey))
         engine.loadAgents()
         engine.registerProgress()
+        Phones.shared.start(self)
         engine.loadUsage()
         for p in projects.projects { loadSessions(of: p) }
         guard !workspace.isEmpty else { return }
@@ -346,6 +358,7 @@ final class ShellModel: ObservableObject {
     /// A turn started or ended, on screen or not.
     private func busyChanged(_ rt: SessionRuntime) {
         if rt.busy { rt.nextHint = nil; return }
+        Phones.shared.turnEnded(rt)
         rt.refreshMetrics(db: rt.db)
         rt.updateSessionCost(db: rt.db, id: rt.sessionID)
         // The row's name and agents come from the turn that just ended.
@@ -357,7 +370,7 @@ final class ShellModel: ObservableObject {
         }
         if rt.sessionID >= 0 && !NSApp.isActive {
             let reply = rt.events.last(where: { $0.actor != "user" && $0.kind == "msg" })
-            let n = TurnNotice.content(lastError: rt.lastError, lastReply: reply?.body, agent: reply?.actor)
+            let n = TurnNotice.content(lastError: rt.lastError.map { Engine.explain($0).text }, lastReply: reply?.body, agent: reply?.actor)
             TurnNotice.post(id: "turn-done-\(rt.db)-\(rt.sessionID)", title: n.title, body: n.body, session: rt)
         }
     }
@@ -460,15 +473,16 @@ final class ShellModel: ObservableObject {
 
     /// `@codex fix the test` sends that turn to Codex without touching the
     /// picker. Returns the model to use and the text with the tag removed.
-    func route(_ text: String) -> (model: String, text: String, explicit: Bool) {
-        guard text.hasPrefix("@") else { return (composer.model, text, false) }
+    func route(_ text: String, model: String? = nil) -> (model: String, text: String, explicit: Bool) {
+        let model = model ?? composer.model
+        guard text.hasPrefix("@") else { return (model, text, false) }
         let parts = text.dropFirst().split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
         guard let tag = parts.first?.lowercased(),
               let a = engine.agents.first(where: {
                   $0.ready && ($0.id.lowercased() == tag || $0.label.lowercased() == tag
                                || ($0.id == "antigravity" && tag == "agy"))
               })
-        else { return (composer.model, text, false) }
+        else { return (model, text, false) }
         return (a.defaultModel, parts.count > 1 ? String(parts[1]) : "", true)
     }
 
@@ -572,26 +586,41 @@ final class ShellModel: ObservableObject {
 
     // MARK: attachments
 
-    /// A file or image needs a live session to be stored in; a draft has none.
+    /// A file or image needs a live session to be stored in: a draft becomes
+    /// one now, and is deleted if it is left without a message (`isAbandoned`).
+    private func whenOpen(_ rt: SessionRuntime, _ then: @escaping () -> Void) {
+        let c = rt.composer
+        if rt.sessionID >= 0 { return then() }
+        guard rt.draft != nil else { c.hint = "เปิดโปรเจกต์ก่อนแนบไฟล์"; return }
+        guard !rt.opening else { c.hint = "กำลังเริ่ม session ลองแนบอีกครั้ง"; return }
+        rt.startedEarly = true
+        rt.commitDraft { [weak self] in
+            then()
+            self?.warmUp(rt)
+        }
+    }
+
     func attach(urls: [URL]) {
         let rt = engine.current, c = rt.composer
-        guard rt.sessionID >= 0 else { c.hint = "ส่งข้อความแรกก่อน แล้วค่อยแนบไฟล์"; return }
-        for url in urls {
-            c.importing += 1
-            rt.importFile(url) { item, error in
-                c.importing -= 1
-                if let item { c.attachments.append(item) } else { c.hint = "\(url.lastPathComponent): \(error ?? "แนบไม่สำเร็จ")" }
+        whenOpen(rt) {
+            for url in urls {
+                c.importing += 1
+                rt.importFile(url) { item, error in
+                    c.importing -= 1
+                    if let item { c.attachments.append(item) } else { c.hint = "\(url.lastPathComponent): \(error ?? "แนบไม่สำเร็จ")" }
+                }
             }
         }
     }
 
     func attach(image data: Data, mime: String) {
         let rt = engine.current, c = rt.composer
-        guard rt.sessionID >= 0 else { c.hint = "ส่งข้อความแรกก่อน แล้วค่อยแนบรูป"; return }
-        c.importing += 1
-        rt.importImage(data, mime: mime) { item, error in
-            c.importing -= 1
-            if let item { c.attachments.append(item) } else { c.hint = error ?? "แนบรูปไม่สำเร็จ" }
+        whenOpen(rt) {
+            c.importing += 1
+            rt.importImage(data, mime: mime) { item, error in
+                c.importing -= 1
+                if let item { c.attachments.append(item) } else { c.hint = error ?? "แนบรูปไม่สำเร็จ" }
+            }
         }
     }
 
@@ -607,11 +636,20 @@ final class ShellModel: ObservableObject {
         routeOrDispatch(c.queued.removeFirst().send, rt)
     }
 
+    /// Send the last message again after it failed.
+    func retry() {
+        let rt = engine.current
+        guard !rt.busy, !rt.composer.lastPrompt.isEmpty else { return }
+        dispatch(rt.composer.model, rt.composer.lastPrompt, in: rt)
+    }
+
     /// The session on screen only; the others keep working.
-    func stop() {
-        engine.current.cancel()
+    func stop() { stop(engine.current) }
+
+    func stop(_ rt: SessionRuntime) {
+        rt.cancel()
         // Not sent after all, but the person wrote it: back where they typed.
-        let c = composer
+        let c = rt.composer
         c.text = ([c.text] + c.queued.map(\.send.text)).filter { !$0.isEmpty }.joined(separator: "\n\n")
         c.queued.removeAll()
     }
@@ -685,8 +723,13 @@ final class ShellModel: ObservableObject {
 
     /// Comments on the diff become the next message, so they are in the ledger.
     /// What the person was typing stays in the field.
-    func sendReview(_ notes: [String]) {
+    /// The comments written on the changes, as the next message.
+    func sendReview() {
         let rt = engine.current, c = rt.composer
+        let notes = rt.diffHunks.compactMap { h in
+            rt.notes.comments[h.id].map { "- \(h.file) \(h.header.split(separator: "@").first.map(String.init) ?? ""): \($0)" }
+        }
+        rt.notes.comments = [:]
         guard !notes.isEmpty, rt.sessionID >= 0 else { return }
         c.queued.append(.init(send: .init(model: c.model, text: "รีวิว diff:\n" + notes.joined(separator: "\n"),
                                           attachments: [], explicitAgent: true)))
@@ -695,7 +738,7 @@ final class ShellModel: ObservableObject {
 
     func approvePlan(agents: String) {
         let rt = engine.current
-        let go = engine.planApprovedPrompt
+        let go = Engine.planApprovedPrompt
         guard !go.isEmpty else { return }
         rt.pendingPlanAgents = nil
         rt.sendAuto(go, agents: agents)

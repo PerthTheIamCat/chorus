@@ -27,13 +27,11 @@ struct MemoryCenterView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Label("ความจำ", systemImage: "brain").font(.title2.bold())
+                Text("ความจำ").font(Typo.title)
                 Spacer()
-                Button("เพิ่มเอง", systemImage: "plus") {
-                    editor = MemoryEntry(id: 0, text: "", archived: false)
-                }
-                Button("นำเข้าจาก AI", systemImage: "square.and.arrow.down") { importing = true }
-                    .buttonStyle(.borderedProminent)
+                Button("นำเข้า…") { importing = true }.buttonStyle(SecondaryButtonStyle())
+                Button("เพิ่มข้อใหม่") { editor = MemoryEntry(id: 0, text: "", archived: false) }
+                    .buttonStyle(PrimaryButtonStyle())
             }
             if hasProject {
                 Picker("ขอบเขต", selection: $global) {
@@ -43,17 +41,15 @@ struct MemoryCenterView: View {
                 .pickerStyle(.segmented).labelsHidden()
             }
             Text(global
-                ? "ทุกโปรเจกต์ · Chorus จะเลือกได้ถึง 6 ข้อต่อครั้งให้ AI ทุกค่ายบน Mac เครื่องนี้"
-                : "ใช้เฉพาะที่นี่ · ส่งให้ AI ทุกค่ายที่คุยในโปรเจกต์นี้")
+                ? "agent ทุกตัวเห็นในทุกโปรเจกต์ · ใช้ครั้งละไม่เกิน 6 ข้อที่เกี่ยวกับงาน"
+                : "agent ทุกตัวเห็นเมื่อทำงานในโปรเจกต์นี้")
                 .font(.callout).foregroundStyle(.secondary)
             HStack {
                 TextField("ค้นหาความจำ", text: $query, prompt: Text("ค้นหาความจำ")).textFieldStyle(.roundedBorder)
                 Picker("สถานะ", selection: $archived) {
-                    Text("ใช้งาน").tag(false)
-                    Text("เก็บเข้าคลัง").tag(true)
-                }.labelsHidden().frame(width: 130)
-                Button("โหลดใหม่", systemImage: "arrow.clockwise") { run(MemoryAction(action: .list)) }
-                    .labelStyle(.iconOnly)
+                    Text("ใช้อยู่").tag(false)
+                    Text("คลัง").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().fixedSize()
             }
             if let failure {
                 Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
@@ -63,14 +59,14 @@ struct MemoryCenterView: View {
                     Text(notice)
                     Spacer()
                     if !undoBatch.isEmpty {
-                        Button("เลิกบันทึก") { run(MemoryAction(action: .archive, entries: undoBatch)) }
+                        Button("เลิกทำ") { run(MemoryAction(action: .archive, entries: undoBatch)) }
                     }
                 }
             }
             if filtered.isEmpty {
                 ContentUnavailableView(query.isEmpty ? (archived ? "คลังว่าง" : "ยังไม่มีความจำ") : "ไม่พบความจำ",
                                        systemImage: archived ? "archivebox" : "brain",
-                                       description: Text(archived ? "ข้อความก่อนแก้ไขและรายการที่เก็บจะอยู่ที่นี่" : "เพิ่มข้อความสั้น ๆ หรือนำเข้าจาก AI แล้วตรวจทานก่อนบันทึก"))
+                                       description: Text(archived ? "ข้อที่เลิกใช้และข้อความก่อนแก้จะอยู่ที่นี่" : "จดสิ่งที่ไม่อยากบอก agent ซ้ำ เช่น ใช้ pnpm ไม่ใช่ npm"))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(filtered) { entry in
@@ -90,10 +86,10 @@ struct MemoryCenterView: View {
             }
             Divider()
             HStack {
-                Text("\(filtered.count) รายการ").foregroundStyle(.secondary)
+                Text("\(filtered.count) ข้อ").foregroundStyle(.secondary)
                 if loading { ProgressView().controlSize(.small) }
                 Spacer()
-                Button("เสร็จสิ้น") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("ปิด") { dismiss() }.buttonStyle(SecondaryButtonStyle()).keyboardShortcut(.cancelAction)
             }
         }
         .padding(22).frame(width: 690, height: 550)

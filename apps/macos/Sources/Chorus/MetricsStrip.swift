@@ -27,12 +27,14 @@ enum MetricsKey {
 }
 
 struct MetricsToggles: Equatable {
-    var tokPerS = true
-    var ttft = true
-    var cache = true
+    // Off until asked for: the ring by the send button already shows how full
+    // the context is, and the other three are for tuning, not for working.
+    var tokPerS = false
+    var ttft = false
+    var cache = false
     var cost = true
     var limit = true
-    var context = true
+    var context = false
     /// "auto" | "usd" | "thb" and the baht-per-USD rate (see `Money`).
     var currency = "usd"
     var thbRate: Double?
@@ -58,17 +60,17 @@ enum MetricsChips {
                              help: est ? "ประมาณ: นับจากข้อความที่ agent ส่งออกมาในช่วงที่กำลังพิมพ์" : "ความเร็วในการตอบ"))
         }
         if t.ttft, let v = m.ttft_ms {
-            out.append(.init(icon: "timer", label: "TTFT " + String(format: "%.1f", Double(v) / 1000) + "s",
+            out.append(.init(icon: "timer", label: "รอ " + String(format: "%.1f", Double(v) / 1000) + " วิ",
                              help: "เวลารอคำแรก: นับจากส่งคำสั่งถึงตัวอักษรแรกที่ agent ตอบ"))
         }
         if t.cache, let v = m.cache_hit_pct {
             out.append(.init(icon: "internaldrive", label: "cache \(Int(v.rounded()))%",
                              help: "สัดส่วน prompt ที่มาจาก cache ของ provider"))
         }
-        if t.cost, let v = m.cost_usd {
+        if t.cost, let v = m.cost_usd, v >= 0.0001 {
             out.append(.init(icon: "dollarsign.circle",
                              label: Money.format(usd: v, currency: t.currency, thbRate: t.thbRate,
-                                                 usdDecimals: v < 1 ? 4 : 2, thbDecimals: 2),
+                                                 usdDecimals: v < 0.01 ? 4 : 2, thbDecimals: 2),
                              help: "ค่าใช้จ่ายของ session ตามที่ provider รายงาน"))
         }
         if t.context, let v = m.context_pct {

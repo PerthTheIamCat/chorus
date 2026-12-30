@@ -29,6 +29,9 @@ struct LiveFold {
     /// The agent's latest plan (ACP `plan`), whole: it replaces the checklist.
     var plan: [Engine.ChecklistItem]? = nil
 
+    /// Who is answering, when it is not (or no longer) who was asked.
+    var agent: String? = nil
+
     static func extractFocusPath(from text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.starts(with: "chorus_show_file") {
@@ -63,7 +66,8 @@ struct LiveFold {
                 // `title\tkind`, the ACP kind last: a title may hold a tab.
                 let tab = p.text.lastIndex(of: "\t")
                 let title = String(p.text[..<(tab ?? p.text.endIndex)])
-                f.turn.tools.append(.init(title: title, kind: tab.map { String(p.text[p.text.index(after: $0)...]) } ?? ""))
+                f.turn.tools.append(.init(title: title, kind: tab.map { String(p.text[p.text.index(after: $0)...]) } ?? "",
+                                          at: f.turn.message.utf8.count))
                 if let focus = extractFocusPath(from: title) {
                     f.focusFile = focus
                 }
@@ -96,6 +100,11 @@ struct LiveFold {
                 if let items = try? JSONDecoder().decode([Engine.ChecklistItem].self, from: Data(p.text.utf8)) {
                     f.plan = items
                 }
+            // Someone starts answering. What the one before did is in the
+            // ledger by now, so it is not theirs to show as running.
+            case "agent":
+                f.agent = p.text
+                f.turn = .init()
             case "events":
                 if p.seq > lastSeq { f.pull = true }
             default: break

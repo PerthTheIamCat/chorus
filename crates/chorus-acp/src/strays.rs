@@ -38,6 +38,18 @@ fn list() -> Option<HashMap<u32, Proc>> {
     (!procs.is_empty()).then_some(procs)
 }
 
+/// Every process that descends from `pid`.
+pub fn below(pid: u32) -> Vec<u32> {
+    let now = list().unwrap_or_default();
+    let mut out = vec![pid];
+    let mut at = 0;
+    while let Some(&parent) = out.get(at) {
+        out.extend(now.iter().filter(|(p, q)| q.ppid == parent && **p != parent).map(|(p, _)| *p));
+        at += 1;
+    }
+    out.split_off(1)
+}
+
 /// What was running before a prompt.
 pub struct Before(Option<HashSet<u32>>);
 

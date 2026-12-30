@@ -12,8 +12,6 @@ struct DiffReview: View {
     @EnvironmentObject private var engine: Engine
     @EnvironmentObject private var shell: ShellModel
     @State private var folded: Set<String> = []
-    @State private var kept: Set<String> = []
-    @State private var comments: [String: String] = [:]
     @State private var commenting: String?
     @State private var draft = ""
     @State private var confirmRevert = false
@@ -21,9 +19,9 @@ struct DiffReview: View {
     var body: some View {
         if engine.diffFiles.isEmpty {
             ContentUnavailableView {
-                Label("ยังไม่มีอะไรให้รีวิว", systemImage: "checkmark.seal")
+                Label("ยังไม่มีไฟล์ที่แก้", systemImage: "checkmark.seal")
             } description: {
-                Text("เมื่อ agent แก้ไฟล์ ก้อนที่แก้จะขึ้นที่นี่ให้เก็บหรือตีกลับทีละก้อน")
+                Text("เมื่อ agent แก้ไฟล์ ส่วนที่แก้จะขึ้นที่นี่ให้เลือกว่าจะเก็บหรือไม่เอา")
             }
         } else {
             VStack(spacing: 0) {
@@ -51,7 +49,7 @@ struct DiffReview: View {
             }
             .confirmationDialog("ย้อนไฟล์ทั้งหมดกลับไปตอนเริ่ม session?", isPresented: $confirmRevert) {
                 Button("ย้อนทั้งหมด", role: .destructive) { engine.current.revertToStart() }
-            } message: { Text("ระบบเก็บ snapshot ก่อนย้อนไว้ให้") }
+            } message: { Text("สถานะตอนนี้ถูกเก็บไว้ก่อน กู้คืนได้จากหน้าย้อนเวลา") }
         }
     }
 
@@ -95,20 +93,23 @@ struct DiffReview: View {
     }
 
     private func hunk(_ h: DiffHunk) -> some View {
-        let isKept = kept.contains(h.id)
+        let isKept = engine.current.notes.kept.contains(h.id)
+        let comment = engine.current.notes.comments[h.id]
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Text(h.header).font(Typo.monoSmall).foregroundStyle(Palette.text3).lineLimit(1)
                 Spacer()
                 if isKept {
                     Label("เก็บแล้ว", systemImage: "checkmark").font(Typo.caption).foregroundStyle(Palette.ok)
-                    Button("เลิก") { kept.remove(h.id) }.buttonStyle(QuietButtonStyle(small: true))
+                    Button("เลิก") { engine.current.notes.kept.remove(h.id) }.buttonStyle(QuietButtonStyle(small: true))
                 } else {
-                    Button { commenting = h.id; draft = comments[h.id] ?? "" } label: { Image(systemName: "text.bubble") }
+                    Button { commenting = h.id; draft = comment ?? "" } label: { Image(systemName: "text.bubble") }
                         .buttonStyle(IconButtonStyle()).help("คอมเมนต์ถึง agent").accessibilityLabel("คอมเมนต์")
-                    Button("เก็บ") { kept.insert(h.id) }.buttonStyle(PrimaryButtonStyle(small: true))
-                    Button("ตีกลับ") { engine.current.rejectHunks(h.patch) }.buttonStyle(SecondaryButtonStyle(small: true))
-                        .help("ย้อนก้อนนี้ในไฟล์ แล้วบอก agent ว่าถูกตีกลับ")
+                    Button("ไม่เอา") { engine.current.rejectHunks(h.patch) }.buttonStyle(QuietButtonStyle(small: true))
+                        .disabled(engine.busy)
+                        .help("ย้อนส่วนนี้ในไฟล์ แล้วบอก agent ว่าไม่เอา")
+                    Button("เก็บ") { engine.current.notes.kept.insert(h.id) }.buttonStyle(SecondaryButtonStyle(small: true))
+                        .help("ทำเครื่องหมายว่าดูแล้ว ไฟล์ไม่เปลี่ยน")
                 }
             }
             .padding(.horizontal, 12).frame(height: 36)
@@ -130,8 +131,9 @@ struct DiffReview: View {
                         HStack {
                             Spacer()
                             Button("ยกเลิก") { commenting = nil }.buttonStyle(QuietButtonStyle(small: true))
-                            Button("เพิ่มในรีวิว") {
-                                comments[h.id] = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            Button("เพิ่มคอมเมนต์") {
+                                let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                engine.current.notes.comments[h.id] = t.isEmpty ? nil : t
                                 commenting = nil
                             }
                             .buttonStyle(PrimaryButtonStyle(small: true))
@@ -141,7 +143,7 @@ struct DiffReview: View {
                     .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.warn))
                     .padding(.horizontal, 12).padding(.bottom, 10).padding(.leading, 46)
-                } else if let c = comments[h.id], !c.isEmpty {
+                } else if let c = comment {
                     Label(c, systemImage: "text.bubble").font(Typo.caption).foregroundStyle(Palette.text2)
                         .padding(.horizontal, 12).padding(.bottom, 10).padding(.leading, 46)
                 }
@@ -153,31 +155,29 @@ struct DiffReview: View {
     }
 
     private var reviewBar: some View {
-        let unseen = engine.diffHunks.count - kept.count
-        let noted = comments.values.filter { !$0.isEmpty }.count
+        let all = engine.diffHunks
+        let kept = all.filter { engine.current.notes.kept.contains($0.id) }.count
+        let noted = all.filter { engine.current.notes.comments[$0.id] != nil }.count
         return HStack(spacing: 8) {
-            Text("เก็บ \(kept.count) · ยังไม่ดู \(max(unseen, 0)) · คอมเมนต์ \(noted)")
+            Text(kept == all.count ? "ดูครบแล้ว" : "ดูแล้ว \(kept) จาก \(all.count)")
                 .font(Typo.caption).foregroundStyle(Palette.text2).lineLimit(1)
             Spacer(minLength: 4)
-            Button("ย้อนทั้งหมด") { confirmRevert = true }.buttonStyle(QuietButtonStyle(small: true, danger: true))
-                .disabled(engine.busy)
-            Button { sendReview() } label: { HStack(spacing: 6) { Text("ส่งรีวิว"); Kbd("⇧⌘↩") } }
-                .buttonStyle(SecondaryButtonStyle(small: true))
-                .keyboardShortcut(.return, modifiers: [.command, .shift])
-                .disabled(noted == 0)
-                .help("ส่งคอมเมนต์ทั้งหมดให้ agent เป็นข้อความถัดไป")
+            if noted > 0 {
+                Button("ส่ง \(noted) คอมเมนต์ให้ agent") { shell.sendReview() }
+                    .buttonStyle(PrimaryButtonStyle(small: true)).help("⇧⌘↩")
+            }
+            Menu {
+                Button("เก็บทั้งหมด") { engine.current.notes.kept = Set(all.map(\.id)) }.disabled(kept == all.count)
+                Divider()
+                Button("ย้อนไฟล์ทั้งหมด…", role: .destructive) { confirmRevert = true }.disabled(engine.busy)
+            } label: {
+                Image(systemName: "ellipsis").foregroundStyle(Palette.text2).frame(width: 28, height: 28).contentShape(Rectangle())
+            }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel("ทำอย่างอื่นกับไฟล์ที่แก้")
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, 12).frame(height: 46)
-    }
-
-    private func sendReview() {
-        let notes = engine.diffHunks.compactMap { h -> String? in
-            guard let c = comments[h.id], !c.isEmpty else { return nil }
-            return "- \(h.file) \(h.header.split(separator: "@").first.map(String.init) ?? ""): \(c)"
-        }
-        comments = [:]
-        shell.sendReview(notes)
     }
 }
 
@@ -256,7 +256,7 @@ struct FileBrowser: View {
                 } else {
                     Spacer(); ProgressView(); Spacer()
                 }
-                Text("ยึด .gitignore · ไฟล์ .env ถูกซ่อนจาก agent").font(Typo.tiny).foregroundStyle(Palette.text3)
+                Text("ไม่แสดงไฟล์ที่ .gitignore ไว้ · agent อ่านไฟล์ .env ไม่ได้").font(Typo.tiny).foregroundStyle(Palette.text3)
                     .padding(10).frame(maxWidth: .infinity, alignment: .leading)
             }
     }
@@ -298,6 +298,10 @@ private struct FileViewer: View {
     @EnvironmentObject private var shell: ShellModel
     @State private var text: String?
     @State private var note: String?
+    @State private var picture: NSImage?
+    /// A document reads as written until its source is asked for.
+    @State private var source = false
+    private var isDocument: Bool { ["md", "markdown"].contains((node.name as NSString).pathExtension.lowercased()) }
 
     private var url: URL { URL(fileURLWithPath: root).appendingPathComponent(node.rel_path) }
 
@@ -311,6 +315,11 @@ private struct FileViewer: View {
                 Text(node.rel_path).font(Typo.monoSmall).foregroundStyle(Palette.text2).lineLimit(1).truncationMode(.head)
                     .help(node.rel_path)
                 Spacer(minLength: 4)
+                if isDocument {
+                    Button { source.toggle() } label: { Image(systemName: source ? "eye" : "chevron.left.forwardslash.chevron.right") }
+                        .buttonStyle(IconButtonStyle(on: source)).help(source ? "ดูแบบเอกสาร" : "ดูต้นฉบับ")
+                        .accessibilityLabel(source ? "ดูแบบเอกสาร" : "ดูต้นฉบับ")
+                }
                 Button("แนบ") { shell.text += (shell.text.isEmpty ? "" : " ") + "@\(node.rel_path) " }
                     .buttonStyle(QuietButtonStyle(small: true)).help("อ้างไฟล์นี้ในข้อความ")
                 Menu {
@@ -324,7 +333,12 @@ private struct FileViewer: View {
             }
             .padding(.horizontal, 10).frame(height: 40)
             Hairline()
-            if let text {
+            if let picture {
+                ZoomImage(image: picture)
+            } else if let text, isDocument, !source {
+                ScrollView { MarkdownBody(text: text).padding(18).frame(maxWidth: .infinity, alignment: .leading) }
+                    .environment(\.shellRef, shell)
+            } else if let text {
                 ScrollView([.vertical, .horizontal]) {
                     let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -351,6 +365,11 @@ private struct FileViewer: View {
 
     private func read() async {
         let target = url
+        if ["png", "jpg", "jpeg", "gif", "webp", "heic", "svg", "pdf", "icns", "tiff"].contains(target.pathExtension.lowercased()),
+           let made = await Task.detached(operation: { NSImage(contentsOf: target) }).value, made.isValid {
+            picture = made
+            return
+        }
         let r: (String?, String?) = await Task.detached(priority: .userInitiated) {
             guard let h = try? FileHandle(forReadingFrom: target) else { return (nil, "เปิดไฟล์ไม่ได้") }
             defer { try? h.close() }
@@ -364,113 +383,11 @@ private struct FileViewer: View {
     }
 }
 
-// MARK: พรีวิว
-
-@MainActor
-final class PreviewModel: NSObject, ObservableObject, WKNavigationDelegate {
-    let webView = ArtifactPreviewSecurity.makeWebView()
-    @Published var input = "http://localhost:3000"
-    @Published var loading = false
-    @Published var canGoBack = false
-    @Published var canGoForward = false
-    @Published var error: String?
-
-    override init() {
-        super.init()
-        webView.navigationDelegate = self
-    }
-
-    func load() {
-        guard let url = ArtifactPreviewSecurity.webURL(input) else {
-            error = "ใส่ที่อยู่แบบ http:// หรือ localhost:พอร์ต"
-            return
-        }
-        error = nil
-        webView.load(URLRequest(url: url))
-    }
-
-    private func refresh() {
-        loading = webView.isLoading
-        canGoBack = webView.canGoBack
-        canGoForward = webView.canGoForward
-        if let u = webView.url?.absoluteString { input = u }
-    }
-
-    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                 decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
-        decisionHandler(ArtifactPreviewSecurity.allowsNavigation(action.request.url, artifact: false) ? .allow : .cancel)
-    }
-    nonisolated func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        Task { @MainActor in self.refresh() }
-    }
-    nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        Task { @MainActor in self.refresh() }
-    }
-    nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        let m = error.localizedDescription
-        Task { @MainActor in self.refresh(); self.error = m }
-    }
-    nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        let m = error.localizedDescription
-        Task { @MainActor in self.refresh(); self.error = m }
-    }
-}
-
-private struct WebHost: NSViewRepresentable {
-    let webView: WKWebView
-    func makeNSView(context: Context) -> WKWebView { webView }
-    func updateNSView(_ nsView: WKWebView, context: Context) {}
-}
-
-struct PreviewPane: View {
-    @StateObject private var model = PreviewModel()
-    @State private var width: Width = .desktop
-
-    enum Width: String, CaseIterable, Identifiable {
-        case desktop = "Desktop", tablet = "Tablet", phone = "Phone"
-        var id: String { rawValue }
-        var points: CGFloat? { switch self { case .desktop: nil; case .tablet: 768; case .phone: 375 } }
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Button { model.webView.goBack() } label: { Image(systemName: "chevron.left") }
-                    .buttonStyle(IconButtonStyle()).disabled(!model.canGoBack).accessibilityLabel("ย้อนกลับ")
-                Button { model.webView.reload() } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(IconButtonStyle()).accessibilityLabel("โหลดใหม่")
-                HStack(spacing: 8) {
-                    Circle().fill(model.error == nil ? Palette.ok : Palette.bad).frame(width: 7, height: 7)
-                    TextField("localhost:5173", text: $model.input).textFieldStyle(.plain).font(Typo.mono)
-                        .onSubmit { model.load() }
-                    if model.loading { ProgressView().controlSize(.mini) }
-                }
-                .padding(.horizontal, 10).frame(height: 30)
-                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.line))
-                Picker("ขนาดจอ", selection: $width) { ForEach(Width.allCases) { Text($0.rawValue).tag($0) } }
-                    .pickerStyle(.menu).labelsHidden().fixedSize()
-            }
-            .padding(.horizontal, 12).frame(height: 46)
-            Hairline()
-            if let e = model.error {
-                Text(e).font(Typo.caption).foregroundStyle(Palette.bad).padding(8).frame(maxWidth: .infinity, alignment: .leading)
-            }
-            WebHost(webView: model.webView)
-                .clipShape(RoundedRectangle(cornerRadius: width == .desktop ? 0 : 10))
-                .frame(maxWidth: width.points ?? .infinity)
-                .padding(width == .desktop ? 0 : 20)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Palette.sidebar)
-        }
-        .onAppear { if model.webView.url == nil { model.load() } }
-    }
-}
-
 // MARK: terminal drawer
 
 /// Tabs of shells under the conversation (⌃`).
 struct TerminalDrawer: View {
+    @EnvironmentObject private var shell: ShellModel
     @ObservedObject private var store = TerminalStore.shared
     let workspace: String
 
@@ -487,16 +404,22 @@ struct TerminalDrawer: View {
                 }
                 Button { store.open(cwd: workspace, project: workspace, title: nil, sandboxed: false) } label: { Image(systemName: "plus") }
                     .buttonStyle(IconButtonStyle()).help("เทอร์มินัลใหม่").accessibilityLabel("เทอร์มินัลใหม่")
-                Button { store.open(cwd: workspace, project: workspace, title: "ใน sandbox", sandboxed: true) } label: {
+                Button { store.open(cwd: workspace, project: workspace, title: "จำกัดสิทธิ์", sandboxed: true) } label: {
                     Image(systemName: "lock.shield")
                 }
-                .buttonStyle(IconButtonStyle()).help("เชลล์ที่เขียนได้เฉพาะในโปรเจกต์ เหมือนที่ agent โดนจำกัด")
+                .buttonStyle(IconButtonStyle()).help("เทอร์มินัลใหม่ที่เขียนได้เฉพาะในโปรเจกต์นี้ เหมือน agent")
+                .accessibilityLabel("เทอร์มินัลใหม่แบบจำกัดสิทธิ์")
                 Spacer()
                 if let t = current {
-                    Button { t.clear() } label: { Image(systemName: "eraser") }.buttonStyle(IconButtonStyle()).help("ล้างหน้าจอ")
-                    Button { store.close(t) } label: { Image(systemName: "xmark") }.buttonStyle(IconButtonStyle()).help("ปิดแท็บนี้")
+                    Button { t.clear() } label: { Image(systemName: "eraser") }.buttonStyle(IconButtonStyle())
+                        .help("ล้างหน้าจอ").accessibilityLabel("ล้างหน้าจอ")
+                    if tabs.count > 1 {
+                        Button { store.close(t) } label: { Image(systemName: "xmark") }.buttonStyle(IconButtonStyle())
+                            .help("ปิดแท็บนี้").accessibilityLabel("ปิดแท็บนี้")
+                    }
                 }
-                Kbd("⌃`")
+                Button { withAnimation(.snappy) { shell.showTerminal = false } } label: { Image(systemName: "chevron.down") }
+                    .buttonStyle(IconButtonStyle()).help("ซ่อนเทอร์มินัล (⌃`)").accessibilityLabel("ซ่อนเทอร์มินัล")
             }
             .padding(.horizontal, 10).frame(height: 34)
             if let t = current {

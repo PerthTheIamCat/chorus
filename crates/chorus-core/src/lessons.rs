@@ -254,7 +254,7 @@ pub fn scan(c: &Connection, sess: i64) -> Result<Scan> {
                         .map(HandoffReason::as_phrase)
                         .unwrap_or("handoff");
                     let (from, to) = (h["from"].as_str().unwrap_or("?"), h["to"].as_str().unwrap_or("?"));
-                    handoff = Some((e.seq, format!("handoff {from} → {to} ({reason}) ไม่ได้คำตอบ — ตรวจ bridge/โมเดลของ {to} ก่อนส่งไม้")));
+                    handoff = Some((e.seq, format!("handoff {from} → {to} ({reason}) แล้วไม่ได้คำตอบ ตรวจ login และโมเดลของ {to} ก่อนส่งต่อ")));
                 }
             }
             EventKind::Msg if e.actor != user => {

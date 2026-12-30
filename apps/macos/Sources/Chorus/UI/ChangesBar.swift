@@ -46,13 +46,18 @@ struct ChangesBar: View {
         }
     }
 
+    @ViewBuilder
     private var project: some View {
-        bar(symbol: "plus.forwardslash.minus", tone: Palette.text2, title: "แก้ \(engine.diffFiles.count) ไฟล์",
+        let left = engine.uncommitted
+        bar(symbol: "plus.forwardslash.minus", tone: Palette.text2,
+            title: "แก้ \(engine.diffFiles.count) ไฟล์" + (left?.isEmpty == true && !engine.busy ? " · commit แล้ว" : ""),
             counted: Set(engine.diffFiles), detail: names(engine.diffFiles)) {
             look
-            Button("Commit & PR") { shell.showShip = true }
-                .buttonStyle(PrimaryButtonStyle(small: true))
-                .disabled(engine.busy)
+            if let left, !left.isEmpty {
+                Button("Commit…") { shell.showShip = true }
+                    .buttonStyle(PrimaryButtonStyle(small: true))
+                    .disabled(engine.busy)
+            }
         }
     }
 

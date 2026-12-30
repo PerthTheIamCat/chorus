@@ -78,17 +78,20 @@ fn post_turn_verify_is_gated_on_trust() {
     );
 }
 
-/// P2-2 / P3-3: the pairing sheet trusts Rust for the endpoint and only
-/// drops a device row once the daemon confirmed the revoke.
+/// P2-2 / P3-3: the phone page shows the link and the paired devices as Rust
+/// reports them: no address of its own, and no row dropped before Rust says
+/// the phone is gone.
 #[test]
 fn pairing_view_has_no_hardcoded_port_and_no_optimistic_revoke() {
-    let src = app("Sources/Chorus/RemotePairingView.swift");
-    assert!(!src.contains(":24678"), "endpoint must come from the daemon's bound port");
-    assert!(src.contains("resp.qr_payload"));
-    let revoke = &src[src.find("private func revokeDevice").unwrap()..];
-    let remove = revoke.find("pairedDevices.removeAll").unwrap();
-    let check = revoke.find("resp?.ok == true").unwrap();
-    assert!(check < remove, "row removal must be conditional on ok");
+    let phones = app("Sources/Chorus/Phones.swift");
+    let src = app("Sources/Chorus/RemotePairingView.swift") + &phones;
+    for address in ["24678", "47832", "127.0.0.1"] {
+        assert!(!src.contains(address), "the address must come from Rust, not {address}");
+    }
+    assert!(phones.contains("call(\"pair\", door?.pin)?.qr"));
+    let sets: Vec<&str> = phones.lines().filter(|l| l.contains("devices = ") || l.contains("devices.remove")).collect();
+    assert_eq!(sets.len(), 1, "{sets:?}");
+    assert!(sets[0].contains("devices = s.devices"), "only Rust's list is shown");
 }
 
 /// U5: the credential an agent asked for is typed into a masked field and goes

@@ -9,10 +9,10 @@ enum TurnNotice {
     static func content(lastError: String?, lastReply: String?, agent: String?) -> (title: String, body: String) {
         let who = agent.map { " · \($0)" } ?? ""
         if let err = lastError?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
-            return ("Chorus: เทิร์นล้มเหลว\(who)", firstLine(err))
+            return ("Chorus: งานไม่สำเร็จ\(who)", firstLine(err))
         }
         let reply = firstLine(lastReply ?? "")
-        return ("Chorus: เทิร์นเสร็จแล้ว\(who)", reply.isEmpty ? "agent ตอบเสร็จแล้ว" : reply)
+        return ("Chorus: งานเสร็จแล้ว\(who)", reply.isEmpty ? "agent ตอบเสร็จแล้ว" : reply)
     }
 
     static func firstLine(_ text: String, limit: Int = 140) -> String {
@@ -22,12 +22,12 @@ enum TurnNotice {
         return line.count > limit ? String(line.prefix(limit - 1)) + "…" : line
     }
 
-    /// Posts only from the .app (a bare executable has no bundle id and
+    /// Posts only from the .app (anything else has no bundle proxy and
     /// UNUserNotificationCenter raises) and only while Chorus is not frontmost.
     /// Clicking it opens `session`.
     @MainActor
     static func post(id: String, title: String, body: String, session: SessionRuntime) {
-        guard Bundle.main.bundleIdentifier != nil else { return }
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         let target: [String: Any] = ["folder": session.folder, "session": session.sessionID]
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in

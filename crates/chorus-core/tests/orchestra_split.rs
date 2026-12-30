@@ -143,6 +143,26 @@ fn spawn_rejects_files_owned_that_overlap_a_running_sibling() {
     assert!(e.contains("Spawned child agent #4"), "{e}");
 }
 
+/// Codex sent builders off with files to write and `worktree: false`: they ran
+/// read-only, wrote nothing, and came back done.
+#[test]
+fn a_builder_with_files_of_its_own_always_gets_its_own_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store.db");
+    let store = Store::open(&db).unwrap();
+    // Not a repository, so asking for a copy is refused: that is how it shows.
+    let project = dir.path().join("plain");
+    std::fs::create_dir(&project).unwrap();
+    let sess = ledger::new_session(store.conn(), "lead", project.to_str().unwrap()).unwrap();
+    let server = McpServer::start_for_session(db.to_str().unwrap(), sess).unwrap();
+    let spawn = |args: Value| text(&call(&server, "chorus_spawn_agent", args));
+    let own = spawn(json!({"role":"builder","goal":"edit parser","files_owned":["src/parser"],"worktree":false}));
+    let default = spawn(json!({"role":"builder","goal":"edit parser","files_owned":["src/parser"]}));
+    assert_eq!(own, default, "the same as not saying");
+    let none = spawn(json!({"role":"builder","goal":"look around","worktree":false}));
+    assert!(none.contains("Spawned child agent"), "{none}");
+}
+
 #[test]
 fn spawn_needs_a_goal_or_a_task() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,92 +1,106 @@
 import SwiftUI
 
-// Design board "Settings — 4 กลุ่ม": a searchable list of sections in four
-// groups (วง · การทำงาน · ความปลอดภัย · ระบบ) on the left, a page with a title
-// and one-line lead on the right. "บัญชีและโควตา" opens first and leads with
-// the relay order and every account's quota; the rows of each page are the
+// A searchable list of sections in three groups on the left, a page with a
+// title and a one-line lead on the right. The rows of each page are the
 // grouped Forms in Settings.swift (backed by @AppStorage or Rust via Engine).
 
 enum SettingsSection: String, CaseIterable, Identifiable {
     case accounts, agents, routing, orchestration
-    case general, display, asking, skills, integrations, learn, languages
-    case safety, review
-    case cost, storage, companion, about, changelog
+    case general, asking, skills, integrations, languages
+    case safety, apps
+    case storage, companion, about
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .accounts: "บัญชีและโควตา"
         case .agents: "Agent และโมเดล"
-        case .routing: "Auto route"
-        case .orchestration: "Orchestra และ Roles"
+        case .routing: "การเลือกโมเดล"
+        case .orchestration: "แบ่งงานหลายตัว"
         case .general: "ทั่วไป"
-        case .display: "การแสดงผล"
-        case .asking: "การถามและอัตโนมัติ"
+        case .asking: "ความจำและการถาม"
         case .skills: "Skills"
         case .integrations: "เครื่องมือเสริม (MCP)"
-        case .learn: "ความจำที่เรียนรู้"
-        case .languages: "ภาษาโค้ด"
-        case .safety: "สิทธิ์ Sandbox และ Secrets"
-        case .review: "รีวิวอัตโนมัติและ checkpoint"
-        case .cost: "ค่าใช้จ่าย"
-        case .storage: "พื้นที่เก็บข้อมูล"
+        case .languages: "สีของโค้ด"
+        case .safety: "ความปลอดภัย"
+        case .apps: "แอปและเบราว์เซอร์"
+        case .storage: "พื้นที่และโมเดลในเครื่อง"
         case .companion: "มือถือ"
         case .about: "เกี่ยวกับ"
-        case .changelog: "มีอะไรใหม่"
         }
     }
 
     var lead: String {
         switch self {
-        case .accounts: "หลายบัญชีต่อเจ้าได้ ชนลิมิตแล้วข้ามบัญชีก่อน แล้วค่อยส่งไม้ข้ามเจ้า"
-        case .agents: "ตัวที่ Chorus เจอบนเครื่องนี้ · รายชื่อโมเดลถามจาก bridge จริง"
-        case .routing: "ให้ router เลือกโมเดลต่อเทิร์นตามงานและโควตาที่เหลือ"
-        case .orchestration: "หัวหน้าวงวางแผนและแจกงานย่อย"
-        case .general: "หน้าตา ภาษา และการแจ้งเตือน"
-        case .display: "ตัวเลขที่โชว์ใต้ช่องพิมพ์และการแสดงความคิดของ agent"
-        case .asking: "agent ถามคุณเมื่อไหร่ และอะไรที่รับเองได้"
-        case .skills: "เขียนที่เดียว ฉายให้ทุก agent ตามที่มันอ่านได้"
-        case .integrations: "สิ่งที่อยู่ในนี้คือทั้งหมดที่ agent เอื้อมถึง"
-        case .learn: "บทเรียนจากงานที่ผ่านมา ผ่านคิวอนุมัติเสมอ"
-        case .languages: "syntax highlight ที่ติดตั้งเพิ่มได้"
-        case .safety: "กันตอนเขียน ไม่ใช่ย้อนทีหลัง · ค่าจริงอยู่ใน Keychain"
-        case .review: "ให้ agent อีกเจ้าตรวจงานก่อนคุณดู"
-        case .cost: "มูลค่าเทียบราคา API จาก usage ที่ bridge รายงาน"
-        case .storage: "ledger · blob · shadow repo"
-        case .companion: "ดูและอนุญาตงานจาก iPhone"
+        case .accounts: "มีได้หลายบัญชี ติดลิมิตแล้ว Chorus สลับให้เอง"
+        case .agents: "agent ที่ใช้ได้บนเครื่องนี้"
+        case .routing: "ใครเลือกโมเดล และทำอย่างไรเมื่อติดลิมิต"
+        case .orchestration: "ตัวหนึ่งวางแผน แล้วแจกงานให้ agent ย่อย"
+        case .general: "หน้าตา ตัวเลขที่แสดง และสกุลเงิน"
+        case .asking: "agent จำอะไรเองได้ และถามคุณเมื่อไหร่"
+        case .skills: "เขียนที่เดียว ใช้ได้กับทุก agent"
+        case .integrations: "เครื่องมือที่ agent ทุกตัวเรียกใช้ได้"
+        case .languages: "ภาษาที่ติดตั้งเพิ่มเพื่อให้โค้ดลงสีละเอียดขึ้น"
+        case .safety: "agent แก้ได้เฉพาะในโปรเจกต์ที่เปิดอยู่"
+        case .apps: "ให้ agent ใช้แอปอื่นและเบราว์เซอร์ในเครื่องนี้"
+        case .storage: "ของที่ติดตั้งเพิ่มและโฟลเดอร์ข้อมูล"
+        case .companion: "ดูงาน ตอบคำถาม และส่งข้อความจากมือถือ"
         case .about: ""
-        case .changelog: ""
         }
+    }
+
+    /// Other words people look for a page by.
+    private var keywords: String {
+        switch self {
+        case .accounts: "account login ลิมิต limit quota เปอร์เซ็นต์ ใครรับช่วงเมื่อติดลิมิต"
+        case .agents: "claude codex antigravity model ติดตั้ง cli รายชื่อโมเดล ถามรายชื่อล่าสุดจาก agent ทุกตัว"
+        case .routing: "auto route router preset ประหยัด เต็มกำลัง สลับ failover แบต ค่าเริ่มต้นของ session ใหม่ ใครเลือกโมเดล เลือกให้แบบไหน เมื่อติดลิมิต สลับบัญชีของเจ้าเดิมก่อน สลับไปเจ้าอื่น เมื่อ Chorus เลือกโมเดล ประหยัดแบต จำจากที่คุณเคยเลือก"
+        case .orchestration: "orchestra role บทบาท ขนาน lead โมเดลหลัก ตัวที่วางแผนและแจกงาน ตัวสำรอง ขีดจำกัด ทำงานพร้อมกัน agent ย่อยต่อหนึ่งงาน เวลาสูงสุด บทบาทของ agent ย่อย"
+        case .general: "ธีม theme มืด สว่าง dark light ความคิด ค่าใช้จ่าย ราคา บาท usd token cache ความเร็ว พร้อมกัน การทำงานพร้อมกัน session ที่ทำงานพร้อมกัน หน้าตา ตัวเลขใต้ช่องพิมพ์ สกุลเงิน แสดงราคาเป็น อัตราบาท"
+        case .asking: "memory บทเรียน เรียนรู้ learn ถาม อัตโนมัติ skill ความจำของ Claude ให้ Claude จดความจำของตัวเองด้วย สิ่งที่ agent อยากจำ การถาม agent ถามคุณเมื่อไหร่ agent ย่อยถามใคร"
+        case .skills: "skill"
+        case .integrations: "mcp tool catalog homebrew การอัปเดต อัปเดตเครื่องมืออัตโนมัติ"
+        case .languages: "syntax highlight ภาษา tree-sitter grammar ติดตั้งแล้ว ติดตั้งได้"
+        case .safety: "secret รหัสผ่าน key .env เทสต์ test trust เชื่อถือ spotlight sandbox ความเป็นส่วนตัว โปรเจกต์ที่เชื่อถือ ล็อกเทสต์ ไม่ให้ agent แก้ไฟล์เทสต์ รหัสผ่านและ key ซ่อนไฟล์ .env และไฟล์ key จาก agent ความเป็นส่วนตัว ให้ Spotlight ค้นหา session"
+        case .apps: "computer use เมาส์ คีย์บอร์ด chrome browser เบราว์เซอร์ หน้าจอ สิทธิ์ mcp แอปในเครื่องนี้ ให้ agent กดและพิมพ์ในแอป Claude in Chrome"
+        case .storage: "disk router qwen ดาวน์โหลด โฟลเดอร์ โมเดลในเครื่อง (ไม่บังคับ) ข้อมูล โฟลเดอร์ข้อมูลของ Chorus ตัวช่วยเลือกโมเดล ตัวย่อบทสนทนา"
+        case .companion: "iphone ipad android qr จับคู่ wifi ไวไฟ"
+        case .about: "version เวอร์ชัน อัปเดต update changelog มีอะไรใหม่ license ตรวจหาอัปเดต สัญญาอนุญาต ไอคอนไฟล์"
+        }
+    }
+
+    func matches(_ query: String) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        return q.isEmpty || [title, lead, keywords].contains { $0.localizedCaseInsensitiveContains(q) }
     }
 
     var icon: String {
         switch self {
         case .accounts: "person.2"
         case .agents: "cpu"
-        case .routing: "arrow.triangle.branch"
+        case .routing: "wand.and.stars"
         case .orchestration: "point.3.connected.trianglepath.dotted"
         case .general: "gearshape"
-        case .display: "textformat.size"
-        case .asking: "bubble.left.and.exclamationmark.bubble.right"
+        case .asking: "brain"
         case .skills: "book.closed"
         case .integrations: "puzzlepiece.extension"
-        case .learn: "graduationcap"
         case .languages: "chevron.left.forwardslash.chevron.right"
         case .safety: "lock.shield"
-        case .review: "eye"
-        case .cost: "bahtsign.circle"
+        case .apps: "macwindow.on.rectangle"
         case .storage: "internaldrive"
         case .companion: "iphone"
         case .about: "info.circle"
-        case .changelog: "sparkles"
         }
     }
 
+    /// The pages in the list, which are also the ones search may open.
+    static var shown: [SettingsSection] { groups.flatMap(\.items) }
+
     static let groups: [(title: String, items: [SettingsSection])] = [
-        ("วง", [.accounts, .agents, .routing, .orchestration]),
-        ("การทำงาน", [.general, .display, .asking, .skills, .integrations, .learn, .languages]),
-        ("ความปลอดภัย", [.safety, .review]),
-        ("ระบบ", [.cost, .storage, .companion, .about, .changelog]),
+        ("Agent", [.accounts, .agents, .routing, .orchestration]),
+        ("การทำงาน", [.general, .asking, .skills, .integrations, .languages]),
+        ("ความปลอดภัย", [.safety, .apps]),
+        ("ระบบ", [.companion, .storage, .about]),
     ]
 }
 
@@ -120,6 +134,7 @@ struct SettingsRoot: View {
         }
         .frame(minWidth: 960, minHeight: 780)
         .tint(Palette.accent)
+        .navigationTitle("ตั้งค่า")
         .onAppear {
             engine.loadAgents()
             engine.loadUsage()
@@ -134,7 +149,7 @@ struct SettingsRoot: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(SettingsSection.groups, id: \.title) { g in
-                        let items = g.items.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }
+                        let items = g.items.filter { $0.matches(query) }
                         if !items.isEmpty {
                             GroupHeader(g.title).padding(.leading, 8).padding(.top, 12).padding(.bottom, 2)
                             ForEach(items) { s in
@@ -145,8 +160,16 @@ struct SettingsRoot: View {
                             }
                         }
                     }
+                    if !SettingsSection.shown.contains(where: { $0.matches(query) }) {
+                        Text("ไม่เจอ “\(query)”").font(Typo.caption).foregroundStyle(Palette.text3).padding(8)
+                    }
                 }
             }
+        }
+        // One page left: show it without another click.
+        .onChange(of: query) { _, q in
+            let hits = SettingsSection.shown.filter { $0.matches(q) }
+            if !q.isEmpty, let first = hits.first, !hits.contains(section) { section = first }
         }
         .padding(12)
         .background(Palette.sidebar)
@@ -157,23 +180,19 @@ struct SettingsRoot: View {
         let workspace = shell.workspace
         switch s {
         case .general: GeneralSettings()
-        case .display: DisplaySettingsView()
         case .accounts: AccountsSettings()
         case .routing: RoutingSettings(workspace: workspace)
         case .orchestration: OrchestrationSettings(workspace: workspace)
         case .asking: AskingSettings(workspace: workspace)
         case .agents: AgentsSettings()
         case .safety: SafetySettings(workspace: workspace)
+        case .apps: AppUseSettings()
         case .integrations: integrations(workspace)
         case .skills: SkillsSettings(workspace: workspace)
-        case .review: ReviewSettings()
-        case .cost: CostSettings()
         case .storage: StorageSettings()
         case .languages: LanguagesSettings()
-        case .learn: LearnSettings(workspace: workspace)
         case .companion: RemotePairingView()
-        case .about: AboutSettings(showChangelog: { section = .changelog })
-        case .changelog: ChangelogSettings()
+        case .about: AboutSettings()
         }
     }
 

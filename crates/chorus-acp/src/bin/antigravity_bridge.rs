@@ -2,13 +2,21 @@
 //!
 //! Spoken over stdin/stdout as newline-delimited JSON-RPC 2.0. Translates ACP session
 //! lifecycle and prompt turns into Antigravity CLI invocations with `--output-format stream-json`.
+//!
+//! An `agy` that speaks ACP itself (`agy acp`, seen in 1.6.5) is passed through instead: it keeps
+//! the conversation between prompts, asks for permission and takes MCP servers, which print mode
+//! cannot. Only the names Chorus uses for modes and models are translated on the way.
 
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Write};
-use chorus_acp::agy::{canonical_model_id, context_window, split_model};
+use chorus_acp::agy::{canonical_model_id, context_window, find_agy, speaks_acp, split_model};
 use std::process::{Command, Stdio};
 
 fn main() -> anyhow::Result<()> {
+    let agy = find_agy(std::env::var_os("PATH"));
+    if speaks_acp(&agy) {
+        return pass_through(&agy);
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -125,7 +133,7 @@ fn main() -> anyhow::Result<()> {
                 let session_id = params.get("sessionId").and_then(Value::as_str).unwrap_or("agy-1");
                 let prompt_text = extract_prompt(&params);
 
-                let agy_bin = find_agy_binary();
+                let agy_bin = find_agy(std::env::var_os("PATH"));
                 let mut cmd = Command::new(&agy_bin);
                 // The prompt (context, memory, attachments) goes over stdin,
                 // never argv: argv is readable by every local user via `ps`
@@ -220,6 +228,138 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Run `agy acp` and carry its lines both ways.
+fn pass_through(agy: &std::path::Path) -> anyhow::Result<()> {
+    let mut child = Command::new(agy).arg("acp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut to_agy = child.stdin.take().expect("piped");
+    let cwd = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let opened = cwd.clone();
+    // Ends with Chorus' end of the pipe, which closes agy's and lets it leave.
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines().map_while(Result::ok) {
+            if line.contains("\"session/new\"") || line.contains("\"session/load\"") {
+                let v: Value = serde_json::from_str(&line).unwrap_or_default();
+                if let (Some(dir), Ok(mut held)) = (v["params"]["cwd"].as_str(), opened.lock()) {
+                    *held = dir.to_string();
+                }
+            }
+            if writeln!(to_agy, "{}", to_native(&line)).and_then(|()| to_agy.flush()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut out = io::stdout().lock();
+    for line in BufReader::new(child.stdout.take().expect("piped")).lines().map_while(Result::ok) {
+        let cwd = cwd.lock().map(|c| c.clone()).unwrap_or_default();
+        if let Some(line) = from_native(&line, &cwd) {
+            writeln!(out, "{line}")?;
+            out.flush()?;
+        }
+    }
+    child.wait()?;
+    Ok(())
+}
+
+/// agy's own mode for one of Chorus'. Working mode edits freely and asks
+/// before a command; anything unknown asks before every change. Not `auto`:
+/// it runs commands in a sandbox of its own, and macOS refuses one inside
+/// Chorus' ("sandbox_apply: Operation not permitted", 30 Dec 2026).
+fn native_mode(mode: &str) -> &'static str {
+    if normalize_mode(mode) == AGENT { NATIVE_AGENT } else { "default" }
+}
+
+const NATIVE_AGENT: &str = "accept-edits";
+
+/// A frame from Chorus, in agy's names for modes and models.
+fn to_native(line: &str) -> String {
+    let Ok(mut v) = serde_json::from_str::<Value>(line) else { return line.to_string() };
+    let field = match v["method"].as_str() {
+        Some("session/set_model") => "modelId",
+        Some("session/set_mode") => "modeId",
+        // The option takes a bare model id, which both sides spell alike.
+        Some("session/set_config_option") if v["params"]["configId"] == "mode" => "value",
+        _ => return line.to_string(),
+    };
+    let Some(said) = v["params"][field].as_str() else { return line.to_string() };
+    let native = if field == "modelId" {
+        match split_model(said) {
+            (base, Some(effort)) => format!("{base}-{effort}"),
+            (base, None) => base.to_string(),
+        }
+    } else {
+        native_mode(said).to_string()
+    };
+    v["params"][field] = json!(native);
+    v.to_string()
+}
+
+/// A frame from agy, with modes and model ids as Chorus knows them. The mode
+/// has to read back as asked, or Chorus takes the turn for unconfirmed.
+/// `None` for a frame that is agy's own business.
+fn from_native(line: &str, cwd: &str) -> Option<String> {
+    if !["\"availableModels\"", "\"configOptions\"", "\"toolCallId\""].iter().any(|k| line.contains(k)) {
+        return Some(line.to_string());
+    }
+    let Ok(mut v) = serde_json::from_str::<Value>(line) else { return Some(line.to_string()) };
+    let call = if v["method"] == "session/request_permission" { "toolCall" } else { "update" };
+    if v["params"][call]["toolCallId"].is_string() {
+        name_call(&mut v["params"][call], cwd)?;
+        return Some(v.to_string());
+    }
+    let models = &mut v["result"]["models"];
+    let rename = |id: &mut Value| {
+        if let Some(s) = id.as_str().map(canonical_model_id) {
+            *id = json!(s);
+        }
+    };
+    if models.is_object() {
+        rename(&mut models["currentModelId"]);
+        for m in models["availableModels"].as_array_mut().into_iter().flatten() {
+            rename(&mut m["modelId"]);
+        }
+    }
+    for o in v["result"]["configOptions"].as_array_mut().into_iter().flatten() {
+        if o["id"] == "mode" {
+            o["currentValue"] = json!(if o["currentValue"] == NATIVE_AGENT { AGENT } else { READ_ONLY });
+        }
+    }
+    Some(v.to_string())
+}
+
+/// Title a tool call as Chorus reads titles: whose tool an MCP call is (agy
+/// says "MCP Tool x" and calls it a command), and which file, from the
+/// project. `None` for agy looking up how to call an MCP tool.
+fn name_call(call: &mut Value, cwd: &str) -> Option<()> {
+    let raw = &call["rawInput"];
+    if call["name"] == "call_mcp_tool" {
+        let (server, tool) = (raw["ServerName"].as_str(), raw["ToolName"].as_str());
+        let title = server.zip(tool).map(|(s, t)| format!("mcp__{s}__{t}"));
+        let args = raw["Arguments"].clone();
+        call["kind"] = json!("other");
+        if let Some(title) = title {
+            call["title"] = json!(title);
+            call["rawInput"] = args;
+        }
+        return Some(());
+    }
+    let Some(path) = call["locations"][0]["path"].as_str().map(str::to_string) else { return Some(()) };
+    if call["kind"] == "read" && path.contains("/.gemini/antigravity-cli/mcp/") {
+        return None;
+    }
+    if call["title"].as_str().is_some_and(|t| t.starts_with("File ")) {
+        let real = std::path::Path::new(cwd).canonicalize().unwrap_or_default();
+        let p = std::path::Path::new(&path);
+        let shown = [std::path::Path::new(cwd), &real]
+            .iter()
+            .filter(|d| !d.as_os_str().is_empty())
+            .find_map(|d| p.strip_prefix(d).ok())
+            .unwrap_or(p);
+        let verb = if call["kind"] == "edit" { "Edit" } else { "Read" };
+        call["title"] = json!(format!("{verb} {}", shown.display()));
+    }
+    Some(())
+}
+
 const READ_ONLY: &str = "read-only";
 const AGENT: &str = "agent";
 
@@ -268,32 +408,6 @@ fn stdin_message(prompt: &str) -> String {
     line
 }
 
-fn find_agy_binary() -> std::path::PathBuf {
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join("agy");
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
-        let candidates = [
-            home.join(".local/bin/agy"),
-            home.join(".cargo/bin/agy"),
-            home.join("bin/agy"),
-            std::path::PathBuf::from("/opt/homebrew/bin/agy"),
-            std::path::PathBuf::from("/usr/local/bin/agy"),
-        ];
-        for c in candidates {
-            if c.is_file() {
-                return c;
-            }
-        }
-    }
-    std::path::PathBuf::from("agy")
-}
-
 fn normalize_model_id_and_label(raw_id: &str, raw_label: &str) -> (String, String) {
     let id = canonical_model_id(raw_id);
     let label = if !raw_label.is_empty() {
@@ -308,7 +422,7 @@ fn normalize_model_id_and_label(raw_id: &str, raw_label: &str) -> (String, Strin
 }
 
 fn probe_models() -> Vec<Value> {
-    let agy_bin = find_agy_binary();
+    let agy_bin = find_agy(std::env::var_os("PATH"));
     if let Ok(output) = Command::new(&agy_bin).arg("models").output() {
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout);
@@ -429,6 +543,9 @@ impl Turn {
                         out.push(chunk("agent_thought_chunk", thought));
                     }
                 }
+                if let Some(u) = tool_update(step) {
+                    out.push(u);
+                }
                 // A finished step carries the usage so far, so the meter
                 // moves mid-turn instead of only at the end.
                 if let Some(u) = step.get("usage").and_then(|u| self.usage(u)) {
@@ -475,6 +592,45 @@ impl Turn {
         }
         Some(v)
     }
+}
+
+/// The ACP frame for one state of a tool step, titled with what it does:
+/// Chorus shows the title, and judges by it what was read from outside.
+fn tool_update(step: &Value) -> Option<Value> {
+    if step.get("step_type").and_then(Value::as_str) != Some("tool") {
+        return None;
+    }
+    let info = step.get("tool_info");
+    let name = step.get("tool_name").and_then(Value::as_str).unwrap_or("tool");
+    let of = |keys: &[&str]| {
+        let p = info?.get("parameters")?;
+        keys.iter().find_map(|k| p.get(*k)?.as_str().filter(|s| !s.is_empty()))
+    };
+    let path = || of(&["Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath"]);
+    let (kind, title) = if let Some(cmd) = of(&["CommandLine"]) {
+        ("execute", cmd.to_string())
+    } else if let Some(url) = of(&["Url", "url"]) {
+        ("fetch", format!("{name} {url}"))
+    } else if ["write", "edit", "replace", "create"].iter().any(|w| name.contains(w)) {
+        ("edit", path().map_or(name.to_string(), |p| format!("Edit {p}")))
+    } else if let Some(q) = of(&["Query", "Pattern", "query"]) {
+        let web = name.contains("web");
+        (if web { "fetch" } else { "search" }, format!("{name} {q}"))
+    } else if let Some(p) = path() {
+        ("read", format!("Read {p}"))
+    } else {
+        ("other", name.to_string())
+    };
+    let id = format!("step-{}", step.get("step_index").and_then(Value::as_u64)?);
+    let output = info.and_then(|i| i.get("output")).and_then(Value::as_str).unwrap_or("");
+    Some(match step.get("state").and_then(Value::as_str)? {
+        "ACTIVE" => json!({ "sessionUpdate": "tool_call", "toolCallId": id, "title": title,
+                            "kind": kind, "status": "in_progress" }),
+        state => json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "title": title,
+                         "status": if state == "DONE" { "completed" } else { "failed" },
+                         "content": [{ "type": "content",
+                                       "content": { "type": "text", "text": output } }] }),
+    })
 }
 
 fn chunk(kind: &str, text: &str) -> Value {
@@ -607,6 +763,86 @@ mod tests {
         let u = u.iter().find(|u| u["sessionUpdate"] == "usage_update").unwrap();
         assert_eq!(u["used"], 15207);
         assert!(u.get("size").is_none());
+    }
+
+    #[test]
+    fn a_native_agy_hears_its_own_names_and_chorus_hears_its() {
+        let said = |method: &str, params: Value| {
+            let v: Value = serde_json::from_str(&to_native(
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string(),
+            ))
+            .unwrap();
+            v["params"].clone()
+        };
+        assert_eq!(said("session/set_model", json!({"modelId":"gemini-4-neon[xhigh]"}))["modelId"], "gemini-4-neon-xhigh");
+        assert_eq!(said("session/set_mode", json!({"modeId":"agent"}))["modeId"], "accept-edits");
+        assert_eq!(said("session/set_mode", json!({"modeId":"read-only"}))["modeId"], "default");
+        assert_eq!(said("session/set_config_option", json!({"configId":"mode","value":"what"}))["value"], "default");
+        assert_eq!(said("session/set_config_option", json!({"configId":"model","value":"gemini-4-neon"}))["value"], "gemini-4-neon");
+        let prompt = r#"{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"modeId":"agent"}}"#;
+        assert_eq!(to_native(prompt), prompt);
+
+        let new = from_native(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","models":{"availableModels":[{"modelId":"gemini-4-neon-high","name":"Gemini Neon (High)"}],"currentModelId":"gemini-4-neon-high"}}}"#, "").unwrap();
+        let v: Value = serde_json::from_str(&new).unwrap();
+        assert_eq!(v["result"]["models"]["currentModelId"], "gemini-4-neon[high]");
+        assert_eq!(v["result"]["models"]["availableModels"][0]["modelId"], "gemini-4-neon[high]");
+
+        let set = from_native(r#"{"jsonrpc":"2.0","id":4,"result":{"configOptions":[{"id":"mode","currentValue":"accept-edits"}]}}"#, "").unwrap();
+        let v: Value = serde_json::from_str(&set).unwrap();
+        assert_eq!(v["result"]["configOptions"][0]["currentValue"], "agent");
+    }
+
+    /// Frames agy 1.6.5 sent on 30 Dec 2026, trimmed.
+    #[test]
+    fn native_calls_are_named_by_owner_and_file() {
+        let title = |frame: Value| {
+            from_native(&frame.to_string(), "/w").map(|l| {
+                let v: Value = serde_json::from_str(&l).unwrap();
+                let c = if v["params"]["toolCall"].is_object() { &v["params"]["toolCall"] } else { &v["params"]["update"] };
+                format!("{} {}", c["kind"].as_str().unwrap(), c["title"].as_str().unwrap())
+            })
+        };
+        let mcp = json!({"sessionUpdate":"tool_call","toolCallId":"1","name":"call_mcp_tool","kind":"execute","title":"MCP Tool create_issue",
+                         "rawInput":{"ServerName":"github","ToolName":"create_issue","Arguments":{"title":"x"}}});
+        let named = Some("other mcp__github__create_issue".to_string());
+        assert_eq!(title(json!({"method":"session/update","params":{"update":mcp}})), named);
+        assert_eq!(title(json!({"id":1,"method":"session/request_permission","params":{"toolCall":mcp}})), named);
+        let file = |kind: &str, path: &str| title(json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call",
+            "toolCallId":"2","kind":kind,"title":format!("File ..{path}"),"locations":[{"path":path}]}}}));
+        assert_eq!(file("read", "/w/src/a.rs").as_deref(), Some("read Read src/a.rs"));
+        assert_eq!(file("edit", "/w/src/a.rs").as_deref(), Some("edit Edit src/a.rs"));
+        assert_eq!(file("read", "/etc/hosts").as_deref(), Some("read Read /etc/hosts"));
+        assert_eq!(file("read", "/Users/x/.gemini/antigravity-cli/mcp/chorus/app.json"), None);
+        let ls = json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"3","kind":"execute","title":"ls"}}});
+        assert_eq!(title(ls).as_deref(), Some("execute ls"));
+    }
+
+    /// Real agy 1.6.5 stream (30 Dec 2026, trimmed). The steps were dropped,
+    /// so a turn that only worked looked silent and left nothing behind.
+    #[test]
+    fn tool_steps_are_told_as_they_run() {
+        let mut t = Turn::new("gemini-4-neon[low]");
+        let updates: Vec<Value> = [
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response"}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/w/a.txt"}}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"}}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"},"output":"Command exited with code 0.\n\nCommand output:\na.txt\r\n"}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"/w/b.txt"}}}}"#,
+        ]
+        .iter()
+        .flat_map(|l| t.on_event(&serde_json::from_str(l).unwrap()))
+        .collect();
+        let told: Vec<(&str, &str, &str)> = updates
+            .iter()
+            .map(|u| (u["toolCallId"].as_str().unwrap(), u["title"].as_str().unwrap(), u["status"].as_str().unwrap()))
+            .collect();
+        assert_eq!(told, [
+            ("step-2", "Read /w/a.txt", "in_progress"),
+            ("step-3", "ls", "in_progress"),
+            ("step-3", "ls", "completed"),
+            ("step-4", "Edit /w/b.txt", "completed"),
+        ]);
+        assert!(updates[2]["content"][0]["content"]["text"].as_str().unwrap().contains("a.txt"));
     }
 
     #[test]

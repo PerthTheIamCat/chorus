@@ -14,6 +14,8 @@ struct LedgerEvent: Codable, Identifiable, Hashable {
     let model_id: String?
     let cost_usd: Double?
     var id: Int64 { seq }
+    /// Said by an agent: not the person, nor Chorus noting a stopped turn.
+    var isReply: Bool { kind == "msg" && actor != "user" && actor != "chorus" }
 
     init(seq: Int64, kind: String, actor: String, body: String, model_id: String?, cost_usd: Double? = nil) {
         self.seq = seq
@@ -56,6 +58,8 @@ struct DiffResult: Codable {
     let diff: String?
     /// Changed paths Rust judged to be tests (drawn as a "แก้เทสต์" label).
     let test_files: [String]?
+    /// Of those, what git has not committed yet; nil when the folder is not a git repo.
+    var uncommitted: [String]? = nil
 }
 
 struct SimpleResult: Codable {
@@ -169,6 +173,8 @@ final class Engine: ObservableObject, CoreJSON {
     /// until then: clearing first made every switch blink through an empty view.
     @Published private var next: SessionRuntime?
     private var openings: [StoreSession: SessionRuntime] = [:]
+    /// Who else waits for a session being opened (`withSession`).
+    private var waiters: [StoreSession: [(SessionRuntime?) -> Void]] = [:]
     var switching: Bool { next != nil }
     /// Idle sessions kept open besides the one on screen, so going back is instant.
     static let keepIdle = 3
@@ -240,16 +246,32 @@ final class Engine: ObservableObject, CoreJSON {
         let key = StoreSession(db: db, id: sessionID)
         if let rt = runtime(key) { show(rt); return }
         if let rt = openings[key] { next = rt; return }
+        next = beginOpening(key, db: db, folder: folder)
+    }
+
+    /// Use a stored session without putting it on screen (a paired phone sent
+    /// it something). `nil` when it cannot be opened.
+    func withSession(db: String, sessionID: Int64, folder: String, _ use: @escaping (SessionRuntime?) -> Void) {
+        let key = StoreSession(db: db, id: sessionID)
+        if let rt = runtime(key) { return use(rt) }
+        waiters[key, default: []].append(use)
+        if openings[key] == nil { beginOpening(key, db: db, folder: folder) }
+    }
+
+    @discardableResult
+    private func beginOpening(_ key: StoreSession, db: String, folder: String) -> SessionRuntime {
         loadSubagents(db: db)
         let rt = SessionRuntime(app: self, db: db, folder: folder,
                                 composer: parkedComposers.removeValue(forKey: key) ?? Composer(like: current.composer))
-        next = rt
         openings[key] = rt
-        rt.open({ chorus_engine_reopen(db, sessionID) }) { [weak self, weak rt] ok in
+        let id = key.id
+        rt.open({ chorus_engine_reopen(db, id) }) { [weak self, weak rt] ok in
             guard let self, let rt else { return }
             self.openings[key] = nil
             let wanted = self.next === rt
+            let waiting = self.waiters.removeValue(forKey: key) ?? []
             guard ok else {
+                waiting.forEach { $0(nil) }
                 if wanted {
                     self.current.lastError = rt.lastError
                     self.next = nil
@@ -259,9 +281,12 @@ final class Engine: ObservableObject, CoreJSON {
             }
             self.runtimes.append(rt)
             self.sessionOpened(rt)
+            // Before `trim`: a session given work is not idle.
+            waiting.forEach { $0(rt) }
             // Another row was clicked meanwhile: keep this one ready, off screen.
             if wanted { self.show(rt) } else { self.trim() }
         }
+        return rt
     }
 
     /// A session got its handle (opened, or a draft's first message).
@@ -1154,7 +1179,7 @@ final class Engine: ObservableObject, CoreJSON {
     }
 
     /// The approval message for a plan — the text lives in Rust.
-    var planApprovedPrompt: String { Self.string(from: chorus_plan_approved_prompt()) }
+    static let planApprovedPrompt = string(from: chorus_plan_approved_prompt())
 
 
     // MARK: agents, sessions, one-click handoff
@@ -1820,12 +1845,25 @@ final class Engine: ObservableObject, CoreJSON {
         let seq: Int64
         let actor: String
         let snippet: String
+        /// Messages in the session that contain the words; this is the newest.
+        let matches: Int
         var id: String { "\(session_id)_\(seq)" }
     }
 
     private struct SearchResponse: Codable {
         let ok: Bool
         let hits: [SearchHit]?
+    }
+
+    struct PlainError: Decodable { let text: String; let detail: String?; let retry: Bool }
+    private static let explained = RenderCache<PlainError>(limit: 16)
+
+    /// A raw error in words for the person (Rust: `plain_error`).
+    static func explain(_ raw: String) -> PlainError {
+        explained.value(for: raw) {
+            decode(PlainError.self, raw.withCString { string(from: chorus_explain_error($0)) })
+                ?? PlainError(text: raw, detail: nil, retry: false)
+        }
     }
 
     func searchSessions(dbPath: String, query: String, completion: @escaping ([SearchHit]) -> Void) {
@@ -1985,6 +2023,7 @@ final class Engine: ObservableObject, CoreJSON {
         public var formattedDate: String {
             let date = Date(timeIntervalSince1970: Double(created_ms) / 1000.0)
             let formatter = RelativeDateTimeFormatter()
+            formatter.locale = Locale(identifier: "th")
             formatter.unitsStyle = .short
             return formatter.localizedString(for: date, relativeTo: Date())
         }
@@ -2101,9 +2140,10 @@ final class Engine: ObservableObject, CoreJSON {
     func setProjectTrusted(ws: String, _ trusted: Bool) {
         guard !ws.isEmpty else { return }
         let json = ws.withCString { Self.string(from: chorus_set_project_trusted($0, trusted)) }
-        let res = Self.decode(TrustResponse.self, json)
-        projectTrusted = res?.ok == true ? (res?.trusted ?? false) : false
-        if !projectTrusted { current.lastVerification = nil }
+        let on = Self.decode(TrustResponse.self, json)?.trusted ?? false
+        guard ws == current.folder else { return }
+        projectTrusted = on
+        if !on { current.lastVerification = nil }
     }
 
     /// "ล็อกเทสต์": the sandbox denies the agent writes to this project's test

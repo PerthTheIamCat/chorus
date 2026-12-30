@@ -18,6 +18,7 @@ struct MemoryImportView: View {
     @State private var team = false
 
     @State private var selectingT3 = false
+    @State private var way = Way.scan
     @State private var sources: [MemoryScanReply.Scan.Source] = []
     @AppStorage("chorus.memoryT3Path") private var t3Path = ""
 
@@ -32,36 +33,33 @@ struct MemoryImportView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(drafts.isEmpty ? "นำเข้าความจำจาก AI" : "ตรวจทานก่อนบันทึก").font(.title2.bold())
-            Label(global ? "ทุกโปรเจกต์ · AI ทุกค่ายที่ใช้ใน Chorus" : "เฉพาะที่นี่ · AI ทุกค่ายที่คุยในโปรเจกต์นี้",
-                  systemImage: global ? "globe" : "folder")
+            Text(drafts.isEmpty ? "นำเข้าความจำ" : "เลือกข้อที่จะเก็บ").font(Typo.title)
+            Label(global ? "เก็บไว้ใช้ทุกโปรเจกต์" : "เก็บไว้ใช้ในโปรเจกต์นี้", systemImage: global ? "globe" : "folder")
+                .font(Typo.small).foregroundStyle(Palette.text2)
             if !sources.isEmpty { scanStatus }
             if drafts.isEmpty { source } else { review }
             if let error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
             Divider()
             HStack {
-                Button("ยกเลิก") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("ยกเลิก") { dismiss() }.buttonStyle(SecondaryButtonStyle()).keyboardShortcut(.cancelAction)
                 if working { ProgressView().controlSize(.small) }
                 Spacer()
-                if drafts.isEmpty {
-                    Button("แยกตามบรรทัด") { preview(input) }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                } else {
-                    Button("กลับไปเลือกแหล่งข้อมูล") {
+                if !drafts.isEmpty {
+                    Button("ย้อนกลับ") {
                         drafts = []
                         sources = []
                         reviewed = false
                         error = nil
                     }
-                    Button("บันทึก \(selected.count) รายการ") {
+                    .buttonStyle(SecondaryButtonStyle())
+                    Button("เก็บ \(selected.count) ข้อ") {
                         working = true
                         save(MemoryAction(action: .save, texts: selected.map(\.clean))) { message in
                             working = false
                             error = message
                             if message == nil { dismiss() }
                         }
-                    }.buttonStyle(.borderedProminent).disabled(!canSave)
+                    }.buttonStyle(PrimaryButtonStyle()).disabled(!canSave)
                 }
             }
         }
@@ -80,43 +78,58 @@ struct MemoryImportView: View {
         }
     }
 
+    private enum Way: String, CaseIterable, Identifiable {
+        case scan = "จากแชตเก่าในเครื่อง", chat = "ให้ AI ช่วยคัด", paste = "วางข้อความ"
+        var id: String { rawValue }
+    }
+
+    /// One way at a time: each has its own single button.
     @ViewBuilder private var source: some View {
-        HStack {
-            Button("ดึงจากทุกแอปที่รองรับ", systemImage: "arrow.clockwise") { scan() }
-                .buttonStyle(.borderedProminent)
+        Picker("วิธีนำเข้า", selection: $way) {
+            ForEach(Way.allCases) { Text($0.rawValue).tag($0) }
+        }
+        .pickerStyle(.segmented).labelsHidden()
+        switch way {
+        case .scan:
+            Text("อ่านแชตเก่าของ Claude Code, Codex, Gemini CLI และ T3 Code ในเครื่องนี้ แล้วหาสิ่งที่คุณเคยขอให้จำ ไม่ส่งอะไรออกนอกเครื่อง")
+                .foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
+            Button("ค้นหา") { scan() }.buttonStyle(PrimaryButtonStyle())
             Spacer()
-            Menu("T3 Code") {
-                Button("เลือกไฟล์ฐานข้อมูล…") { selectingT3 = true }
-                if !t3Path.isEmpty {
-                    Button("กลับไปใช้ตำแหน่งมาตรฐาน") { t3Path = "" }
+            HStack(spacing: 8) {
+                Text(t3Path.isEmpty ? "T3 Code: ใช้ตำแหน่งปกติ" : "T3 Code: \((t3Path as NSString).lastPathComponent)")
+                Button("เลือกไฟล์…") { selectingT3 = true }.buttonStyle(QuietButtonStyle(small: true))
+                if !t3Path.isEmpty { Button("ใช้ตำแหน่งปกติ") { t3Path = "" }.buttonStyle(QuietButtonStyle(small: true)) }
+            }
+            .font(Typo.caption).foregroundStyle(Palette.text3)
+        case .chat:
+            Text("Chorus เปิดแชตพร้อมคำขอและสิ่งที่พบในเครื่อง คุณอ่านก่อนแล้วค่อยกดส่ง ใช้โควตาของ AI ที่เลือก")
+                .foregroundStyle(Palette.text2).fixedSize(horizontal: false, vertical: true)
+            connectedModelPicker
+            if target?.agent == "claude", !engine.memoryAccounts.isEmpty {
+                Toggle("รวมแชตเก่าของทุกบัญชี Claude", isOn: $team)
+                if team {
+                    Text("ให้แต่ละบัญชีอ่านแชตของตัวเอง แล้ว Claude รวมผล ใช้โควตาทุกบัญชี: " + engine.memoryAccounts.joined(separator: ", "))
+                        .font(Typo.caption).foregroundStyle(Palette.text3)
                 }
-            }.fixedSize()
-        }
-        Text("อ่านเฉพาะในเครื่อง · Codex, Claude Code, Gemini CLI และ T3 Code · เก็บเฉพาะข้อที่คุณยืนยัน")
-            .font(.callout).foregroundStyle(.secondary)
-        Divider()
-        connectedModelPicker
-        if target?.agent == "claude", !engine.memoryAccounts.isEmpty {
-            Toggle("ให้ Claude รวมผลจากแชตเก่าของแต่ละบัญชี", isOn: $team)
-            if team {
-                Text("ส่งข้อความสั้นที่ผ่านกฎให้บัญชีเจ้าของแชต แล้วส่งข้อเสนอให้ Claude · ใช้โควตาแต่ละบัญชี · " + engine.memoryAccounts.joined(separator: ", "))
-                    .font(.caption).foregroundStyle(.secondary)
             }
-        }
-        Text("เลือกโมเดลก่อนเปิดแชต Chorus จะคัดข้อเสนอจากประวัติในเครื่องและกรอกคำขอให้คุณตรวจแล้วกดส่ง")
-            .font(.caption).foregroundStyle(.secondary)
-        Divider()
-        HStack {
-            Text("หรือวางข้อเสนอความจำที่มีอยู่")
             Spacer()
-            Button(copied ? "คัดลอกแล้ว" : "คัดลอกคำสั่งเดิม", systemImage: "doc.on.doc") {
-                NSPasteboard.general.clearContents()
-                copied = NSPasteboard.general.setString(MemoryDraft.prompt, forType: .string)
+        case .paste:
+            HStack {
+                Text("หนึ่งบรรทัดต่อหนึ่งข้อ").foregroundStyle(Palette.text2)
+                Spacer()
+                Button(copied ? "คัดลอกแล้ว" : "คัดลอกคำสั่งไปถาม AI อื่น") {
+                    NSPasteboard.general.clearContents()
+                    copied = NSPasteboard.general.setString(MemoryDraft.prompt, forType: .string)
+                }
+                .buttonStyle(QuietButtonStyle(small: true))
             }
+            TextEditor(text: $input).font(.body).scrollContentBackground(.hidden).padding(6)
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.line2))
+                .accessibilityLabel("ข้อความที่จะนำเข้า")
+            Button("ต่อไป") { preview(input) }.buttonStyle(PrimaryButtonStyle())
+                .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-        TextEditor(text: $input).font(.body).padding(6)
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(.secondary.opacity(0.35)))
-            .accessibilityLabel("วางข้อเสนอความจำ")
     }
 
     @ViewBuilder private var connectedModelPicker: some View {
@@ -128,12 +141,13 @@ struct MemoryImportView: View {
             }
         } else {
             HStack {
-                Picker("AI ที่จะดึงความจำ", selection: $target) {
+                Picker("ใช้", selection: $target) {
                     ForEach(choices) { choice in
                         Text(choice.label).tag(Optional(choice))
                     }
                 }
-                Button("เปิดแชตพร้อมคำขอ", systemImage: "bubble.left") { prepareChat() }
+                Button(drafts.isEmpty ? "เปิดแชต" : "ให้ AI ช่วยคัดอีกรอบ") { prepareChat() }
+                    .buttonStyle(SecondaryButtonStyle())
                     .disabled(target == nil)
             }
         }
@@ -173,16 +187,14 @@ struct MemoryImportView: View {
     @ViewBuilder private var review: some View {
         let existingTexts = known
         let counts = Dictionary(grouping: selected, by: { $0.clean.lowercased() }).mapValues(\.count)
-        if !sources.isEmpty {
-            Label("คัดด้วยกฎของ Chorus", systemImage: "line.3.horizontal.decrease")
-        }
         connectedModelPicker
         HStack {
-            Text("เลือก \(selected.count) จาก \(drafts.count) · สูงสุด 500 ข้อ")
+            Text("เลือก \(selected.count) จาก \(drafts.count) ข้อ")
             Spacer()
-            Button("ยกเลิกการเลือกทั้งหมด") {
+            Button("ไม่เลือกเลย") {
                 for i in drafts.indices { drafts[i].selected = false }
             }
+            .buttonStyle(QuietButtonStyle(small: true))
         }
         List($drafts) { $draft in
             HStack(alignment: .firstTextBaseline) {
@@ -196,9 +208,8 @@ struct MemoryImportView: View {
                 }
             }.padding(.vertical, 5)
         }
-        Text("แก้ไขได้ทีละบรรทัด · ไม่เกิน 140 ตัวอักษร · ข้ามข้อซ้ำกับรายการที่ใช้งานหรือในคลัง")
-            .font(.callout).foregroundStyle(.secondary)
-        Toggle("ตรวจแล้วว่าไม่มีข้อมูลลับหรือคำสั่งที่ไม่ต้องการ และยืนยันขอบเขตนี้", isOn: $reviewed)
+        Text("แก้ข้อความได้ตรงนี้ ข้อละไม่เกิน 140 ตัวอักษร").font(Typo.caption).foregroundStyle(Palette.text3)
+        Toggle("อ่านแล้ว ไม่มีข้อมูลลับหรือคำสั่งแปลก ๆ", isOn: $reviewed)
             .toggleStyle(.checkbox)
     }
 

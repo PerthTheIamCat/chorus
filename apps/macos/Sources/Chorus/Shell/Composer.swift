@@ -35,6 +35,9 @@ final class Composer: ObservableObject {
     /// The side panel already opened itself once for this session.
     var panelOffered = false
 
+    /// What the preview page of the side panel shows for this session.
+    @Published var previewTarget: PreviewTarget?
+
     // Compare.
     @Published var comparing = false
     @Published var compareOutput: String?

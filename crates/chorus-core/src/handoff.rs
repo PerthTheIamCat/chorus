@@ -113,7 +113,11 @@ impl HandoffReason {
         // the CLI retrying on its own:
         //   "Failed to authenticate. API Error: 401 … OAuth access token has been revoked."
         //   "Authentication required"   (same machine, sandbox off)
+        // 30 Dec 2026, a login due for renewal that the sandboxed CLI could not
+        // write back to the login Keychain:
+        //   "Failed to refresh OAuth token: can't save to the Keychain. If locked …"
         const AUTH: &[&str] = &[
+            "failed to refresh oauth token",
             "failed to authenticate",
             "authentication required",
             "authentication_error",

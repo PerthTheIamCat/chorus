@@ -1520,6 +1520,28 @@ fn a_bridge_crash_relays_to_the_next_agent() {
 }
 
 
+/// The first agent worked for a while before it was cut off: the thread and
+/// the next agent get to see that, not only that it failed.
+#[test]
+fn a_relay_keeps_what_the_first_agent_already_did() {
+    let tmp = std::env::temp_dir().join(format!("chorus-relay-half-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut s = Session::create(&tmp.join("store.db"), &tmp, "relay half").unwrap();
+    let mut half = failing_bridge("Error: 429 rate limit exceeded");
+    half.extend(["--rogue".into(), "half.txt".into()]);
+    let chain = vec![
+        AgentSpec { name: "claude-opus".into(), provider: "anthropic".into(), bridge: half },
+        AgentSpec { name: "codex".into(), provider: "openai".into(), bridge: mock_bridge() },
+    ];
+    assert_eq!(s.run_relay(&chain, "do the work", Policy::AllowAll).expect("relays").answered_by, "codex");
+    let t = s.transcript().unwrap();
+    let at = |what: &str| t.iter().position(|(_, b)| b.contains(what)).unwrap_or_else(|| panic!("{what} is not in the ledger"));
+    let handoff = t.iter().position(|(e, _)| e.kind == chorus_core::EventKind::Handoff).unwrap();
+    assert!(at("write half.txt") < handoff);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 fn looping_bridge(times: u32) -> Vec<String> {
     vec![
         probe_bin().to_string_lossy().into_owned(),

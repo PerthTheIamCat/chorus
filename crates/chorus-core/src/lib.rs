@@ -5,6 +5,9 @@
 //! Cold storage optimises for bytes and query speed; the hot context is
 //! assembled fresh on every call and never written back.
 
+// `json!` of a tool with many parameters (`browser::tool_schema`).
+#![recursion_limit = "256"]
+
 pub mod actor;
 pub mod agent_control;
 pub mod ask_policy;
@@ -12,6 +15,7 @@ pub mod project_data;
 pub mod ask_user;
 pub mod attachments;
 pub mod blob;
+pub mod browser;
 pub mod checkpoint;
 pub mod checkpoint_dag;
 pub mod compaction;
@@ -58,6 +62,7 @@ pub mod orchestra_plan;
 pub mod outcomes;
 pub mod permissions;
 pub mod project_notes;
+pub mod plain_error;
 pub mod projector;
 pub mod render;
 pub mod repo_map;

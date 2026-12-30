@@ -5,7 +5,7 @@ import SwiftUI
 // the person's turns as quiet bubbles, each agent's turn led by its own mark,
 // tool runs folded into one card, handoffs as a bar across the page with the
 // new agent's echo-back, and permission/question cards inline where the agent
-// asked. Built for long sessions: lazy rows, folding memoised per ledger
+// asked. Built for long sessions: only the latest rows, folding memoised per ledger
 // length, Markdown parsed once per text, the streaming turn in its own view.
 
 struct ConversationView: View {
@@ -43,22 +43,47 @@ enum Gutter {
     static var text: CGFloat { avatar + gap }
 }
 
-private enum Item: Identifiable {
+/// Who is about to speak: once per turn, not once per message.
+struct TurnHead { let seq: Int64; let actor: String; var model: String? }
+
+enum ThreadItem: Identifiable {
+    case head(TurnHead)
     case message(LedgerEvent)
     case handoff(LedgerEvent)
     case tools(ToolRun)
+    case asked(Int64, [AskedRecord])
     case note(LedgerEvent)
 
     var id: String {
         switch self {
+        case .head(let h): "h\(h.seq)"
         case .message(let e), .handoff(let e), .note(let e): "e\(e.seq)"
         case .tools(let t): "t\(t.firstSeq)"
+        case .asked(let seq, _): "a\(seq)"
         }
     }
 }
 
 private extension SessionRuntime {
     var objectID: ObjectIdentifier { ObjectIdentifier(self) }
+}
+
+/// Scrolling to the end can itself change the page's height (a scroll bar
+/// appears and the text wraps anew), which asks to scroll again. When the two
+/// heights alternate that never ends, inside one frame: the window froze. A
+/// reply that grows never comes back to a height it just had, so that is the
+/// sign to stop.
+final class TailGuard {
+    private var recent: [CGFloat] = []
+
+    func mayScroll(height: CGFloat) -> Bool {
+        guard !recent.contains(where: { abs($0 - height) < 0.5 }) else { return false }
+        recent.append(height)
+        if recent.count > 6 { recent.removeFirst() }
+        return true
+    }
+
+    func reset() { recent = [] }
 }
 
 /// One session's thread. It takes what it draws as values and observes nothing,
@@ -104,15 +129,35 @@ struct ThreadView: View, Equatable {
     /// The rows above the first screenful wait for the second frame: with all
     /// of them the first took twice as long, which is felt on every switch.
     @State private var settled = false
+    /// How many rows from the end are drawn; the rest are a press away.
+    @State private var latest = Self.page
+    private static let page = 60
     @State private var memo = Memo()
+    @State private var tail = TailGuard()
 
     var body: some View {
-        let items = memo.items(events, session: sessionID)
+        let items = memo.items(events, session: sessionID, busy: busy)
         ScrollViewReader { proxy in
             GeometryReader { viewport in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 22) {
-                        ForEach(settled ? items[...] : Self.lastScreen(of: items, height: viewport.size.height)) { row($0) }
+                    // Not a LazyVStack: it guesses the height of rows it has not
+                    // drawn and corrects the scroll position as it learns them.
+                    // With the page following a reply those corrections chased
+                    // each other inside one frame and the window froze.
+                    VStack(alignment: .leading, spacing: 16) {
+                        let rows = settled ? items.suffix(latest) : Self.lastScreen(of: items, height: viewport.size.height)
+                        if settled, rows.count < items.count {
+                            Button("ดูข้อความก่อนหน้า") {
+                                let top = rows.first?.id
+                                following = false
+                                latest += Self.page
+                                // Stay at the row that was the first one.
+                                DispatchQueue.main.async { if let top { proxy.scrollTo(top, anchor: .top) } }
+                            }
+                            .buttonStyle(ChipStyle())
+                            .frame(maxWidth: .infinity)
+                        }
+                        ForEach(rows) { row($0) }
                         LiveTurnView(stream: rt.liveStream, shown: shown, agent: liveAgent, busy: busy, queued: queued)
                         // Asks the session on screen.
                         if shown { PromptStack() }
@@ -128,7 +173,9 @@ struct ThreadView: View, Equatable {
                                 guard shown else { return }
                                 follow(from: old, to: new)
                                 // A reply growing.
-                                if settled, following, new.below >= 1 { proxy.scrollTo("end", anchor: .bottom) }
+                                if settled, following, new.below >= 1, tail.mayScroll(height: content.size.height) {
+                                    proxy.scrollTo("end", anchor: .bottom)
+                                }
                             }
                         }
                     }
@@ -138,8 +185,8 @@ struct ThreadView: View, Equatable {
                 // The composer took room (a queued message, a second line).
                 .onChange(of: viewport.size.height) { _, _ in if shown, settled, following { toEnd(proxy) } }
             }
-            // Row heights are estimates until laid out: the first jump lays out
-            // the last rows, the second lands on their real end.
+            // The first jump follows the rows above coming in, the second lands
+            // once their text has its real height.
             .task {
                 // Past the frame that shows the last rows.
                 try? await Task.sleep(for: .milliseconds(20))
@@ -161,6 +208,8 @@ struct ThreadView: View, Equatable {
             .onChange(of: shown) { _, on in
                 if !on { resume = following } else if resume { toEnd(proxy) }
             }
+            // A turn the person started without a message: handing work over.
+            .onChange(of: busy) { _, on in if on, shown { toEnd(proxy) } }
             // An agent is blocked on the card: bring it into view, wherever the
             // person had scrolled to.
             .onChange(of: waiting) { old, new in
@@ -185,13 +234,13 @@ struct ThreadView: View, Equatable {
     }
 
     /// Enough rows from the end to fill the window, judged by their text.
-    private static func lastScreen(of items: [Item], height: CGFloat) -> ArraySlice<Item> {
+    private static func lastScreen(of items: [ThreadItem], height: CGFloat) -> ArraySlice<ThreadItem> {
         var left = height
         let first = items.lastIndex { item in
             switch item {
-            // 22 pt lines of ~70 characters; the name, the spacing and the gaps.
-            case .message(let e): left -= 80 + 22 * CGFloat(e.body.utf8.count) / 100
-            case .handoff, .tools, .note: left -= 60
+            // 22 pt lines of ~70 characters, the spacing and the gaps.
+            case .message(let e): left -= 50 + 22 * CGFloat(e.body.utf8.count) / 100
+            case .head, .handoff, .tools, .asked, .note: left -= 48
             }
             return left <= 0
         }
@@ -212,23 +261,28 @@ struct ThreadView: View, Equatable {
 
     private func toEnd(_ proxy: ScrollViewProxy) {
         following = true
+        tail.reset()
         proxy.scrollTo("end", anchor: .bottom)
         // Again once the new rows have their real height.
         DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) }
     }
 
     @ViewBuilder
-    private func row(_ item: Item) -> some View {
+    private func row(_ item: ThreadItem) -> some View {
         switch item {
+        case .head(let h):
+            let provider = ProviderTint.provider(of: h.actor)
+            let agent = agents.first { $0.id == provider }
+            TurnHeader(provider: provider, label: agent?.label ?? provider.capitalized, model: agent?.modelName(h.model))
         case .message(let e):
-            if e.actor == "user" { UserBubble(event: e) } else {
+            if e.actor == "user" { UserBubble(event: e).padding(.top, 6) } else {
                 let provider = ProviderTint.provider(of: e.actor)
-                AgentTurn(event: e, provider: provider,
-                          label: agents.first { $0.id == provider }?.label ?? provider.capitalized,
+                AgentMessage(event: e, label: agents.first { $0.id == provider }?.label ?? provider.capitalized,
                           review: memo.review(e, in: events), canReview: !busy && !switching)
             }
         case .handoff(let e): HandoffBar(json: e.body)
         case .tools(let run): ToolRunCard(run: run)
+        case .asked(_, let records): AskedCard(records: records)
         case .note(let e):
             Text(e.body).font(Typo.caption).foregroundStyle(Palette.text3).textSelection(.enabled)
                 .padding(.leading, Gutter.text)
@@ -238,12 +292,12 @@ struct ThreadView: View, Equatable {
     // The engine publishes many times a turn (status, metrics, quota) while the
     // ledger only grows; fold again only when it did.
     private final class Memo {
-        private var last: (key: String, items: [Item])?
+        private var last: (key: String, items: [ThreadItem])?
 
-        func items(_ events: [LedgerEvent], session: Int64) -> [Item] {
-            let key = "\(session):\(events.count):\(events.last?.seq ?? -1)"
+        func items(_ events: [LedgerEvent], session: Int64, busy: Bool) -> [ThreadItem] {
+            let key = "\(session):\(busy):\(events.count):\(events.last?.seq ?? -1)"
             if let last, last.key == key { return last.items }
-            let items = ThreadView.fold(events)
+            let items = ThreadView.fold(events, busy: busy)
             last = (key, items)
             return items
         }
@@ -264,17 +318,83 @@ struct ThreadView: View, Equatable {
         }
     }
 
-    fileprivate static func fold(_ events: [LedgerEvent]) -> [Item] {
-        var out: [Item] = []
+    /// The message that approves a plan, as Rust writes it.
+    private static let approval = Engine.planApprovedPrompt
+
+    static func fold(_ events: [LedgerEvent], busy: Bool) -> [ThreadItem] {
+        var out: [ThreadItem] = []
         var run: ToolRun?
+        var head: Int?
+        // Answers are written the moment they are given, ahead of the rows of
+        // the turn they belong to: they wait here for the call they are about.
+        var asked: [(seq: Int64, record: AskedRecord)] = []
+        var hidden: [String] = []
+        var turn = 0
+        /// The turn's header, before the first thing the agent did in it.
+        func begin(_ e: LedgerEvent) {
+            if let i = head, case .head(var h) = out[i], h.actor == e.actor {
+                if h.model == nil, let m = e.model_id { h.model = m; out[i] = .head(h) }
+            } else {
+                flush()
+                head = out.count
+                out.append(.head(TurnHead(seq: e.seq, actor: e.actor, model: e.model_id)))
+            }
+        }
         func flush() { if let r = run, !r.steps.isEmpty { out.append(.tools(r)) }; run = nil }
+        func answer(_ i: Int) {
+            let a = asked.remove(at: i)
+            flush()
+            if case .asked(let seq, let before)? = out.last { out[out.count - 1] = .asked(seq, before + [a.record]) } else {
+                out.append(.asked(a.seq, [a.record]))
+            }
+        }
+        /// Answers no call claimed go under the turn's header.
+        func end() {
+            flush()
+            if let first = asked.first {
+                var at = min(turn, out.count)
+                if at < out.count, case .head = out[at] { at += 1 }
+                out.insert(.asked(first.seq, asked.map(\.record)), at: at)
+            }
+            asked = []
+            hidden = []
+            head = nil
+        }
         for e in events {
             switch e.kind {
-            case "tool_call", "tool_result", "diff":
+            case "tool_call":
+                begin(e)
+                let step = ToolStep(id: 0, call: e.body)
+                if let kind = AskedRecord.kind(ofTool: step.chorusTool), let i = asked.firstIndex(where: { $0.record.kind == kind }) {
+                    answer(i)
+                    hidden.append(step.title)
+                    continue
+                }
+                if let i = asked.firstIndex(where: { $0.record.isAbout(step) }) { answer(i) }
                 if run == nil { run = ToolRun(firstSeq: e.seq) }
                 run?.add(kind: e.kind, body: e.body)
-            case "msg": flush(); out.append(.message(e))
-            case "handoff": flush(); out.append(.handoff(e))
+            case "tool_result", "diff":
+                if e.kind == "tool_result", let i = hidden.firstIndex(where: { e.body.hasPrefix($0 + " → ") }) {
+                    hidden.remove(at: i)
+                    continue
+                }
+                begin(e)
+                if run == nil { run = ToolRun(firstSeq: e.seq) }
+                run?.add(kind: e.kind, body: e.body)
+            // Chorus speaking for itself: "คุณหยุดเทิร์นนี้", the loop guard.
+            case "msg" where e.actor == "chorus": flush(); head = nil; out.append(.note(e))
+            case "msg" where e.actor == "user":
+                end()
+                if e.body == approval {
+                    out.append(.asked(e.seq, [AskedRecord(kind: "plan", agent: "", title: "แผนของ agent", answer: "yes", sent: e.body)]))
+                } else {
+                    out.append(.message(e))
+                }
+                turn = out.count
+            case "msg": flush(); begin(e); out.append(.message(e))
+            case "handoff": end(); out.append(.handoff(e)); turn = out.count
+            case "decision" where e.body.hasPrefix(AskedRecord.marker):
+                if let r = AskedRecord(ledger: e.body) { asked.append((e.seq, r)) }
             // Chorus's own bookkeeping (`chorus:intent {…}`), not something said.
             case "decision" where e.body.hasPrefix("chorus:"): continue
             default:
@@ -282,7 +402,8 @@ struct ThreadView: View, Equatable {
                 if !e.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { out.append(.note(e)) }
             }
         }
-        flush()
+        // While the turn runs its answers are drawn with it (`LiveTurn`).
+        if busy { flush() } else { end() }
         return out
     }
 }
@@ -300,10 +421,11 @@ private struct EmptySession: View {
                 Text("AI จะเสนอความจำกลับมาให้ตรวจ ยังไม่บันทึกจนกว่าคุณจะยืนยัน")
                     .font(Typo.small).foregroundStyle(Palette.text3)
             } else {
-                Text("\(engine.agents.filter(\.ready).count) agent พร้อม · ความจำ \(engine.facts.count) ข้อจะติดไปทุกเทิร์น")
+                Text("\(engine.agents.filter(\.ready).count) agent พร้อมใช้"
+                     + (engine.facts.isEmpty ? "" : " · จำเรื่องของโปรเจกต์นี้ไว้ \(engine.facts.count) ข้อ"))
                     .font(Typo.small).foregroundStyle(Palette.text3)
                 HStack(spacing: 6) {
-                    ForEach(["อธิบาย repo นี้", "แก้เทสต์ที่ล้ม", "ทำต่อจาก session ล่าสุด"], id: \.self) { s in
+                    ForEach(starters, id: \.self) { s in
                         Button(s) { shell.text = s }.buttonStyle(ChipStyle())
                     }
                 }
@@ -311,9 +433,37 @@ private struct EmptySession: View {
         }
         .padding(24)
     }
+
+    /// Only what can be done here: a new project has no earlier session.
+    private var starters: [String] {
+        ["อธิบายโปรเจกต์นี้", "หาบั๊กที่ควรแก้ก่อน"]
+            + (shell.sessions(in: shell.workspace).contains { $0.events > 0 } ? ["ทำต่อจาก session ล่าสุด"] : [])
+    }
 }
 
 // MARK: messages
+
+/// Who is speaking, above everything they say and do until the next person.
+struct TurnHeader: View {
+    let provider: String
+    let label: String
+    var model: String?
+    var working: String?
+
+    var body: some View {
+        HStack(spacing: Gutter.gap) {
+            ProviderAvatar(provider: provider, size: Gutter.avatar)
+            HStack(spacing: 8) {
+                Text(label).font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.text)
+                if let model { Text(model).font(Typo.caption).foregroundStyle(Palette.text3) }
+                if let working { Tag(text: working, tone: .accent).fixedSize() }
+            }
+        }
+        .padding(.top, 6).padding(.bottom, -8)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
 
 private struct UserBubble: View {
     let event: LedgerEvent
@@ -341,9 +491,8 @@ private struct UserBubble: View {
     }
 }
 
-private struct AgentTurn: View {
+private struct AgentMessage: View {
     let event: LedgerEvent
-    let provider: String
     let label: String
     let review: MemoryChatReview?
     let canReview: Bool
@@ -351,38 +500,23 @@ private struct AgentTurn: View {
     @State private var hover = false
 
     var body: some View {
-        HStack(alignment: .top, spacing: Gutter.gap) {
-            ProviderAvatar(provider: provider, size: Gutter.avatar)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Text(label).font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.text)
-                    Text(meta).font(Typo.caption).foregroundStyle(Palette.text3)
-                    Spacer(minLength: 0)
-                    // Always laid out: appearing on hover, it re-wrapped the text.
-                    CopyButton(text: event.body).opacity(hover ? 1 : 0)
-                }
-                .frame(minHeight: Gutter.avatar)
-                MarkdownBody(text: event.body)
-                if let review {
-                    Button("ตรวจทานข้อเสนอความจำ", systemImage: "brain") { memoryReview = review }
-                        .buttonStyle(.bordered)
-                        .disabled(!canReview)
-                }
+        VStack(alignment: .leading, spacing: 8) {
+            MarkdownBody(text: event.body)
+            if let review {
+                Button("ตรวจทานข้อเสนอความจำ", systemImage: "brain") { memoryReview = review }
+                    .buttonStyle(SecondaryButtonStyle())
+                    .disabled(!canReview)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, Gutter.text)
+        // In the gutter, so nothing moves when it appears.
+        .overlay(alignment: .topLeading) { CopyButton(text: event.body).opacity(hover ? 1 : 0).offset(y: -4) }
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .sheet(item: $memoryReview) { reply in
             MemoryChatReviewView(review: reply, provider: label)
         }
-    }
-
-    private var meta: String {
-        var parts: [String] = []
-        if let m = event.model_id { parts.append(ModelID(m).base) }
-        if let c = event.cost_usd { parts.append(String(format: "$%.4f", c)) }
-        return parts.joined(separator: " · ")
     }
 }
 
@@ -417,7 +551,7 @@ private struct HandoffBar: View {
                     ProviderIcon(provider: h.from, size: 13)
                     Image(systemName: "arrow.right").font(.system(size: 10)).foregroundStyle(Palette.text3)
                     ProviderIcon(provider: h.to, size: 13)
-                    Text(h.auto ? "ส่งไม้อัตโนมัติ" : "ส่งไม้").font(Typo.caption).foregroundStyle(Palette.text)
+                    Text(h.auto ? "ส่งงานต่ออัตโนมัติ" : "ส่งงานต่อ").font(Typo.caption).foregroundStyle(Palette.text)
                     if let r = h.reason { Text("· \(r)").font(Typo.caption).foregroundStyle(Palette.text3) }
                 }
                 .padding(.horizontal, 12).frame(height: 28)
@@ -455,11 +589,13 @@ private struct HandoffBar: View {
             let label: String? = switch reason {
             case "rate_limit": "ติดลิมิตชั่วคราว"
             case "quota", "quota_exhausted": "โควตาหมด"
-            case "context_exhausted": "context เต็ม"
+            case "context_exhausted": "บทสนทนายาวเกินที่รับได้"
+            case "failover": "ตัวเดิมทำต่อไม่ได้"
             case "user", "manual", nil: nil
             case .some(let s): s
             }
-            let goal = (o["goal"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            // The second line is how the session began, for the agent.
+            let goal = (o["goal"] as? String)?.split(separator: "\n").first.map(String.init)
             return Parsed(from: (h["from"] as? String).map(ProviderTint.provider(of:)) ?? "?",
                           to: (h["to"] as? String).map(ProviderTint.provider(of:)) ?? "?",
                           reason: label, auto: reason != nil && reason != "user" && reason != "manual",
@@ -499,26 +635,25 @@ private struct LiveTurnView: View {
     private var content: some View {
         if busy || !turn.isEmpty {
             let provider = agent.map(ProviderTint.provider(of:)) ?? ""
-            HStack(alignment: .top, spacing: Gutter.gap) {
-                ProviderAvatar(provider: provider, size: Gutter.avatar)
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Text(provider.isEmpty ? "agent" : provider.capitalized)
-                            .font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.text)
-                        if busy { Tag(text: queued ? "รอคิว" : "กำลังทำ", tone: .accent).fixedSize() }
+            let parts = turn.parts
+            // Laid out as the finished turn will be, so nothing jumps at the end.
+            VStack(alignment: .leading, spacing: 16) {
+                TurnHeader(provider: provider, label: provider.isEmpty ? "agent" : provider.capitalized,
+                           working: busy ? (queued ? "รอคิว" : "กำลังทำ") : nil)
+                if !turn.thoughts.isEmpty {
+                    ThinkingBox(text: turn.thoughts, streaming: turn.message.isEmpty)
+                        .padding(.leading, Gutter.text)
+                }
+                ForEach(Array(parts.enumerated()), id: \.offset) { i, part in
+                    let last = i == parts.count - 1
+                    switch part {
+                    case .tools(let steps): ToolRunCard(run: ToolRun(live: steps), working: last && busy)
+                    case .asked(let records):
+                        AskedCard(records: records).transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+                    case .text(let t):
+                        Group { if last { LiveMarkdown(text: t) } else { MarkdownBody(text: t) } }
+                            .padding(.leading, Gutter.text)
                     }
-                    .frame(minHeight: Gutter.avatar)
-                    if !turn.tools.isEmpty {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(turn.tools.suffix(4)) { ToolStepRow(step: $0.step) }
-                        }
-                        .padding(.vertical, 3)
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.line))
-                    }
-                    if !turn.thoughts.isEmpty {
-                        ThinkingBox(text: turn.thoughts, streaming: turn.message.isEmpty)
-                    }
-                    if !turn.message.isEmpty { LiveMarkdown(text: turn.message) }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

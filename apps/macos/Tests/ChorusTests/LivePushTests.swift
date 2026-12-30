@@ -46,6 +46,23 @@ final class LivePushTests: XCTestCase {
         XCTAssertEqual(f.turn.tools.map(\.state), ["completed"])
     }
 
+    /// A relay moved on: the next agent starts with an empty row of its own.
+    func testTheNextAgentDoesNotInheritRunningTools() {
+        let f = LiveFold.apply([push(1, 1, "tool", "cat a\texecute"), push(1, 1, "message", "half"),
+                                push(1, 1, "agent", "codex"), push(1, 1, "tool", "ls\texecute")],
+                               lastSeq: 1, turn: .init(), contextUsed: nil, contextWindow: nil)
+        XCTAssertEqual(f.agent, "codex")
+        XCTAssertEqual(f.turn.message, "")
+        XCTAssertEqual(f.turn.tools.map(\.title), ["ls"])
+    }
+
+    func testOurOwnToolsSayWhatTheyAreDoing() {
+        XCTAssertEqual(ChorusTool.doing("browser", "chorus: browser (open http://localhost:3000/a)"), "เปิด localhost:3000/a")
+        XCTAssertEqual(ChorusTool.doing("browser", "mcp__chorus__browser (type)"), "พิมพ์")
+        XCTAssertNil(ChorusTool.doing("browser", "mcp__chorus__browser"))
+        XCTAssertNil(ChorusTool.doing("memory_propose", "memory_propose (open x)"))
+    }
+
     /// The agent's own plan arrives whole and already in checklist shape.
     func testPlanPushReplacesTheChecklist() {
         let plan = #"[{"text":"Read","done":true,"in_progress":false},{"text":"Fix","done":false,"in_progress":true}]"#

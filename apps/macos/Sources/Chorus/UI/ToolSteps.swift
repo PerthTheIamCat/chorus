@@ -10,13 +10,18 @@ struct ToolStep: Identifiable, Equatable {
     enum State { case open, running, ok, failed }
     struct Change: Equatable { let path: String; let added: Int; let removed: Int }
 
-    let id: Int
+    var id: Int
     var kind: Kind
     var title: String
     var state: State = .open
     var exit: Int?
     var output = ""
     var changes: [Change] = []
+    /// Who the tool belongs to when it is not the agent's own: Chorus, or an
+    /// MCP server the project added.
+    enum Owner: Equatable { case chorus(String), server(String) }
+    var owner: Owner?
+    var chorusTool: String? { if case .chorus(let t)? = owner { t } else { nil } }
     /// The provider's own id of a sub-agent, to match its result.
     var child: String?
 
@@ -36,7 +41,8 @@ struct ToolStep: Identifiable, Equatable {
     }
 
     var verb: String {
-        switch kind {
+        if let t = chorusTool { return ChorusTool.of(t).label }
+        return switch kind {
         case .read: "อ่าน"
         case .edit: "แก้"
         case .run: "รัน"
@@ -48,7 +54,8 @@ struct ToolStep: Identifiable, Equatable {
     }
 
     var symbol: String {
-        switch kind {
+        if let t = chorusTool { return ChorusTool.of(t).symbol }
+        return switch kind {
         case .read: "doc.text"
         case .edit: "pencil"
         case .run: "terminal"
@@ -60,7 +67,43 @@ struct ToolStep: Identifiable, Equatable {
     }
 
     /// The one thing worth reading: the file, else the call itself.
-    var label: String { file ?? title }
+    var label: String {
+        switch owner {
+        // The verb says what it is; its own name is on hover.
+        case .chorus(let t): ChorusTool.doing(t, title) ?? ""
+        case .server(let s): String(title.drop { $0 != "_" }).isEmpty ? title : Self.toolName(title, of: s)
+        case nil: file ?? title
+        }
+    }
+
+    private static func toolName(_ title: String, of server: String) -> String {
+        for prefix in ["mcp__\(server)__", "Tool: \(server)/", "\(server): "] where title.hasPrefix(prefix) {
+            return String(title.dropFirst(prefix.count))
+        }
+        return title
+    }
+
+    /// `mcp__server__tool` (Claude), `Tool: server/tool` or `chorus: tool`
+    /// (Codex). A bare `x: y` is only ours: a command can start with a word
+    /// and a colon too.
+    static func owner(of title: String) -> Owner? {
+        func made(_ server: String, _ tool: String) -> Owner {
+            // "app (click)": what follows the name is its argument.
+            let name = tool.prefix { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
+            return server == "chorus" ? .chorus(String(name)) : .server(server)
+        }
+        if title.hasPrefix("mcp__") {
+            let rest = title.dropFirst(5)
+            guard let cut = rest.range(of: "__") else { return nil }
+            return made(String(rest[..<cut.lowerBound]), String(rest[cut.upperBound...]))
+        }
+        if title.hasPrefix("Tool: "), let slash = title.firstIndex(of: "/") {
+            return made(String(title.dropFirst(6).prefix { $0 != "/" }), String(title[title.index(after: slash)...]))
+        }
+        if title.hasPrefix("chorus: ") { return made("chorus", String(title.dropFirst(8))) }
+        let word = title.prefix { $0.isLetter || $0 == "_" }
+        return word.hasPrefix("chorus_") || word == "memory_propose" ? .chorus(String(word)) : nil
+    }
 
     private static let verbs: Set<String> = ["read", "edit", "write", "view", "อ่าน", "แก้"]
 
@@ -98,7 +141,8 @@ struct ToolStep: Identifiable, Equatable {
         default: kind = Self.guess(title)
         }
         // Codex reports an MCP call as `execute: server: tool`.
-        if title.hasPrefix("chorus: ") { kind = .other }
+        owner = Self.owner(of: title)
+        if owner != nil { kind = .other }
     }
 
     private static func guess(_ title: String) -> Kind {
@@ -137,12 +181,95 @@ struct ToolStep: Identifiable, Equatable {
     }
 }
 
+/// Chorus's own tools in the person's words. The name an agent calls stays on
+/// hover for whoever wants it.
+enum ChorusTool {
+    /// "browser (open http://…)": the action in the person's words.
+    static func doing(_ tool: String, _ title: String) -> String? {
+        guard ["browser", "app", "computer"].contains(tool), title.hasSuffix(")"), let from = title.range(of: " (") else { return nil }
+        let words = title[from.upperBound...].dropLast().split(separator: " ", maxSplits: 1).map(String.init)
+        guard let action = words.first, let said = actions[action] else { return nil }
+        let to = words.count > 1 ? " " + words[1].replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "") : ""
+        return said + to
+    }
+
+    private static let actions: [String: String] = [
+        // browser
+        "open": "เปิด", "look": "ดูหน้าจอ", "read": "อ่าน", "inspect": "ตรวจส่วนประกอบ", "screenshot": "ถ่ายภาพ", "pdf": "เก็บเป็น PDF",
+        "click": "กด", "type": "พิมพ์", "press": "กดปุ่ม", "select": "เลือก", "fill_secret": "กรอกรหัสที่เก็บไว้", "scroll": "เลื่อน",
+        "hover": "ชี้เมาส์", "drag": "ลาก", "upload": "แนบไฟล์", "wait": "รอ", "back": "ย้อนกลับ", "forward": "ไปข้างหน้า", "reload": "โหลดใหม่",
+        "console": "ดู console", "network": "ดู network", "run_script": "รันสคริปต์", "resize": "ปรับขนาดหน้า", "appearance": "สลับโหมดสี",
+        "tabs": "ดูแท็บ", "switch_tab": "สลับแท็บ", "close_tab": "ปิดแท็บ", "clear_data": "ล้างข้อมูลเว็บ",
+        // app and computer
+        "list_apps": "ดูรายชื่อแอป", "set_text": "กรอกข้อความ", "insert_text": "พิมพ์", "key": "กดปุ่ม", "menu": "ใช้เมนู",
+        "left_click": "คลิก", "double_click": "ดับเบิลคลิก", "right_click": "คลิกขวา", "left_click_drag": "ลาก", "mouse_move": "เลื่อนเมาส์",
+    ]
+
+    static func of(_ name: String) -> (label: String, symbol: String) {
+        switch name {
+        case "chorus_ask_user": ("ถามคุณ", "questionmark.bubble")
+        case "chorus_request_secret": ("ขอรหัสหรือ key", "key")
+        case "chorus_offer_variants": ("ให้คุณเลือกแบบ", "rectangle.on.rectangle.angled")
+        case "chorus_search_history": ("ค้นบทสนทนาเก่า", "clock.arrow.circlepath")
+        case "memory_propose": ("เสนอให้จำ", "brain")
+        case "app": ("ใช้แอปในเครื่อง", "macwindow")
+        case "computer": ("ใช้เมาส์และคีย์บอร์ด", "cursorarrow.click")
+        case "browser": ("ใช้เบราว์เซอร์", "safari")
+        case "attachment_list", "attachment_read": ("อ่านไฟล์แนบ", "paperclip")
+        case "chorus_plan_orchestra": ("วางแผนแจกงาน", "point.3.connected.trianglepath.dotted")
+        case "chorus_spawn_agent": ("เรียก agent ย่อย", "person.badge.plus")
+        case "chorus_send_message": ("คุยกับ agent ย่อย", "bubble.left.and.bubble.right")
+        case "chorus_wait_agent": ("รอ agent ย่อย", "hourglass")
+        case "chorus_collect_results": ("รวมผลงาน", "tray.and.arrow.down")
+        case "chorus_cancel_agent": ("หยุด agent ย่อย", "person.badge.minus")
+        case "chorus_ask_lead": ("ถามหัวหน้าทีม", "person.wave.2")
+        case "chorus_ask_provider": ("ขอความเห็น agent อื่น", "person.2.wave.2")
+        case "chorus_board_post", "chorus_board_read": ("กระดานของทีม", "pin")
+        case "chorus_update_checklist": ("อัปเดตแผน", "checklist")
+        case "chorus_jump_to_file", "chorus_show_file": ("เปิดไฟล์ให้ดู", "doc.viewfinder")
+        case "chorus_request_review": ("ขอให้ตรวจงาน", "checkmark.seal")
+        case "chorus_synthesize_role": ("สร้างบทบาท", "theatermasks")
+        case "chorus_notify_user": ("แจ้งเตือนคุณ", "bell")
+        default: (name.replacingOccurrences(of: "chorus_", with: "").replacingOccurrences(of: "_", with: " "), "music.note")
+        }
+    }
+}
+
+/// Whose tool this is, on its row.
+private struct OwnerBadge: View {
+    let owner: ToolStep.Owner
+    var body: some View {
+        switch owner {
+        case .chorus:
+            HStack(spacing: 3) {
+                Image(systemName: "music.note").font(.system(size: 8.5, weight: .bold))
+                Text("Chorus").font(.system(size: 10.5, weight: .semibold))
+            }
+            .foregroundStyle(Palette.accentText)
+            .padding(.horizontal, 6).frame(height: 18)
+            .background(Palette.accentWash, in: Capsule())
+            .help("เครื่องมือของแอป Chorus ไม่ใช่ของ agent")
+        case .server(let name):
+            Text(name).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Palette.text2)
+                .padding(.horizontal, 6).frame(height: 18)
+                .background(Palette.selected, in: Capsule())
+                .help("เครื่องมือจาก MCP \(name)")
+        }
+    }
+}
+
 /// Everything between two messages, one card.
 struct ToolRun {
     let firstSeq: Int64
     private(set) var steps: [ToolStep] = []
 
     init(firstSeq: Int64) { self.firstSeq = firstSeq }
+
+    /// The run being made now.
+    init(live steps: [ToolStep]) {
+        firstSeq = 0
+        self.steps = steps.enumerated().map { i, s in var s = s; s.id = i; return s }
+    }
 
     mutating func add(kind: String, body: String) {
         switch kind {
@@ -210,7 +337,9 @@ struct ToolRun {
         if n(.run) > 0 { parts.append("รัน \(n(.run)) คำสั่ง") }
         if n(.web) > 0 { parts.append("เว็บ \(n(.web))") }
         if n(.agent) > 0 { parts.append("งานย่อย \(n(.agent))") }
-        if n(.other) > 0 { parts.append("เครื่องมืออื่น \(n(.other))") }
+        let ours = steps.filter { $0.chorusTool != nil }.count
+        if ours > 0 { parts.append("เครื่องมือ Chorus \(ours)") }
+        if n(.other) > ours { parts.append("เครื่องมืออื่น \(n(.other) - ours)") }
         if failed > 0 { parts.append("ล้ม \(failed)") }
         return parts.joined(separator: " · ")
     }
@@ -228,11 +357,13 @@ struct ToolRun {
 
 struct ToolRunCard: View {
     let run: ToolRun
+    /// Folded, the newest steps show instead of the ones worth finding later.
+    var working = false
     @State private var open = false
 
     var body: some View {
         let long = run.steps.count > ToolRun.short
-        let shown = long && !open ? run.highlights : run.steps
+        let shown = !long || open ? run.steps : working ? Array(run.steps.suffix(ToolRun.short - 1)) : run.highlights
         VStack(alignment: .leading, spacing: 0) {
             if long {
                 Button { withAnimation(.snappy(duration: 0.18)) { open.toggle() } } label: {
@@ -274,8 +405,11 @@ struct ToolStepRow: View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: act) {
                 HStack(spacing: 8) {
-                    Image(systemName: step.symbol).font(.system(size: 11)).foregroundStyle(Palette.text3).frame(width: 14)
-                    Text(step.verb).font(Typo.caption).foregroundStyle(Palette.text3)
+                    Image(systemName: step.symbol).font(.system(size: 11))
+                        .foregroundStyle(step.chorusTool == nil ? Palette.text3 : Palette.accent).frame(width: 14)
+                    if let owner = step.owner { OwnerBadge(owner: owner).fixedSize() }
+                    Text(step.verb).font(Typo.caption).foregroundStyle(step.chorusTool == nil ? Palette.text3 : Palette.text2)
+                        .fixedSize()
                     Text(step.label).font(Typo.monoSmall).foregroundStyle(Palette.text2).lineLimit(1).truncationMode(.tail)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if step.added > 0 { Text("+\(step.added)").font(Typo.monoSmall).foregroundStyle(Palette.ok) }

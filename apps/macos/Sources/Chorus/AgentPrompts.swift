@@ -221,13 +221,18 @@ extension SessionRuntime {
     }
 
     func answerSecret(_ answer: SecretAnswer?) {
-        guard pendingSecret != nil else { return }
+        guard let ask = pendingSecret else { return }
+        live.note(AskedRecord(kind: "secret", agent: ask.agent, title: ask.name, reason: ask.reason,
+                              answer: answer.map { $0.remember == .once ? "once" : $0.remember == .project ? "project" : "all" } ?? ""))
         pendingSecret = nil
         secretGate.resolve(answer)
     }
 
     func answerVariants(_ choice: VariantChoice?) {
-        guard pendingVariants != nil else { return }
+        guard let offer = pendingVariants else { return }
+        live.note(AskedRecord(kind: "variants", agent: offer.agent, title: offer.title, options: offer.variants.map(\.label),
+                              chosen: choice?.chosen,
+                              answer: choice.map { c in c.chosen.map { offer.variants[$0].label } ?? "none" } ?? ""))
         pendingVariants = nil
         variantsGate.resolve(choice)
     }

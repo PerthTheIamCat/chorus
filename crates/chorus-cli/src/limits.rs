@@ -257,7 +257,7 @@ fn read_unclassified(path: &Path, n: usize) -> Vec<UnclassifiedFailure> {
 /// Does this failure text say the login itself was rejected?
 pub fn is_auth_failure(msg: &str) -> bool {
     let m = msg.to_lowercase();
-    ["failed to authenticate", "authentication_error", "token has been revoked", "authentication required", "not logged in", "please run /login"]
+    ["failed to refresh oauth token", "failed to authenticate", "authentication_error", "token has been revoked", "authentication required", "not logged in", "please run /login"]
         .iter()
         .any(|k| m.contains(k))
 }

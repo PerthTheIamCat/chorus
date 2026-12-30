@@ -112,7 +112,8 @@ private struct Envelope<T: Decodable>: Decodable {
 
 enum MonFormat {
     static func bytes(_ b: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(clamping: b), countStyle: .memory)
+        // The formatter spells zero out in English ("Zero KB").
+        b == 0 ? "0 KB" : ByteCountFormatter.string(fromByteCount: Int64(clamping: b), countStyle: .memory)
     }
 
     static func uptime(_ s: UInt64?) -> String {
@@ -126,10 +127,10 @@ enum MonFormat {
     static func role(_ r: String?) -> String {
         switch r {
         case "app": "แอป"
-        case "daemon": "daemon"
-        case "bridge": "agent bridge"
+        case "daemon": "บริการเบื้องหลัง"
+        case "bridge": "ตัวเชื่อม agent"
         case "child": "เปิดโดย Chorus"
-        case "model": "โมเดล local"
+        case "model": "โมเดลในเครื่อง"
         default: "—"
         }
     }

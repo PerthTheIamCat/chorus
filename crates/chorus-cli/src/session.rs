@@ -352,6 +352,8 @@ pub type AutoAsker = std::sync::Arc<dyn Fn(&str, &PermissionAsk) -> Permission +
 struct BridgeLaunch {
     cfg: CodexConfig,
     free_hand: bool,
+    /// See [`crate::taint_gate::Gate::walled`].
+    walled: bool,
     mode: String,
     named: Vec<String>,
     requested: secrets::Requested,
@@ -1023,6 +1025,9 @@ pub struct Session {
     /// The agent of the turn in flight, until the ledger has the turn.
     /// Anything that fails in between drops it.
     held_agent: std::sync::Mutex<Option<crate::live::Live>>,
+    /// What an agent had done when its turn failed or was stopped, until
+    /// `settle` writes it down.
+    partial_turn: std::sync::Mutex<Option<TurnOutcome>>,
 }
 
 /// What a turn sends. `full` stands on its own: the session as the ledger has
@@ -1201,6 +1206,10 @@ const REQUEST_SECRET_HINT: &str = "(Chorus: if you need a key or token, ask with
      `chorus_request_secret` tool; never ask the user to paste it into chat.)\n";
 const VARIANTS_HINT: &str = "(Chorus: when you made several versions of something visual and taste \
      decides, show them with the `chorus_offer_variants` tool.)\n";
+
+const BROWSER_HINT: &str = "(Chorus: you have a real browser, the `browser` tool. After you change a page, \
+     open it there and check that it works. To log in, use its fill_secret action with the variable's \
+     name; never print or type a password.)\n";
 
 /// Identical consecutive tool calls in one turn: warn at `warn`, stop at `stop`.
 /// Consecutive on purpose. Running `cargo test` five times in a fix loop is
@@ -1415,6 +1424,9 @@ fn open_checkpoint(cwd: &Path, new_session: bool) -> (Option<Checkpoint>, String
     }
 }
 
+/// What the thread shows where the person pressed Stop.
+const STOPPED_NOTE: &str = "⏹ คุณหยุดเทิร์นนี้";
+
 impl Session {
     /// [`Session::create`], in a copy of `folder` when another session is at
     /// work there. Where no copy can be made (no git, no commit yet) it opens
@@ -1540,6 +1552,7 @@ impl Session {
             keep_agents: false,
             live_owner: crate::live::next_owner(),
             held_agent: std::sync::Mutex::new(None),
+            partial_turn: std::sync::Mutex::new(None),
         })
     }
 
@@ -1609,6 +1622,7 @@ impl Session {
             keep_agents: false,
             live_owner: crate::live::next_owner(),
             held_agent: std::sync::Mutex::new(None),
+            partial_turn: std::sync::Mutex::new(None),
         })
     }
 
@@ -1930,7 +1944,7 @@ impl Session {
             .as_ref()
             .context("no shadow repo for this workspace")?;
         let _folder = crate::turns::hold(&self.store_key(), self.sess, &[&self.cwd])?;
-        ck.apply_reverse(patch)?;
+        ck.apply_reverse(patch).context("เอาส่วนนี้ออกไม่ได้ ไฟล์อาจเปลี่ยนไปแล้ว")?;
         // Leave a trace in the ledger: the next agent should know the user threw
         // this away, and the lesson pass learns from it.
         let files = chorus_core::lessons::patch_files(patch);
@@ -1958,7 +1972,7 @@ impl Session {
         };
         anyhow::ensure!(!target.is_empty(), "no checkpoint to restore to");
         let _folder = crate::turns::hold(&self.store_key(), self.sess, &[&self.cwd])?;
-        ck.restore(target)?;
+        ck.restore(target).context("ย้อนไฟล์ไม่สำเร็จ")?;
         // Nothing in the ledger says the files went back, so an agent that
         // remembers them must not go on from what it remembers.
         crate::live::forget(&self.store_key(), self.sess);
@@ -1997,7 +2011,9 @@ impl Session {
         if let Ok(mut s) = self.runner_state.lock() {
             s.parent_policy = self.lead_policy.unwrap_or(policy);
         }
+        self.answering(agent_name);
         let _computer = computer::turn(self.store.conn(), self.sess, self.computer_access(policy));
+        let _browser = chorus_core::browser::turn(self.store.conn(), self.sess, self.browser_access(policy));
         self.check_user_commit().ok();
         let guard = self.snapshot("turn guard").ok();
         self.last_turn_guard = guard.clone();
@@ -2099,11 +2115,14 @@ impl Session {
             &NewEvent::new(self.sess, EventKind::Handoff, to_actor, brief.to_json()),
         )?;
         self.announce(handoff_seq);
+        self.answering(to);
 
         // Verify + Resume: the incoming agent's first turn is the brief.
         let bridge = self.resolve_bridge(to, &[]);
         let prompt = self.with_global_memory(brief.render_markdown())?;
-        let outcome = self.one_turn(to, &bridge, TurnText { full: &prompt, new: None }, policy, &[])?;
+        let outcome = self
+            .one_turn(to, &bridge, TurnText { full: &prompt, new: None }, policy, &[])
+            .inspect_err(|_| self.keep_partial(to_actor, handoff_seq))?;
         let agent_seqs = self.persist_outcome(&outcome, to_actor, handoff_seq)?;
 
         Ok(HandoffResult {
@@ -2679,7 +2698,7 @@ impl Session {
         if let Some(latest) = latest {
             ts.goal = clip(latest, 240);
             if let Some(first) = asks.first().filter(|f| !child && *f != latest && is_goal_text(f)) {
-                ts.goal = format!("{}\n(session started with: {})", ts.goal, clip(first, 160));
+                ts.goal = format!("{}\n(เริ่มจาก: {})", ts.goal, clip(first, 160));
             }
         }
         // A Chorus child's own goal is what its lead asked of it; the
@@ -2830,6 +2849,11 @@ impl Session {
                     && chorus_core::outcomes::is_test_command(&d.text),
                 tainted: d.suspicious,
             };
+            // Why a handoff went unanswered (a limit, a login) is over by
+            // tomorrow: never remembered without someone saying so.
+            if d.signal == chorus_core::lessons::Signal::FailedHandoff && mode != chorus_core::learn::Autonomy::Ask {
+                continue;
+            }
             match chorus_core::learn::decide(mode, &ev) {
                 chorus_core::learn::Decision::Drop => {}
                 chorus_core::learn::Decision::Queue => keep.push(d),
@@ -3436,6 +3460,11 @@ impl Session {
         chorus_core::agent_control::db_key(self.store.conn())
     }
 
+    /// The store's file, for a second connection while a turn holds this one.
+    pub fn db_path(&self) -> Option<PathBuf> {
+        self.store.conn().path().filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+
     /// Take this session's place among the running turns, waiting when its
     /// folder is being written or the limit is reached (see [`crate::turns`]).
     fn begin_turn(&self, writes: bool) -> Result<crate::turns::Lease> {
@@ -3500,6 +3529,7 @@ impl Session {
         let BridgeLaunch {
             cfg,
             free_hand,
+            walled,
             mode,
             named,
             requested,
@@ -3609,6 +3639,9 @@ impl Session {
         }
         if chorus_core::variants::available(self.store.conn(), self.sess) {
             sections.push(VARIANTS_HINT.into());
+        }
+        if chorus_core::browser::available(self.store.conn(), self.sess) {
+            sections.push(BROWSER_HINT.into());
         }
         if !named.is_empty() {
             sections.push(secrets::AGENT_GUIDANCE.into());
@@ -3768,7 +3801,8 @@ impl Session {
                         chorus_acp::push(&store_key, sess, seq, "events", "");
                     }
                 }
-                if !guard_on {
+                // Waiting for a child again is what a lead does while it works.
+                if !guard_on || title.contains("chorus_wait_agent") {
                     return;
                 }
                 let verdict = guard.borrow_mut().see(title, args);
@@ -3800,7 +3834,9 @@ impl Session {
         let gate = crate::taint_gate::Gate {
             judge: self.taint_judge(),
             carried: book.taint.clone(),
+            live: Some((computer::gate_key(self.store.conn()), self.sess)),
             free_hand,
+            walled,
             asker: chorus_core::ask_user::asker(self.store.conn(), self.sess),
             agent: agent_name.to_string(),
             log: self.log_permissions,
@@ -3875,6 +3911,9 @@ impl Session {
         if out.is_err() {
             // A failed turn never reaches `persist_outcome`.
             self.flush_loop_notes();
+            if let Ok(mut held) = self.partial_turn.lock() {
+                *held = agent.take_partial();
+            }
         }
         if let (Ok(outcome), Some(key), Some(new)) = (&out, key, text.new) {
             let mut roots = vec![self.cwd.clone()];
@@ -3892,7 +3931,7 @@ impl Session {
                 book.sent.push_str(&prompt);
                 book.facts = self.active_facts()?;
                 book.facts.retain(|f| book.sent.contains(f.as_str()));
-                book.taint = gate.judge.taint_of(calls(outcome)).or(book.taint);
+                book.taint = gate.judge.taint_of(calls(outcome)).or(book.taint).or_else(|| gate.live_taint());
                 if let Ok(mut held) = self.held_agent.lock() {
                     *held = Some(crate::live::Live { agent, book, key });
                 }
@@ -3913,7 +3952,13 @@ impl Session {
         parent: i64,
     ) -> Result<(TurnOutcome, Vec<i64>)> {
         let held = self.held_agent.lock().ok().and_then(|mut h| h.take());
-        let outcome = outcome?;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                self.keep_partial(agent_actor, parent);
+                return Err(e);
+            }
+        };
         let seqs = self.persist_outcome(&outcome, agent_actor, parent)?;
         if let Some(mut live) = held {
             // Rows other people and agents wrote meanwhile are news to it. Its
@@ -4142,6 +4187,9 @@ impl Session {
         // "ให้ทำเลย" is the one mode where nobody answers the agent's asks;
         // a turn that reads something from outside gets asked anyway (E2).
         let free_hand = mode == "agent";
+        let walled = sandboxed
+            && mode == AUTO_MODE
+            && crate::accounts::split(agent_name).0.contains("antigravity");
         // Auto turns work like "agent" but a person still answers whatever the
         // agent asks. The mode is pinned rather than left to the account's
         // settings: Codex would build its own sandbox inside ours, and Claude
@@ -4169,6 +4217,7 @@ impl Session {
                     env,
                 },
                 free_hand,
+                walled,
                 mode: mode.to_string(),
                 named: Vec::new(),
                 requested: Default::default(),
@@ -4217,6 +4266,7 @@ impl Session {
         Ok(BridgeLaunch {
             cfg,
             free_hand,
+            walled,
             mode: mode.to_string(),
             named,
             requested,
@@ -4268,6 +4318,7 @@ impl Session {
         let _turn = self.begin_turn(true)?;
         let masked = mask_secrets(user_text);
         let user_text = masked.as_str();
+        self.answering(agent_name);
         // Every action that changes something goes through the same dialog
         // as a file write (the shell registers it with `set_computer_asker`).
         let access = if self.computer_use {
@@ -4276,6 +4327,7 @@ impl Session {
             computer::Access::Off
         };
         let _computer = computer::turn(self.store.conn(), self.sess, access);
+        let _browser = chorus_core::browser::turn(self.store.conn(), self.sess, chorus_core::browser::Access::Act);
         self.check_user_commit().ok();
         let agent_actor = actor::intern(self.store.conn(), agent_name, provider)?;
         let has_history = !ledger::history(self.store.conn(), self.sess, 1)?.is_empty();
@@ -4564,6 +4616,30 @@ impl Session {
         // where the next handoff reads it.
     }
 
+    /// A turn was stopped or cut off, but the work before that happened: it is
+    /// on disk, so it has to be in the thread and in what the next agent reads.
+    /// Best-effort: the turn's own error is the one worth reporting.
+    fn keep_partial(&self, agent_actor: i64, parent: i64) {
+        let partial = self.partial_turn.lock().ok().and_then(|mut p| p.take());
+        if let Some(partial) = partial.filter(|p| !p.events.is_empty()) {
+            if let Err(e) = self.persist_outcome(&partial, agent_actor, parent) {
+                eprintln!("chorus: could not keep the unfinished turn: {e:#}");
+            }
+        }
+        if chorus_acp::was_cancelled() {
+            self.note_stopped();
+        }
+    }
+
+    /// Say in the thread that the person stopped the turn, so a cut-off
+    /// answer does not read as a finished one, to them or to the next agent.
+    fn note_stopped(&self) {
+        if let Ok(mut notes) = self.loop_notes.lock() {
+            notes.push(STOPPED_NOTE.to_string());
+        }
+        self.flush_loop_notes();
+    }
+
     /// Write the loop guard's notices to the ledger as messages from
     /// "chorus", not from the agent: the agent did not say them, and the next
     /// agent should read them as what the harness observed.
@@ -4712,6 +4788,7 @@ impl Session {
         }
         self.project_folders = keep;
         chorus_core::variants::set_roots(self.store.conn(), self.sess, self.image_roots());
+        chorus_core::browser::set_roots(self.store.conn(), self.sess, self.image_roots());
     }
 
     /// Where an agent may point `chorus_offer_variants` at an image: the
@@ -4747,6 +4824,11 @@ impl Session {
     /// Who picks when an agent calls `chorus_offer_variants`.
     pub fn set_variants_asker(&self, asker: Option<chorus_core::variants::Asker>) {
         chorus_core::variants::set_asker(self.store.conn(), self.sess, self.image_roots(), asker);
+    }
+
+    /// The shell's browser, for the agent's `browser` tool.
+    pub fn set_browser(&self, driver: Option<chorus_core::browser::Driver>) {
+        chorus_core::browser::set_driver(self.store.conn(), self.sess, self.project_dir(), self.image_roots(), driver);
     }
 
     /// Who answers "may the agent click here?" during an interactive turn.
@@ -4792,6 +4874,10 @@ impl Session {
                 *last = e.seq;
                 if e.kind == EventKind::ToolCall {
                     calls.push(ledger::body(c, &e)?);
+                } else if e.kind == EventKind::Decision {
+                    if let Some(host) = ledger::body(c, &e)?.strip_prefix(chorus_core::journal::BROWSED) {
+                        calls.push(format!("fetch: {host}"));
+                    }
                 }
             }
         }
@@ -4810,6 +4896,15 @@ impl Session {
             computer::Access::Ask
         } else {
             computer::Access::Act
+        }
+    }
+
+    /// The same promise for the browser, which is always there to look with.
+    fn browser_access(&self, policy: Policy) -> chorus_core::browser::Access {
+        if self.plan_turn || self.lead_policy.is_some() || policy.restrictive() {
+            chorus_core::browser::Access::Look
+        } else {
+            chorus_core::browser::Access::Act
         }
     }
 
@@ -4892,6 +4987,12 @@ impl Session {
             code_restored,
             backup,
         })
+    }
+
+    /// Say who is on it: Orchestra picks its lead, and a relay moves on.
+    fn answering(&self, agent: &str) {
+        chorus_core::agent_control::note_answering(self.store.conn(), self.sess, agent);
+        chorus_acp::push(&self.store_key(), self.sess, 0, "agent", agent);
     }
 
     fn announce(&self, seq: i64) {
@@ -5072,6 +5173,20 @@ pub struct SessionReader {
 }
 
 impl SessionReader {
+    /// For a session that need not be open. No diff when it has no base yet.
+    pub fn open(db: &Path, sess: i64) -> Result<Self> {
+        let store = Store::open_read_only(db).context("open read-only store")?;
+        let cwd: String =
+            store.conn().query_row("SELECT cwd FROM session WHERE id = ?1", [sess], |r| r.get(0)).context("no such session")?;
+        let base = usage::review_base(store.conn(), sess)?;
+        Ok(Self {
+            checkpoint: base.as_ref().and_then(|_| Checkpoint::open(Path::new(&cwd)).ok()),
+            base_ckpt: base.unwrap_or_default(),
+            store,
+            sess,
+        })
+    }
+
     pub fn session_id(&self) -> i64 {
         self.sess
     }

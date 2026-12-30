@@ -943,6 +943,38 @@ fn ask_payload(agent: &str, ask: &chorus_cli::session::PermissionAsk) -> String 
 /// the session. `1` (or any other non-zero) allows once, `0` denies.
 const ALLOW_FOR_SESSION: c_int = 2;
 
+/// Where an answered permission is written down: the open session's thread.
+#[derive(Clone)]
+struct Thread {
+    db: Option<PathBuf>,
+    sess: i64,
+}
+
+impl Thread {
+    fn of(session: &Session) -> Self {
+        Thread { db: session.db_path(), sess: session.session_id() }
+    }
+
+    /// On a connection of its own: the session's is busy running the turn.
+    fn note(&self, kind: &str, agent: &str, title: &str, tool: &str, code: c_int) {
+        let Some(store) = self.db.as_deref().and_then(|p| chorus_core::store::Store::open(p).ok()) else {
+            return;
+        };
+        let answer = match code {
+            0 => "deny",
+            ALLOW_FOR_SESSION => "session",
+            _ => "once",
+        };
+        // A command can be a whole script; the thread needs to name it.
+        let title: String = title.chars().take(600).collect();
+        chorus_core::journal::note_asked(
+            store.conn(),
+            self.sess,
+            &chorus_core::journal::Asked { kind, agent, title: &title, tool, answer, ..Default::default() },
+        );
+    }
+}
+
 /// Ask the shell unless this session already said "always" to the same
 /// request. The grant lives here, not in the shell: the shell only draws.
 fn ask_with_grants(
@@ -951,12 +983,28 @@ fn ask_with_grants(
     ask: &chorus_cli::session::PermissionAsk,
     callback: PermissionCallback,
     ctx_usize: usize,
+    thread: &Thread,
 ) -> chorus_cli::session::Permission {
     if grants.allows(ask) {
         return chorus_cli::session::Permission::Allow;
     }
-    let c = CString::new(ask_payload(agent, ask)).unwrap_or_default();
-    match callback(ctx_usize as *mut std::ffi::c_void, c.as_ptr()) {
+    let mut shown: serde_json::Value = serde_json::from_str(&ask_payload(agent, ask)).unwrap_or_default();
+    let phone = {
+        let text = |k: &str| shown[k].as_str().unwrap_or_default().to_string();
+        let (tool, detail) = (text("tool"), text("detail"));
+        let title = if detail.is_empty() { tool } else { detail };
+        let on_phone = chorus_daemon::mobile::Ask {
+            kind: "permission", agent: agent.into(), title, detail: text("tainted"), ..Default::default()
+        };
+        PhoneAsk::new(thread, &mut shown, on_phone)
+    };
+    let c = CString::new(shown.to_string()).unwrap_or_default();
+    let code = callback(ctx_usize as *mut std::ffi::c_void, c.as_ptr());
+    drop(phone);
+    let text = |k: &str| shown[k].as_str().unwrap_or_default();
+    let title = if text("detail").is_empty() { text("tool") } else { text("detail") };
+    thread.note("permission", agent, title, text("tool"), code);
+    match code {
         0 => chorus_cli::session::Permission::Deny,
         ALLOW_FOR_SESSION => {
             grants.grant(ask);
@@ -997,14 +1045,16 @@ pub unsafe extern "C" fn chorus_run_turn_interactive(
     };
 
     let ctx_usize = ctx as usize; // move a Copy value into the closure
+    let thread = Thread::of(&engine.session);
+    let asked = thread.clone();
     let grants = &mut engine.grants;
     let mut decide = |ask: &chorus_cli::session::PermissionAsk| {
-        ask_with_grants(grants, agent, ask, callback, ctx_usize)
+        ask_with_grants(grants, agent, ask, callback, ctx_usize, &thread)
     };
 
     engine
         .session
-        .set_computer_asker(Some(computer_asker(agent, callback, ctx_usize)));
+        .set_computer_asker(Some(computer_asker(agent, callback, ctx_usize, asked)));
     let r = catch_unwind(AssertUnwindSafe(|| {
         engine
             .session
@@ -1056,13 +1106,15 @@ pub unsafe extern "C" fn chorus_run_turn_interactive_with_attachments(
         return err("null permission callback");
     };
     let ctx_usize = ctx as usize;
+    let thread = Thread::of(&engine.session);
+    let asked = thread.clone();
     let grants = &mut engine.grants;
     let mut decide = |ask: &chorus_cli::session::PermissionAsk| {
-        ask_with_grants(grants, agent, ask, callback, ctx_usize)
+        ask_with_grants(grants, agent, ask, callback, ctx_usize, &thread)
     };
     engine
         .session
-        .set_computer_asker(Some(computer_asker(agent, callback, ctx_usize)));
+        .set_computer_asker(Some(computer_asker(agent, callback, ctx_usize, asked)));
     let r = catch_unwind(AssertUnwindSafe(|| {
         engine.session.run_turn_decide_with_attachments(
             agent,
@@ -1115,16 +1167,17 @@ pub unsafe extern "C" fn chorus_run_turn_auto(
         return err("relay needs at least one agent");
     };
     let ctx_usize = ctx as usize;
+    let thread = Thread::of(&engine.session);
     engine
         .session
-        .set_computer_asker(Some(computer_asker(&first.name, callback, ctx_usize)));
+        .set_computer_asker(Some(computer_asker(&first.name, callback, ctx_usize, thread.clone())));
     // The asker outlives this borrow of the engine, so the session's grants
     // move into it for the turn and come back after.
     let grants = std::sync::Arc::new(std::sync::Mutex::new(std::mem::take(&mut engine.grants)));
     let held = grants.clone();
     let ask: chorus_cli::session::AutoAsker = std::sync::Arc::new(move |agent, ask| {
         let mut grants = held.lock().unwrap_or_else(|e| e.into_inner());
-        ask_with_grants(&mut grants, agent, ask, callback, ctx_usize)
+        ask_with_grants(&mut grants, agent, ask, callback, ctx_usize, &thread)
     });
     let r = catch_unwind(AssertUnwindSafe(|| {
         engine.session.run_auto(&specs, prompt, &attachment_ids, ask)
@@ -1205,7 +1258,8 @@ fn diff_json(diff: &str) -> String {
 }
 
 /// The workspace diff since the session base checkpoint.
-/// JSON: {"ok":true,"diff":"...","test_files":["tests/x.rs"]}
+/// JSON: {"ok":true,"diff":"...","test_files":["tests/x.rs"],"uncommitted":["src/a.rs"]}
+/// `uncommitted` is null when the folder is not a git repo.
 ///
 /// # Safety
 /// `e` must be a live engine handle.
@@ -1215,7 +1269,13 @@ pub unsafe extern "C" fn chorus_working_diff(e: *const ChorusEngine) -> *mut c_c
         return err("null engine");
     };
     let diff = catch_unwind(AssertUnwindSafe(|| engine.session.working_diff())).unwrap_or_default();
-    out(diff_json(&diff))
+    let left = catch_unwind(AssertUnwindSafe(|| {
+        chorus_core::gitflow::uncommitted(Path::new(engine.session.cwd()), &diff)
+    }))
+    .unwrap_or(None);
+    let mut reply: serde_json::Value = serde_json::from_str(&diff_json(&diff)).unwrap_or_default();
+    reply["uncommitted"] = serde_json::json!(left);
+    out(reply.to_string())
 }
 
 /// Take a manual checkpoint. JSON: {"ok":true,"sha":"..."}
@@ -1820,10 +1880,20 @@ pub unsafe extern "C" fn chorus_set_question_callback(
         return;
     };
     let ctx_usize = ctx as usize;
+    let thread = Thread::of(&engine.session);
     let asker = callback.map(|cb| -> chorus_core::ask_user::Asker {
         std::sync::Arc::new(move |q: &chorus_core::ask_user::Question| {
-            let payload = serde_json::to_string(q).unwrap_or_default();
-            let c = CString::new(payload).unwrap_or_default();
+            let mut payload = serde_json::to_value(q).unwrap_or_default();
+            let on_phone = chorus_daemon::mobile::Ask {
+                kind: "question",
+                agent: payload_text(&payload, "agent"),
+                title: q.question.clone(),
+                detail: payload_text(&payload, "reason"),
+                options: q.options.clone(),
+                allow_other: q.allow_other,
+            };
+            let _phone = PhoneAsk::new(&thread, &mut payload, on_phone);
+            let c = CString::new(payload.to_string()).unwrap_or_default();
             let mut buf = vec![0u8; ANSWER_CAP];
             let answered = cb(
                 ctx_usize as *mut std::ffi::c_void,
@@ -1842,6 +1912,10 @@ pub unsafe extern "C" fn chorus_set_question_callback(
     let _ = catch_unwind(AssertUnwindSafe(|| {
         engine.session.set_question_asker(asker)
     }));
+}
+
+fn payload_text(v: &serde_json::Value, k: &str) -> String {
+    v[k].as_str().unwrap_or_default().to_string()
 }
 
 /// Calls a shell callback that fills `buf` with NUL-terminated UTF-8 and
@@ -1905,10 +1979,16 @@ pub unsafe extern "C" fn chorus_set_secret_callback(
         return;
     };
     let ctx_usize = ctx as usize;
+    let thread = Thread::of(&engine.session);
     let asker = callback.map(|cb| -> chorus_core::request_secret::Asker {
         std::sync::Arc::new(move |req: &chorus_core::request_secret::Request| {
             use chorus_core::request_secret::{Answer, Remember, MAX_VALUE};
-            let payload = serde_json::to_string(req).unwrap_or_default();
+            let mut payload = serde_json::to_value(req).unwrap_or_default();
+            let on_phone = chorus_daemon::mobile::Ask {
+                kind: "secret", agent: payload_text(&payload, "agent"), title: payload_text(&payload, "name"), detail: payload_text(&payload, "reason"), ..Default::default()
+            };
+            let _phone = PhoneAsk::new(&thread, &mut payload, on_phone);
+            let payload = payload.to_string();
             let (code, value) = call_text_callback(cb, ctx_usize, &payload, MAX_VALUE * 4 + 1)?;
             let remember = match code {
                 2 => Remember::Project,
@@ -1955,9 +2035,15 @@ pub unsafe extern "C" fn chorus_set_variants_callback(
         return;
     };
     let ctx_usize = ctx as usize;
+    let thread = Thread::of(&engine.session);
     let asker = callback.map(|cb| -> chorus_core::variants::Asker {
         std::sync::Arc::new(move |offer: &chorus_core::variants::Offer| {
-            let payload = serde_json::to_string(offer).unwrap_or_default();
+            let mut payload = serde_json::to_value(offer).unwrap_or_default();
+            let on_phone = chorus_daemon::mobile::Ask {
+                kind: "variants", agent: payload_text(&payload, "agent"), title: payload_text(&payload, "title"), detail: String::new(), ..Default::default()
+            };
+            let _phone = PhoneAsk::new(&thread, &mut payload, on_phone);
+            let payload = payload.to_string();
             let (_, json) = call_text_callback(cb, ctx_usize, &payload, VARIANTS_ANSWER_CAP)?;
             // A shell that answers with something unreadable counts as a dismissal.
             serde_json::from_str::<chorus_core::variants::Choice>(&json).ok()
@@ -1966,6 +2052,62 @@ pub unsafe extern "C" fn chorus_set_variants_callback(
     let _ = catch_unwind(AssertUnwindSafe(|| {
         engine.session.set_variants_asker(asker)
     }));
+}
+
+/// Does one thing in the shell's browser for an agent's `browser` tool.
+/// `request_json` and what comes back are described at
+/// `chorus_core::browser::Driver`. Return a `malloc`ed NUL-terminated string,
+/// which is freed here, or `NULL` when there is no browser any more. Called on
+/// an MCP server thread, one call at a time per session.
+pub type BrowserCallback =
+    extern "C" fn(ctx: *mut std::ffi::c_void, request_json: *const c_char) -> *mut c_char;
+
+extern "C" {
+    fn free(p: *mut std::ffi::c_void);
+}
+
+/// The browser agents in the open session use; `NULL` removes it. Call again
+/// after every open/reopen.
+///
+/// # Safety
+/// `e` must be live or null; `callback` and `ctx` must stay valid until
+/// replaced or removed.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_set_browser_callback(
+    e: *mut ChorusEngine,
+    callback: Option<BrowserCallback>,
+    ctx: *mut std::ffi::c_void,
+) {
+    let Some(engine) = e.as_mut() else {
+        return;
+    };
+    let ctx_usize = ctx as usize;
+    let driver = callback.map(|cb| -> chorus_core::browser::Driver {
+        std::sync::Arc::new(move |req: &serde_json::Value| {
+            let c = CString::new(req.to_string()).ok()?;
+            let out = cb(ctx_usize as *mut std::ffi::c_void, c.as_ptr());
+            // The request may have carried a secret to fill in.
+            let mut sent = c.into_bytes();
+            for b in sent.iter_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+            if out.is_null() {
+                return None;
+            }
+            let reply = serde_json::from_slice(std::ffi::CStr::from_ptr(out).to_bytes()).ok();
+            free(out as *mut std::ffi::c_void);
+            reply
+        })
+    });
+    let _ = catch_unwind(AssertUnwindSafe(|| engine.session.set_browser(driver)));
+}
+
+/// The script every page of that browser runs before its own: it reports
+/// console and requests. Static; do not free.
+#[no_mangle]
+pub extern "C" fn chorus_browser_page_script() -> *const c_char {
+    static SCRIPT: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
+    SCRIPT.get_or_init(|| CString::new(chorus_core::browser::RECORDER).unwrap_or_default()).as_ptr()
 }
 
 /// Claude uses the user's own Chrome through the Claude in Chrome extension
@@ -2088,14 +2230,22 @@ fn computer_asker(
     agent: &str,
     callback: PermissionCallback,
     ctx_usize: usize,
+    thread: Thread,
 ) -> chorus_core::computer::Asker {
     let agent = agent.to_string();
     std::sync::Arc::new(move |what: &str| {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "agent": agent, "tool": "computer", "kind": "computer", "detail": what
         });
+        let on_phone = chorus_daemon::mobile::Ask {
+            kind: "permission", agent: agent.clone(), title: what.into(), detail: "ใช้แอปบน Mac".into(), ..Default::default()
+        };
+        let phone = PhoneAsk::new(&thread, &mut payload, on_phone);
         let c = std::ffi::CString::new(payload.to_string()).unwrap_or_default();
-        callback(ctx_usize as *mut std::ffi::c_void, c.as_ptr()) != 0
+        let code = callback(ctx_usize as *mut std::ffi::c_void, c.as_ptr());
+        drop(phone);
+        thread.note("computer", &agent, what, "", code);
+        code != 0
     })
 }
 
@@ -2556,6 +2706,9 @@ pub unsafe extern "C" fn chorus_set_push_callback(
     };
     let ctx = ctx as usize;
     chorus_cli::set_push_sink(Some(Box::new(move |p: &chorus_cli::Push| {
+        if let Some(m) = MOBILE.get() {
+            m.push(p.store, p.session_id, p.kind, p.text);
+        }
         let json = push_json(p);
         let Ok(c) = CString::new(json) else { return };
         cb(ctx as *mut std::ffi::c_void, c.as_ptr());
@@ -4298,6 +4451,18 @@ pub unsafe extern "C" fn chorus_search_sessions_json(
     }
 }
 
+/// A failed call's `error` in words for the person:
+/// `{"ok":true,"text":"…","detail":"…"|null,"retry":bool}`.
+///
+/// # Safety
+/// `raw` must be null or point to a NUL-terminated string.
+/// The returned string must be freed with `chorus_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_explain_error(raw: *const c_char) -> *mut c_char {
+    let e = chorus_core::plain_error::explain(borrow(raw).unwrap_or(""));
+    out(serde_json::json!({"ok": true, "text": e.text, "detail": e.detail, "retry": e.retry}).to_string())
+}
+
 /// Sessions other tools left on this machine, newest first. An empty or
 /// null `query` lists; anything else searches titles, paths and content.
 ///
@@ -4499,7 +4664,10 @@ pub unsafe extern "C" fn chorus_list_subagents(
             None
         };
         let subs = chorus_core::agent_control::list_subagents(store.conn(), parent)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(chorus_core::agent_control::for_people)
+            .collect::<Vec<_>>();
         Ok(serde_json::json!({ "ok": true, "subagents": subs }))
     }));
     match r {
@@ -5017,103 +5185,123 @@ pub unsafe extern "C" fn chorus_structural_diff_json(
     out(serde_json::json!({"ok": true, "analysis": analysis}).to_string())
 }
 
-fn daemon_socket() -> std::path::PathBuf {
-    chorus_daemon::config::default_chorus_dir().join(chorus_daemon::config::DEFAULT_SOCKET_NAME)
-}
+static MOBILE: std::sync::OnceLock<chorus_daemon::mobile::Mobile> = std::sync::OnceLock::new();
 
-// Pairing state lives in the daemon, which is what serves paired phones.
-// There is deliberately no in-process fallback: an empty local manager made a
-// failed request look like "no devices" or a successful revoke while the
-// device's token stayed valid on the daemon.
-fn daemon_for_pairing(sock: &Path) -> Result<chorus_daemon::client::DaemonClient, String> {
-    if !sock.exists() {
-        return Err("Chorus daemon is not running — pairing needs the daemon".into());
-    }
-    Ok(chorus_daemon::client::DaemonClient::from_uds(sock))
-}
+/// While it lives, the phone shows this question; its id is in `payload` as
+/// `ask_id`, so an answer from the phone names the question it is for.
+struct PhoneAsk(Option<String>);
 
-fn pairing_initiate_at(sock: &Path) -> Result<serde_json::Value, String> {
-    let raw = daemon_for_pairing(sock)?
-        .initiate_pairing()
-        .map_err(|e| format!("daemon pairing request failed: {e}"))?;
-    let session: chorus_daemon::pairing::PairingSession = serde_json::from_value(raw)
-        .map_err(|e| format!("daemon returned a bad pairing session: {e}"))?;
-    Ok(serde_json::json!({
-        "ok": true,
-        "endpoint": session.advertised_endpoint(),
-        "qr_payload": session.qr_payload(),
-        "session": session,
-    }))
-}
-
-fn pairing_devices_at(sock: &Path) -> Result<serde_json::Value, String> {
-    let devices = daemon_for_pairing(sock)?
-        .list_paired_devices()
-        .map_err(|e| format!("could not list paired devices: {e}"))?;
-    Ok(serde_json::json!({"ok": true, "devices": devices}))
-}
-
-fn pairing_revoke_at(sock: &Path, id: &str) -> Result<serde_json::Value, String> {
-    let revoked = daemon_for_pairing(sock)?
-        .revoke_paired_device(id)
-        .map_err(|e| format!("revoke failed, the device may still be paired: {e}"))?;
-    if revoked {
-        Ok(serde_json::json!({"ok": true}))
-    } else {
-        Err(format!("daemon has no paired device {id}"))
+impl PhoneAsk {
+    fn new(thread: &Thread, payload: &mut serde_json::Value, ask: chorus_daemon::mobile::Ask) -> Self {
+        let id = MOBILE.get().zip(thread.db.as_deref()).map(|(m, db)| m.ask(&db.to_string_lossy(), thread.sess, ask));
+        if let Some(id) = &id {
+            payload["ask_id"] = id.clone().into();
+        }
+        PhoneAsk(id)
     }
 }
 
-fn pairing_result(
-    r: std::thread::Result<Result<serde_json::Value, String>>,
-    what: &str,
-) -> *mut c_char {
-    match r {
-        Ok(Ok(val)) => out(val.to_string()),
-        Ok(Err(e)) => err(e),
-        Err(_) => err(format!("panic in pairing {what}")),
+impl Drop for PhoneAsk {
+    fn drop(&mut self) {
+        if let (Some(m), Some(id)) = (MOBILE.get(), &self.0) {
+            m.answered(id);
+        }
     }
 }
 
-/// Initiate a pairing session on the running daemon. Returns the session plus
-/// `endpoint`/`qr_payload` built from the port the daemon actually bound.
+/// Serve paired phones (`docs/mobile/api.md`). Call once at launch, before any
+/// session opens; nothing listens until `chorus_mobile_json("on")`. `cb` does
+/// what a phone asked: given `{"op":"send"|"stop"|"answer","folder","db",
+/// "session",…}`, write `{"ok":true,"queued":bool,"gone":bool}` or
+/// `{"error":"…"}` and return non-zero. Called on a background thread; block
+/// until it is done. Returns the same JSON as `chorus_mobile_json("status")`.
 ///
 /// # Safety
-/// No pointer arguments. The returned string must be freed with `chorus_string_free`.
-#[no_mangle]
-pub unsafe extern "C" fn chorus_pairing_initiate_json() -> *mut c_char {
-    pairing_result(
-        catch_unwind(|| pairing_initiate_at(&daemon_socket())),
-        "initiate",
-    )
-}
-
-/// List paired devices from the daemon. Any failure is an error, never `[]`.
-///
-/// # Safety
-/// No pointer arguments. The returned string must be freed with `chorus_string_free`.
-#[no_mangle]
-pub unsafe extern "C" fn chorus_pairing_devices_json() -> *mut c_char {
-    pairing_result(
-        catch_unwind(|| pairing_devices_at(&daemon_socket())),
-        "devices",
-    )
-}
-
-/// Revoke a paired device on the daemon. `ok:true` only when the daemon confirmed.
-///
-/// # Safety
-/// `device_id` must be null or point to a NUL-terminated string.
+/// `ctx` must stay valid for the life of the process.
 /// The returned string must be freed with `chorus_string_free`.
 #[no_mangle]
-pub unsafe extern "C" fn chorus_pairing_revoke_json(device_id: *const c_char) -> *mut c_char {
-    let Some(id) = borrow(device_id) else {
-        return err("device_id must be valid UTF-8");
-    };
-    pairing_result(
-        catch_unwind(|| pairing_revoke_at(&daemon_socket(), id)),
-        "revoke",
-    )
+pub unsafe extern "C" fn chorus_mobile_start(cb: QuestionCallback, ctx: *mut std::ffi::c_void) -> *mut c_char {
+    let ctx = ctx as usize;
+    let shell: chorus_daemon::mobile::Shell = std::sync::Arc::new(move |cmd: &serde_json::Value| {
+        call_text_callback(cb, ctx, &cmd.to_string(), 4096)
+            .and_then(|(_, json)| serde_json::from_str(&json).ok())
+            .unwrap_or_else(|| serde_json::json!({ "error": "Chorus บน Mac ไม่ตอบ ลองใหม่อีกครั้ง" }))
+    });
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if MOBILE.get().is_none() {
+            let path = chorus_daemon::mobile::default_path().ok_or("no home directory")?;
+            let m = chorus_daemon::mobile::Mobile::start(path, chorus_daemon::mobile::port(), shell).map_err(|e| e.to_string())?;
+            let _ = MOBILE.set(m);
+        }
+        Ok::<_, String>(())
+    }));
+    match r {
+        Ok(Ok(())) => mobile_reply("status", ""),
+        Ok(Err(e)) => err(e),
+        Err(_) => err("panic in mobile_start"),
+    }
+}
+
+/// `op`: `status` | `on` | `off` | `identity` (files of the certificate
+/// and key to answer phones with: `{ok, cert, key}`) | `pair` (`arg` = SHA-256
+/// of that certificate, hex) | `revoke` (`arg` = device id) |
+/// `projects` (`arg` = `[{"name","folder","db"}]`) | `failed` (`arg` =
+/// `{"db","session","text"}`: why a turn failed, in the person's words).
+/// JSON: `{ok, on, port, tls_port, address, problem, devices:[{device_id, device_name,
+/// paired_at, last_seen_at}]}`; `pair` adds `qr` (the link, good for 5
+/// minutes and one phone).
+///
+/// # Safety
+/// `op` and `arg` must be NUL-terminated UTF-8 (`arg` may be null).
+/// The returned string must be freed with `chorus_string_free`.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_mobile_json(op: *const c_char, arg: *const c_char) -> *mut c_char {
+    mobile_reply(borrow(op).unwrap_or_default(), borrow(arg).unwrap_or_default())
+}
+
+fn mobile_reply(op: &str, arg: &str) -> *mut c_char {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let m = MOBILE.get().ok_or("phones are not started")?;
+        let mut qr = None;
+        match op {
+            "status" => {}
+            "on" | "off" => m.set_on(op == "on"),
+            "pair" => qr = Some(m.link(arg)?),
+            "identity" => {
+                let path = chorus_daemon::mobile::default_path().ok_or("no home directory")?;
+                let dir = path.parent().ok_or("no home directory")?;
+                let (cert, key) = chorus_daemon::mobile::identity(dir).map_err(|e| e.to_string())?;
+                return Ok(serde_json::json!({"ok": true, "cert": cert, "key": key}));
+            }
+            "revoke" => {
+                if !m.revoke(arg) {
+                    return Err("ไม่พบมือถือเครื่องนี้แล้ว".into());
+                }
+            }
+            "projects" => m.set_projects(serde_json::from_str(arg).map_err(|e| e.to_string())?),
+            "failed" => {
+                #[derive(serde::Deserialize)]
+                struct Failed {
+                    db: String,
+                    session: i64,
+                    text: String,
+                }
+                let f: Failed = serde_json::from_str(arg).map_err(|e| e.to_string())?;
+                m.failed(&f.db, f.session, &f.text);
+            }
+            _ => return Err("unknown op".into()),
+        }
+        let mut v = m.status();
+        if let Some(qr) = qr {
+            v["qr"] = qr.into();
+        }
+        Ok::<_, String>(v)
+    }));
+    match r {
+        Ok(Ok(v)) => out(v.to_string()),
+        Ok(Err(e)) => err(e),
+        Err(_) => err("panic in mobile"),
+    }
 }
 
 /// Syntax spans for the code viewer. `path` only picks the language (by
@@ -5813,90 +6001,6 @@ mod tests {
         unsafe { chorus_string_free(list_ptr2) };
 
         let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    /// Serve one canned HTTP response per connection on a fresh Unix socket.
-    fn fake_daemon(tag: &str, resp: &'static str, conns: usize) -> std::path::PathBuf {
-        use std::io::{Read, Write};
-        let dir = std::env::temp_dir().join(format!("cf-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("d.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        std::thread::spawn(move || {
-            for _ in 0..conns {
-                let Ok((mut s, _)) = listener.accept() else {
-                    return;
-                };
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
-                let _ = s.write_all(resp.as_bytes());
-            }
-        });
-        sock
-    }
-
-    /// P2-2: a failed daemon request used to fall back to an empty in-process
-    /// manager — the device list said "none" and revoke looked done while the
-    /// token stayed valid.
-    #[test]
-    fn ffi_pairing_fails_closed_when_daemon_errors() {
-        let missing = std::env::temp_dir().join("chorus-no-such-daemon.sock");
-        assert!(pairing_devices_at(&missing).is_err());
-        assert!(pairing_revoke_at(&missing, "dev").is_err());
-        assert!(pairing_initiate_at(&missing).is_err());
-
-        let sock = fake_daemon(
-            "500",
-            "HTTP/1.1 500 Internal\r\nContent-Length: 0\r\n\r\n",
-            3,
-        );
-        assert!(
-            pairing_devices_at(&sock).is_err(),
-            "devices must not report []"
-        );
-        assert!(
-            pairing_revoke_at(&sock, "dev").is_err(),
-            "revoke must not look done"
-        );
-        assert!(pairing_initiate_at(&sock).is_err());
-
-        let sock = fake_daemon(
-            "nf",
-            "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"ok\":false}",
-            1,
-        );
-        assert!(
-            pairing_revoke_at(&sock, "dev").is_err(),
-            "unconfirmed revoke is not success"
-        );
-
-        let sock = fake_daemon(
-            "ok",
-            "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}",
-            1,
-        );
-        assert_eq!(pairing_revoke_at(&sock, "dev").unwrap()["ok"], true);
-    }
-
-    /// P3-3: the QR carries the daemon's bound port, computed in Rust.
-    #[test]
-    fn ffi_pairing_qr_uses_daemon_bound_port() {
-        let body = r#"{"daemon_id":"d","machine_name":"m","pairing_token":"tok","endpoint_url":"http://0.0.0.0:51234","tailscale_ip":"100.64.0.7","created_at":0,"expires_at":300}"#;
-        let resp: &'static str = Box::leak(
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .into_boxed_str(),
-        );
-        let sock = fake_daemon("qr", resp, 1);
-        let v = pairing_initiate_at(&sock).unwrap();
-        assert_eq!(v["endpoint"], "http://100.64.0.7:51234");
-        assert_eq!(
-            v["qr_payload"],
-            "chorus://pair?token=tok&endpoint=http://100.64.0.7:51234"
-        );
     }
 
     #[test]

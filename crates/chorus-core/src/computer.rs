@@ -147,6 +147,12 @@ pub fn tainted(conn: &Connection, sess: i64) -> bool {
     with_gate(conn, sess, |g| g.tainted)
 }
 
+/// [`tainted`] by [`gate_key`], for a caller with no connection.
+pub fn tainted_at(db: &str, sess: i64) -> bool {
+    let guard = GATES.lock().unwrap_or_else(|p| p.into_inner());
+    guard.as_ref().and_then(|m| m.get(&(db.to_string(), sess))).is_some_and(|g| g.tainted)
+}
+
 /// Per-turn ceiling on actions (screenshots included).
 pub fn max_actions() -> u32 {
     std::env::var("CHORUS_COMPUTER_MAX_ACTIONS")

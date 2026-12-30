@@ -12,11 +12,11 @@ struct SidebarView: View {
     @ObservedObject var projects: ProjectStore
 
     @AppStorage(ShellModel.foldedKey) private var foldedRaw = ""
-    @State private var editing: ChorusProject?
     @State private var messaging: Engine.SubagentInfo?
     @State private var steer = ""
     @State private var external: [String: Int] = [:]
     @State private var showAgents = false
+    @State private var newName = ""
     @State private var cleanup: (project: ChorusProject, count: Int)?
 
     var body: some View {
@@ -69,13 +69,32 @@ struct SidebarView: View {
         }
         .background(Palette.sidebar)
         .task { loadExternal() }
-        .sheet(item: $editing) { p in
+        .alert("เปลี่ยนชื่อ session", isPresented: Binding(get: { shell.renaming != nil }, set: { if !$0 { shell.renaming = nil } }),
+               presenting: shell.renaming) { key in
+            TextField("ชื่อ", text: $newName)
+            Button("บันทึก") {
+                let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { engine.renameSession(db: shell.dbPath(for: key.folder), id: key.id, title: name) }
+            }
+            Button("ยกเลิก", role: .cancel) {}
+        }
+        .onChange(of: shell.renaming) { _, key in
+            guard let key else { return }
+            newName = shell.sessions(in: key.folder).first { $0.id == key.id }.map(shell.title(of:)) ?? ""
+        }
+        .sheet(item: $shell.editingProject) { p in
             ProjectEditorSheet(project: p, onSave: { saved in
                 projects.upsert(saved)
                 if engine.sessionID >= 0, saved.folders.contains(shell.workspace) {
                     engine.current.setProjectFolders(saved.folders)
                 }
-            }, onDelete: { projects.remove(p) })
+            }, onDelete: {
+                projects.remove(p)
+                guard p.folders.contains(shell.workspace) else { return }
+                // Not left on a project that is no longer in the list.
+                if let next = projects.projects.first?.folders.first { shell.newSession(in: next) }
+                else { shell.workspace = ""; shell.selection = nil }
+            })
         }
         .alert(cleanup.map { $0.count == 0 ? "ไม่มี session ที่ว่าง" : "ลบ session ที่ว่าง \($0.count) รายการ?" } ?? "",
                isPresented: Binding(get: { cleanup != nil }, set: { if !$0 { cleanup = nil } })) {
@@ -153,7 +172,7 @@ struct SidebarView: View {
             }
             .buttonStyle(RowStyle())
             .contextMenu {
-                Button("แก้ไขโปรเจกต์…") { editing = p }
+                Button("แก้ไขโปรเจกต์…") { shell.editingProject = p }
                 Button("session ใหม่") { shell.newSession(in: p.folders.first) }
                 Divider()
                 Button("ลบ session ที่ว่าง…") { cleanup = (p, emptyCount(p)) }
@@ -196,6 +215,8 @@ struct SidebarView: View {
     private func sessionRow(_ r: ShellModel.SessionRow, showsFolder: Bool, inset: CGFloat = 18) -> some View {
         let selected = shell.selection == r.key
         let status = shell.status(of: r)
+        // Started early for its first letter; the time would read as a message.
+        let unsent = r.session.events == 0 && !status.isAttention && status != .running
         let rest = [r.session.copy == true ? "สำเนาแยก" : nil, showsFolder ? (r.folder as NSString).lastPathComponent : nil].compactMap { $0 }
         return Button { shell.open(r.key) } label: {
             HStack(spacing: 10) {
@@ -203,25 +224,32 @@ struct SidebarView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(shell.title(of: r.session)).lineLimit(1)
                         .foregroundStyle(selected ? Palette.text : Palette.text2)
-                    Group {
+                    HStack(spacing: 6) {
+                      Group {
                         if status == .running, let rt = engine.runtime(shell.storeKey(r)) {
                             LiveLine(activity: rt.activity, rest: rest)
                         } else {
-                            Text(([status.text] + rest).joined(separator: " · "))
+                            Text(([unsent ? "ยังไม่ได้ส่ง" : status.text] + rest).joined(separator: " · "))
                         }
+                      }
+                      .font(Typo.tiny).foregroundStyle(status.isAttention ? status.color : Palette.text3)
+                      .lineLimit(1)
+                      Spacer(minLength: 4)
+                      if engine.renamingSessionIDs.contains(shell.storeKey(r)) { ProgressView().controlSize(.mini) }
+                      // On the second line, so the title has the whole width.
+                      if !r.session.agents.isEmpty { ProviderStack(providers: r.session.agents, size: 14) }
                     }
-                    .font(Typo.tiny).foregroundStyle(status.isAttention ? status.color : Palette.text3)
-                    .lineLimit(1)
                 }
-                Spacer(minLength: 4)
-                if engine.renamingSessionIDs.contains(shell.storeKey(r)) { ProgressView().controlSize(.mini) }
-                if !r.session.agents.isEmpty { ProviderStack(providers: r.session.agents, size: 17) }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .buttonStyle(RowStyle(selected: selected, height: 42))
         .padding(.leading, inset)
         .help(r.session.goal.isEmpty ? status.text : String(r.session.goal.prefix(400)))
         .contextMenu {
+            Button("เปลี่ยนชื่อ…") {
+                shell.renaming = SessionKey(folder: r.folder, id: r.session.id)
+            }
             Button("ตั้งชื่อด้วย AI") {
                 engine.renameSessionWithAI(db: shell.dbPath(for: r.folder), id: r.session.id, sampleText: shell.title(of: r.session))
             }
@@ -268,12 +296,15 @@ struct SidebarView: View {
             Button { showAgents.toggle() } label: {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        GroupHeader("วงของคุณ")
+                        GroupHeader("agent ของคุณ")
                         Spacer()
                         if engine.agents.isEmpty {
                             ProgressView().controlSize(.mini)
                         } else {
-                            Text("5 ชม.").font(Typo.tiny).foregroundStyle(Palette.text3)
+                            // Only when a meter below needs the unit.
+                            if engine.accounts.contains(where: { $0.worst != nil && !$0.limited }) {
+                                Text("ใช้ไป").font(Typo.tiny).foregroundStyle(Palette.text3)
+                            }
                         }
                     }
                     ForEach(engine.agents) { a in
@@ -288,13 +319,11 @@ struct SidebarView: View {
 
             HStack(spacing: 4) {
                 Button { AppCommandCenter.shared.send(.systemMonitor) } label: {
-                    Label("System Monitor", systemImage: "waveform.path.ecg").labelStyle(.iconOnly)
+                    Label("การใช้เครื่อง", systemImage: "waveform.path.ecg").labelStyle(.iconOnly)
                 }
                 .buttonStyle(IconButtonStyle())
-                .help("System Monitor (⌥⌘M)")
+                .help("การใช้เครื่อง (⌥⌘M)")
                 Spacer()
-                Button { shell.addProject() } label: { Image(systemName: "folder.badge.plus") }
-                    .buttonStyle(IconButtonStyle()).help("เพิ่มโปรเจกต์").accessibilityLabel("เพิ่มโปรเจกต์")
                 Button { RootView.openSettings() } label: { Image(systemName: "gearshape") }
                     .buttonStyle(IconButtonStyle()).help("ตั้งค่า (⌘,)").accessibilityLabel("ตั้งค่า")
             }
@@ -426,16 +455,19 @@ struct QuotaRow: View {
             Text(agent.label).lineLimit(1).frame(width: 74, alignment: .leading)
                 .foregroundStyle(agent.ready ? Palette.text : Palette.text3)
             if !agent.ready {
-                Text(agent.auth == "needs_login" ? "ต้อง login" : "ไม่พบ CLI").foregroundStyle(Palette.text3)
                 Spacer(minLength: 0)
+                Text(agent.stateText).foregroundStyle(Palette.text3)
+            } else if limited {
+                Spacer(minLength: 0)
+                Text("ติดลิมิต" + (resets.map { "ถึง \($0)" } ?? "")).foregroundStyle(Palette.warn).lineLimit(1)
             } else if let used = best {
-                Meter(value: used, tint: limited ? Palette.warn : (used > 0.8 ? Palette.warn : Palette.text2))
-                Text(trailing(used)).monospacedDigit()
-                    .foregroundStyle(limited ? Palette.warn : Palette.text3)
+                Meter(value: used, tint: used > 0.8 ? Palette.warn : Palette.text2)
+                Text("\(Int((used * 100).rounded()))%").monospacedDigit()
+                    .foregroundStyle(Palette.text3)
                     .frame(width: 40, alignment: .trailing)
             } else {
                 Spacer(minLength: 0)
-                Text(limited ? "ติดลิมิต" : "พร้อม").foregroundStyle(limited ? Palette.warn : Palette.text3)
+                Text("พร้อม").foregroundStyle(Palette.text3)
             }
         }
         .font(Typo.caption)
@@ -446,16 +478,18 @@ struct QuotaRow: View {
     /// The best-off account decides: relay moves to it before leaving the provider.
     private var best: Double? { accounts.compactMap(\.worst).min() }
 
-    private func trailing(_ used: Double) -> String {
-        if limited {
-            for a in accounts {
-                if let l = a.rate_limits?.primary?.resets_label ?? a.hit?.resets {
-                    let t = l.replacingOccurrences(of: "resets", with: "").trimmingCharacters(in: .whitespaces)
-                    return String(t.split(separator: " ").first ?? Substring(t))
-                }
-            }
-        }
-        return "\(Int((used * 100).rounded()))%"
+    /// The time the provider gave, on a 24-hour clock.
+    private var resets: String? {
+        accounts.lazy.compactMap { $0.rate_limits?.primary?.resets_label ?? $0.hit?.resets }.compactMap(Self.clock).first
+    }
+
+    /// "resets 9:50pm (Asia/Bangkok)" → "21:50"; nil when no time is in it.
+    static func clock(_ raw: String) -> String? {
+        guard let m = raw.lowercased().firstMatch(of: #/(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/#),
+              m.2 != nil || m.3 != nil, var h = Int(m.1), h < 24 else { return nil }
+        if m.3 == "pm", h < 12 { h += 12 }
+        if m.3 == "am", h == 12 { h = 0 }
+        return String(format: "%02d:%@", h, String(m.2 ?? "00"))
     }
 }
 
@@ -472,7 +506,7 @@ struct AgentsPopover: View {
                         ProviderAvatar(provider: a.id, size: 22)
                         Text(a.label).font(.system(size: 13, weight: .medium))
                         Spacer()
-                        Tag(text: a.ready ? "พร้อม" : (a.auth == "needs_login" ? "ต้อง login" : "ไม่พบ CLI"),
+                        Tag(text: a.stateText,
                             tone: a.ready ? .ok : .warn)
                     }
                     ForEach(engine.accounts.filter { $0.agent == a.id }) { acc in
@@ -526,6 +560,7 @@ struct ProjectEditorSheet: View {
                             Spacer()
                             Button { project.folders.removeAll { $0 == f } } label: { Image(systemName: "minus.circle") }
                                 .buttonStyle(.borderless).help("เอาออกจากโปรเจกต์ (ไม่ลบไฟล์)")
+                                .accessibilityLabel("เอาโฟลเดอร์นี้ออก")
                         }
                     }
                 } header: {
@@ -544,8 +579,8 @@ struct ProjectEditorSheet: View {
             .scrollContentBackground(.hidden)
             Hairline()
             HStack {
-                Button("ลบโปรเจกต์") { onDelete(); dismiss() }.buttonStyle(QuietButtonStyle(danger: true))
-                    .help("ลบแค่รายการในแอป ไฟล์และ session ยังอยู่ครบ")
+                Button("เอาออกจากรายการ") { onDelete(); dismiss() }.buttonStyle(SecondaryButtonStyle())
+                Text("ไฟล์และ session ยังอยู่ครบ").font(Typo.caption).foregroundStyle(Palette.text3)
                 Spacer()
                 Button("ยกเลิก") { dismiss() }.buttonStyle(SecondaryButtonStyle())
                 Button("บันทึก") { onSave(project); dismiss() }

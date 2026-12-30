@@ -96,15 +96,7 @@ pub fn status_scoped(ws: &Path, scope: Option<&[String]>) -> Result<Status, Stri
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
-    let porcelain = git(ws, &["status", "--porcelain=v1", "-uall"])?;
-    let files = porcelain
-        .lines()
-        .filter(|l| l.len() > 3)
-        .map(|l| {
-            let path = l[3..].rsplit(" -> ").next().unwrap_or(&l[3..]).trim_matches('"').to_string();
-            FileChange { blocked: is_secret_path(&path), code: l[..2].to_string(), path }
-        })
-        .collect::<Vec<FileChange>>();
+    let files = changes(ws)?;
     let total = files.len();
     let files: Vec<FileChange> = match scope {
         Some(keep) => files.into_iter().filter(|f| in_scope(&f.path, keep)).collect(),
@@ -125,6 +117,31 @@ pub fn status_scoped(ws: &Path, scope: Option<&[String]>) -> Result<Status, Stri
 }
 
 /// `path` is one of `keep`, or lives under a directory entry of it.
+fn changes(ws: &Path) -> Result<Vec<FileChange>, String> {
+    let porcelain = git(ws, &["status", "--porcelain=v1", "-uall"])?;
+    Ok(porcelain
+        .lines()
+        .filter(|l| l.len() > 3)
+        .map(|l| {
+            let path = l[3..].rsplit(" -> ").next().unwrap_or(&l[3..]).trim_matches('"').to_string();
+            FileChange { blocked: is_secret_path(&path), code: l[..2].to_string(), path }
+        })
+        .collect())
+}
+
+/// Files of `diff` that the user's own repo has not committed yet; `None` when
+/// the folder is not a git repo. Cheap enough to ask after every turn
+/// (`status` also asks `gh` who is logged in).
+pub fn uncommitted(ws: &Path, diff: &str) -> Option<Vec<String>> {
+    let touched: Vec<String> = diff
+        .lines()
+        .filter(|l| l.starts_with("diff --git "))
+        .filter_map(|l| l.split_once(" b/").map(|(_, p)| p.to_string()))
+        .collect();
+    let files = changes(ws).ok()?;
+    Some(files.into_iter().map(|f| f.path).filter(|p| in_scope(p, &touched)).collect())
+}
+
 fn in_scope(path: &str, keep: &[String]) -> bool {
     keep.iter().any(|k| {
         let k = k.trim_end_matches('/');
@@ -157,7 +174,7 @@ pub fn suggest_message_with_goal(files: &[FileChange], goal: &str) -> String {
     } else if files.iter().all(|f| f.code.trim() == "??" || f.code.starts_with('A')) {
         "feat"
     } else {
-        "fix"
+        kind_of_goal(goal)
     };
     let scope = {
         // crates/<name>/… → <name>; apps/<name>/… → <name>; else first dir.
@@ -197,6 +214,25 @@ pub fn suggest_message_with_goal(files: &[FileChange], goal: &str) -> String {
     }
 }
 
+/// The type for edits to existing code, from what was asked for. "fix" claims
+/// something was broken, so it needs the request to say so.
+fn kind_of_goal(goal: &str) -> &'static str {
+    let goal = goal.to_lowercase();
+    let word = |list: &[&str]| goal.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| list.contains(&w));
+    let thai = |list: &[&str]| list.iter().any(|t| goal.contains(t));
+    if word(&["fix", "fixes", "fixed", "bug", "bugs", "broken", "crash", "crashes", "error", "fails"])
+        || thai(&["บั๊ก", "บัค", "แก้ไข", "พัง", "ค้าง", "ไม่ทำงาน", "ผิดพลาด"])
+    {
+        "fix"
+    } else if word(&["add", "adds", "create", "implement", "support", "new"]) || thai(&["เพิ่ม", "สร้าง", "รองรับ"]) {
+        "feat"
+    } else if word(&["refactor", "rename", "clean", "cleanup", "simplify"]) || thai(&["จัดระเบียบ", "เปลี่ยนชื่อ", "รีแฟกเตอร์"]) {
+        "refactor"
+    } else {
+        "chore"
+    }
+}
+
 /// Longest commit header (`type(scope): subject`) the draft produces.
 const SUBJECT_MAX: usize = 72;
 
@@ -215,7 +251,12 @@ fn goal_subject(goal: &str, budget: usize) -> Option<(String, Option<String>)> {
     let line = trim_end(line);
     let mut chars = line.chars();
     let first = chars.next()?;
-    let lowered: String = first.to_lowercase().chain(chars).collect();
+    // "API keys …" keeps its capitals; "Add …" does not.
+    let lowered: String = if chars.clone().next().is_some_and(char::is_uppercase) {
+        line.clone()
+    } else {
+        first.to_lowercase().chain(chars).collect()
+    };
     let budget = budget.max(20);
     let subject = if lowered.chars().count() <= budget {
         lowered.clone()
@@ -389,6 +430,19 @@ mod tests {
     }
 
     #[test]
+    fn uncommitted_is_what_the_session_changed_and_nobody_committed() {
+        let d = repo();
+        let diff = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-1\n+2\n";
+        std::fs::write(d.path().join("a.txt"), "2\n").unwrap();
+        std::fs::write(d.path().join("other.txt"), "x").unwrap();
+        assert_eq!(uncommitted(d.path(), diff).unwrap(), ["a.txt"]);
+        commit(d.path(), "feat: a", &["a.txt".into()]).unwrap();
+        assert!(uncommitted(d.path(), diff).unwrap().is_empty());
+        let plain = tempfile::tempdir().unwrap();
+        assert_eq!(uncommitted(plain.path(), diff), None);
+    }
+
+    #[test]
     fn scope_hides_files_the_session_did_not_touch() {
         let d = repo();
         std::fs::write(d.path().join("old.yml"), "x").unwrap();
@@ -435,7 +489,22 @@ mod tests {
         assert_eq!(suggest_message(&[f("README.md", " M")]), "docs: update README.md");
         assert_eq!(
             suggest_message(&[f("crates/chorus-core/src/a.rs", " M"), f("crates/chorus-core/src/b.rs", " M")]),
-            "fix(core): update a.rs, b.rs"
+            "chore(core): update a.rs, b.rs"
         );
+    }
+
+    #[test]
+    fn edits_are_a_fix_only_when_the_request_says_so() {
+        let edited = [FileChange { path: "a.js".into(), code: " M".into(), blocked: false }];
+        let kind = |goal: &str| suggest_message_with_goal(&edited, goal).split(':').next().unwrap().to_string();
+        assert_eq!(kind("เพิ่มส่วนลดให้ฟังก์ชัน total"), "feat");
+        assert_eq!(kind("Add a discount"), "feat");
+        assert_eq!(kind("แก้บั๊กราคารวม"), "fix");
+        assert_eq!(kind("Fix the total"), "fix");
+        assert_eq!(kind("rename total to sum"), "refactor");
+        assert_eq!(kind("ปรับสีปุ่ม"), "chore");
+        // "address" is not "add", "prefix" is not "fix".
+        assert_eq!(kind("address prefix"), "chore");
+        assert_eq!(suggest_message_with_goal(&edited, "API keys on the page"), "chore: API keys on the page");
     }
 }

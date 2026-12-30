@@ -52,6 +52,19 @@ enum Palette {
     static let synString = dyn(0x2E7D32, 0xA5D6A7)
     static let synFunc = dyn(0x1F5FD1, 0x82AAFF)
     static let synType = dyn(0xA35D00, 0xFFCB6B)
+
+    /// Colour of a `chorus_highlight` span; nil reads as plain text.
+    static func syntax(_ kind: Int) -> Color? {
+        switch kind {
+        case 0: synKeyword
+        case 1, 6: synType
+        case 2: synString
+        case 3: text3
+        case 4, 7: synFunc
+        case 5: synFunc
+        default: nil
+        }
+    }
 }
 
 extension NSColor {

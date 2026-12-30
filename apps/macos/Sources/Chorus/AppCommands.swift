@@ -32,7 +32,6 @@ enum AppCommand: Equatable {
     case nextEffort
     case compareAgents
     case sendReview
-    case openInEditor
     case systemMonitor
 
     /// Every command, for the uniqueness test and anyone listing shortcuts.
@@ -41,7 +40,7 @@ enum AppCommand: Equatable {
          .toggleSidebar, .toggleExplorer, .toggleInspector]
             + PanelTab.allCases.indices.map { .inspectorTab($0) }
             + [.toggleOrchestrator, .toggleLivePreview, .toggleTerminal, .toggleFocusMode,
-               .sendAndNew, .nextWaiting, .stop, .chooseModel, .nextEffort, .compareAgents, .sendReview, .openInEditor, .systemMonitor]
+               .sendAndNew, .nextWaiting, .stop, .chooseModel, .nextEffort, .compareAgents, .sendReview, .systemMonitor]
             + (0..<9).map { .openSession($0) }
     }
 
@@ -71,7 +70,6 @@ enum AppCommand: Equatable {
         case .nextEffort: KeyboardShortcut("e", modifiers: [.command, .shift])
         case .compareAgents: KeyboardShortcut("k", modifiers: [.command, .shift])
         case .sendReview: KeyboardShortcut(.return, modifiers: [.command, .shift])
-        case .openInEditor: KeyboardShortcut("e", modifiers: [.command, .option])
         // Placed above Minimize in the Window menu so it wins over the
         // system's ⌥⌘M "Minimize All" alternate.
         case .systemMonitor: KeyboardShortcut("m", modifiers: [.command, .option])
@@ -92,7 +90,6 @@ final class AppCommandCenter: ObservableObject {
     @Published var busy = false
     /// Sessions that cannot go on without the person.
     @Published var waiting = 0
-    @Published var fileOpen = false
     @Published var reviewVisible = false
     @Published var focusMode = false
 
@@ -106,52 +103,52 @@ struct ChorusCommands: Commands {
 
     var body: some Commands {
         CommandGroup(before: .windowSize) {
-            Button("System Monitor") { center.send(.systemMonitor) }
+            Button("การใช้เครื่อง") { center.send(.systemMonitor) }
                 .keyboardShortcut(AppCommand.systemMonitor.shortcut)
             Divider()
         }
 
         CommandGroup(replacing: .newItem) {
-            Button("New Session") { center.send(.newSession) }
+            Button("session ใหม่") { center.send(.newSession) }
                 .keyboardShortcut(AppCommand.newSession.shortcut)
         }
 
         CommandGroup(after: .textEditing) {
             Divider()
-            Button("Search All Sessions…") { center.send(.searchSessions) }
+            Button("ค้นทุก session…") { center.send(.searchSessions) }
                 .keyboardShortcut(AppCommand.searchSessions.shortcut)
         }
 
         CommandGroup(before: .toolbar) {
-            Button("Command Palette…") { center.send(.commandPalette) }
+            Button("ค้นหาหรือสั่งงาน…") { center.send(.commandPalette) }
                 .keyboardShortcut(AppCommand.commandPalette.shortcut)
             Divider()
-            Button("Toggle Projects Sidebar") { center.send(.toggleSidebar) }
+            Button("แถบโปรเจกต์") { center.send(.toggleSidebar) }
                 .keyboardShortcut(AppCommand.toggleSidebar.shortcut)
-            Button("Toggle Files") { center.send(.toggleExplorer) }
+            Button("ไฟล์") { center.send(.toggleExplorer) }
                 .keyboardShortcut(AppCommand.toggleExplorer.shortcut)
-            Button("Toggle Side Panel") { center.send(.toggleInspector) }
+            Button("แผงขวา") { center.send(.toggleInspector) }
                 .keyboardShortcut(AppCommand.toggleInspector.shortcut)
-            Menu("Side Panel Tab") {
+            Menu("หน้าในแผงขวา") {
                 ForEach(Array(PanelTab.allCases.enumerated()), id: \.offset) { i, tab in
                     Button(tab.title) { center.send(.inspectorTab(i)) }
                         .keyboardShortcut(AppCommand.inspectorTab(i).shortcut)
                 }
             }
             Divider()
-            Button("Sub-agents") { center.send(.toggleOrchestrator) }
+            Button("ทีม") { center.send(.toggleOrchestrator) }
                 .keyboardShortcut(AppCommand.toggleOrchestrator.shortcut)
-            Button("Live Preview") { center.send(.toggleLivePreview) }
+            Button("พรีวิว") { center.send(.toggleLivePreview) }
                 .keyboardShortcut(AppCommand.toggleLivePreview.shortcut)
-            Button("Toggle Terminal") { center.send(.toggleTerminal) }
+            Button("เทอร์มินัล") { center.send(.toggleTerminal) }
                 .keyboardShortcut(AppCommand.toggleTerminal.shortcut)
-            Button(center.focusMode ? "Exit Focus Mode" : "Focus Mode") { center.send(.toggleFocusMode) }
+            Button(center.focusMode ? "ออกจากโหมดจดจ่อ" : "โหมดจดจ่อ") { center.send(.toggleFocusMode) }
                 .keyboardShortcut(AppCommand.toggleFocusMode.shortcut)
             Divider()
         }
 
         CommandMenu("Session") {
-            Button("Next Session Waiting for You") { center.send(.nextWaiting) }
+            Button("ไป session ที่รอคุณ") { center.send(.nextWaiting) }
                 .keyboardShortcut(AppCommand.nextWaiting.shortcut)
                 .disabled(center.waiting == 0)
             Divider()
@@ -161,28 +158,25 @@ struct ChorusCommands: Commands {
             }
         }
 
-        CommandMenu("Chat") {
-            Button("Send and Start New Session") { center.send(.sendAndNew) }
+        CommandMenu("แชต") {
+            Button("ส่งแล้วเปิด session ใหม่") { center.send(.sendAndNew) }
                 .keyboardShortcut(AppCommand.sendAndNew.shortcut)
                 .disabled(!center.hasSession)
-            Button("Stop Turn") { center.send(.stop) }
+            Button("หยุด") { center.send(.stop) }
                 .keyboardShortcut(AppCommand.stop.shortcut)
                 .disabled(!center.busy)
             Divider()
-            Button("Choose Agent and Model…") { center.send(.chooseModel) }
+            Button("เลือก agent และโมเดล…") { center.send(.chooseModel) }
                 .keyboardShortcut(AppCommand.chooseModel.shortcut)
-            Button("Next Thinking Level") { center.send(.nextEffort) }
+            Button("เปลี่ยนระดับการคิด") { center.send(.nextEffort) }
                 .keyboardShortcut(AppCommand.nextEffort.shortcut)
-            Button("Compare Agents…") { center.send(.compareAgents) }
+            Button("เทียบ agent…") { center.send(.compareAgents) }
                 .keyboardShortcut(AppCommand.compareAgents.shortcut)
                 .disabled(!center.canCompare || center.busy)
             Divider()
-            Button("Send Review Comments to Agent") { center.send(.sendReview) }
+            Button("ส่งคอมเมนต์ให้ agent") { center.send(.sendReview) }
                 .keyboardShortcut(AppCommand.sendReview.shortcut)
                 .disabled(!center.reviewVisible)
-            Button("Open File in External Editor") { center.send(.openInEditor) }
-                .keyboardShortcut(AppCommand.openInEditor.shortcut)
-                .disabled(!center.fileOpen)
         }
     }
 }

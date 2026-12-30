@@ -18,7 +18,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 /// Maximum allowable request body size (1 MB).
-const MAX_BODY_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Bound allocations before reading untrusted request lines and headers.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// Connection read timeout for standard requests.
@@ -163,31 +163,30 @@ pub fn write_error<W: Write>(w: &mut W, code: u16, msg: &str) -> std::io::Result
     write_json(w, code, &json!({ "ok": false, "error": msg }))
 }
 
-/// Handle a single incoming client connection.
-pub fn handle_client(
-    mut stream: DaemonStream,
-    conn: Arc<Mutex<Connection>>,
-    interactions: InteractionManager,
-    broadcaster: EventBroadcaster,
-    lifecycle: LifecycleManager,
-    pairing: PairingManager,
-) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(DEFAULT_TIMEOUT))?;
-    stream.set_write_timeout(Some(DEFAULT_TIMEOUT))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
+/// What came before the body.
+pub(crate) enum Head {
+    /// The client hung up without asking anything.
+    Closed,
+    Bad(u16, &'static str),
+    /// The request, its body still unread, and how long that body says it is.
+    Ok(HttpRequest, usize),
+}
 
+/// Read the request line and headers. The caller decides who is asking before
+/// it reads the body.
+pub(crate) fn read_head(reader: &mut impl BufRead) -> std::io::Result<Head> {
     // Read request line
     let mut req_line = String::new();
-    if Read::by_ref(&mut reader)
+    if Read::by_ref(reader)
         .take((MAX_HEADER_BYTES + 1) as u64)
         .read_line(&mut req_line)?
         == 0
     {
-        return Ok(()); // Client closed
+        return Ok(Head::Closed);
     }
     let mut header_bytes = req_line.len();
     if header_bytes > MAX_HEADER_BYTES {
-        return write_error(&mut stream, 431, "Request headers exceed limit");
+        return Ok(Head::Bad(431, "Request headers exceed limit"));
     }
 
     let req_line = req_line.trim_end();
@@ -195,7 +194,7 @@ pub fn handle_client(
     let method = parts.next().unwrap_or("").to_uppercase();
     let full_path = parts.next().unwrap_or("/").to_string();
     if !matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) || parts.next().is_some() {
-        return write_error(&mut stream, 400, "Invalid request line");
+        return Ok(Head::Bad(400, "Invalid request line"));
     }
 
     let (path, query_params) = if let Some(idx) = full_path.find('?') {
@@ -211,16 +210,16 @@ pub fn handle_client(
     loop {
         let mut line = String::new();
         let remaining = MAX_HEADER_BYTES - header_bytes;
-        if Read::by_ref(&mut reader)
+        if Read::by_ref(reader)
             .take((remaining + 1) as u64)
             .read_line(&mut line)?
             == 0
         {
-            return write_error(&mut stream, 400, "Incomplete request headers");
+            return Ok(Head::Bad(400, "Incomplete request headers"));
         }
         header_bytes += line.len();
         if header_bytes > MAX_HEADER_BYTES {
-            return write_error(&mut stream, 431, "Request headers exceed limit");
+            return Ok(Head::Bad(431, "Request headers exceed limit"));
         }
         let line = line.trim_end();
         if line.is_empty() {
@@ -230,22 +229,43 @@ pub fn handle_client(
             let key = k.trim().to_lowercase();
             let val = v.trim().to_string();
             if headers.contains_key(&key) {
-                return write_error(&mut stream, 400, "Duplicate request header");
+                return Ok(Head::Bad(400, "Duplicate request header"));
             }
             if key == "content-length" {
                 content_length = match val.parse() {
                     Ok(length) => length,
-                    Err(_) => return write_error(&mut stream, 400, "Invalid Content-Length"),
+                    Err(_) => return Ok(Head::Bad(400, "Invalid Content-Length")),
                 };
             }
             if key == "transfer-encoding" {
-                return write_error(&mut stream, 400, "Transfer-Encoding is unsupported");
+                return Ok(Head::Bad(400, "Transfer-Encoding is unsupported"));
             }
             headers.insert(key, val);
         } else {
-            return write_error(&mut stream, 400, "Invalid request header");
+            return Ok(Head::Bad(400, "Invalid request header"));
         }
     }
+    Ok(Head::Ok(HttpRequest { method, path, query_params, headers, body: Vec::new() }, content_length))
+}
+
+/// Handle a single incoming client connection.
+pub fn handle_client(
+    mut stream: DaemonStream,
+    conn: Arc<Mutex<Connection>>,
+    interactions: InteractionManager,
+    broadcaster: EventBroadcaster,
+    lifecycle: LifecycleManager,
+    pairing: PairingManager,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(DEFAULT_TIMEOUT))?;
+    stream.set_write_timeout(Some(DEFAULT_TIMEOUT))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let (mut req, content_length) = match read_head(&mut reader)? {
+        Head::Closed => return Ok(()),
+        Head::Bad(code, why) => return write_error(&mut stream, code, why),
+        Head::Ok(req, len) => (req, len),
+    };
+    let HttpRequest { method, path, headers, .. } = &req;
 
     // Browser content has no authority to call the native control surface.
     if headers.contains_key("origin") {
@@ -277,22 +297,13 @@ pub fn handle_client(
     }
 
     // Read body if present
-    let mut body = Vec::new();
     if content_length > 0 {
         if content_length > MAX_BODY_BYTES {
             return write_error(&mut stream, 413, "Request body exceeds 1 MB limit");
         }
-        body.resize(content_length, 0);
-        reader.read_exact(&mut body)?;
+        req.body.resize(content_length, 0);
+        reader.read_exact(&mut req.body)?;
     }
-
-    let req = HttpRequest {
-        method,
-        path,
-        query_params,
-        headers,
-        body,
-    };
 
     dispatch_request(
         stream,

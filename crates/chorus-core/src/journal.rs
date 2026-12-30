@@ -24,13 +24,55 @@ pub const INTENT_DONE: &str = "chorus:intent-done ";
 pub const COMPARE: &str = "chorus:compare ";
 /// Body prefix of a cross-provider review (R6a).
 pub const REVIEW: &str = "chorus:review ";
+/// Body prefix of something the person was asked and what they said.
+pub const ASKED: &str = "chorus:asked ";
+
+/// Body prefix of a site outside this machine the agent read in the browser:
+/// what marks the turn as one that holds text the person did not write.
+pub const BROWSED: &str = "chorus:browsed ";
 
 /// Whether a `Decision` body is bookkeeping written by Chorus rather than a
 /// decision someone took. Readers that fold decisions into "done" skip these.
 pub fn is_marker(body: &str) -> bool {
-    [INTENT, INTENT_DONE, COMPARE, REVIEW]
+    [INTENT, INTENT_DONE, COMPARE, REVIEW, ASKED, BROWSED]
         .iter()
         .any(|p| body.starts_with(p))
+}
+
+/// A prompt the person answered, for the thread: the tool result only holds
+/// the agent's side of it, and a permission leaves no trace at all.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct Asked<'a> {
+    /// `question`, `variants`, `secret`, `permission` or `computer`.
+    pub kind: &'a str,
+    pub agent: &'a str,
+    /// The question, the command, the variable's name.
+    pub title: &'a str,
+    pub reason: &'a str,
+    /// The call a permission was about, to find it in the thread.
+    pub tool: &'a str,
+    pub options: Vec<String>,
+    pub chosen: Option<usize>,
+    /// What the person said; for a permission `once`, `session` or `deny`, for
+    /// a secret `once`, `project` or `all`. Empty = closed without an answer.
+    pub answer: &'a str,
+    /// Exactly what the agent was told. Empty when it only got yes or no.
+    pub sent: &'a str,
+}
+
+/// Record it. Best effort: the agent already has its answer, and a store
+/// without this session (a test, an outside agent) has no thread to show it in.
+pub fn note_asked(conn: &rusqlite::Connection, sess: i64, asked: &Asked) {
+    let Ok(json) = serde_json::to_string(asked) else { return };
+    let body = format!("{ASKED}{}", crate::secrets::user_vault().mask(&json).text);
+    let Ok(who) = crate::actor::intern(conn, "chorus", "system") else { return };
+    let _ = crate::ledger::append(conn, &crate::NewEvent::new(sess, EventKind::Decision, who, body));
+}
+
+/// The browser was on `host`, which is not this machine.
+pub fn note_browsed(conn: &rusqlite::Connection, sess: i64, host: &str) {
+    let Ok(who) = crate::actor::intern(conn, "chorus", "system") else { return };
+    let _ = crate::ledger::append(conn, &crate::NewEvent::new(sess, EventKind::Decision, who, format!("{BROWSED}{host}")));
 }
 
 /// What an effectful tool call does to the world.
@@ -321,6 +363,8 @@ mod tests {
         assert!(is_marker(&done_body(1, true)));
         assert!(is_marker("chorus:compare {}"));
         assert!(is_marker("chorus:review {}"));
+        assert!(is_marker("chorus:asked {}"));
+        assert!(is_marker("chorus:browsed e.com"));
         assert!(!is_marker("use pnpm, not npm"));
     }
 

@@ -38,6 +38,7 @@ struct RootView: View {
         .navigationTitle(title)
         .navigationSubtitle(subtitle)
         .toolbar { toolbar }
+        .toolbarBackground(Palette.window, for: .windowToolbar)
         .frame(minWidth: 900, minHeight: 600)
         .background(Palette.window)
         .tint(Palette.accent)
@@ -53,11 +54,13 @@ struct RootView: View {
         .onChange(of: engine.sessionID) { _, _ in syncCommands() }
         .onChange(of: engine.busy) { _, _ in syncCommands() }
         .onChange(of: engine.draft != nil) { _, _ in syncCommands() }
+        .onChange(of: engine.current.notes) { _, _ in syncCommands() }
         .onChange(of: engine.attention) { _, waiting in
             NSApp.dockTile.badgeLabel = waiting.isEmpty ? nil : "\(waiting.count)"
             syncCommands()
         }
         .onChange(of: engine.diffFiles.isEmpty) { _, none in if !none { shell.offerPanel(.changes) } }
+        .onReceive(engine.current.browser.$opened.dropFirst()) { _ in shell.offerPanel(.preview) }
         .onChange(of: engine.current.subagents.isEmpty) { _, none in if !none { shell.offerPanel(.subagents) } }
         .onChange(of: engine.agents) { _, _ in shell.syncModel(); engine.refreshModels() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -134,7 +137,7 @@ struct RootView: View {
                     .disabled(engine.sessionID < 0 || engine.agents.filter(\.ready).count < 2)
                 Button { shell.runCompare() } label: { Label("เทียบ agent… (⇧⌘K)", systemImage: "rectangle.split.2x1") }
                     .disabled(engine.agents.filter(\.ready).count < 2 || !shell.canCompare || shell.comparing)
-                Button { open(.ship) } label: { Label("Commit & PR…", systemImage: ShellTool.ship.symbol) }
+                Button { open(.ship) } label: { Label("Commit…", systemImage: ShellTool.ship.symbol) }
                     .disabled(shell.workspace.isEmpty)
                 Divider()
                 Button { withAnimation(.snappy) { shell.showTerminal.toggle() } } label: {
@@ -144,13 +147,13 @@ struct RootView: View {
                 Button { engine.showMemoryCenter = true } label: { Label("ความจำ…", systemImage: "brain") }
                     .disabled(engine.switching)
                 Button { open(.search) } label: { Label("ค้นทุก session… (⇧⌘F)", systemImage: "magnifyingglass") }
-                Button { open(.monitor) } label: { Label("System Monitor (⌥⌘M)", systemImage: ShellTool.monitor.symbol) }
+                Button { open(.monitor) } label: { Label("การใช้เครื่อง (⌥⌘M)", systemImage: ShellTool.monitor.symbol) }
                 Divider()
                 Button { RootView.openSettings() } label: { Label("ตั้งค่า… (⌘,)", systemImage: "gearshape") }
             } label: {
                 Label("เพิ่มเติม", systemImage: "ellipsis.circle")
             }
-            .help("ส่งงานต่อ · เทียบ · Commit & PR · เทอร์มินัล · ความจำ")
+            .help("ส่งงานต่อ · เทียบ · Commit · เทอร์มินัล · ความจำ")
 
             Button { shell.showPanel.toggle() } label: {
                 Label("แผงขวา", systemImage: "sidebar.right")
@@ -160,7 +163,7 @@ struct RootView: View {
                         }
                     }
             }
-            .help("แผงขวา: ที่แก้ไข ไฟล์ พรีวิว งานย่อย (⌥⌘I)")
+            .help("แผงขวา: สรุปงานของ session นี้ (⌥⌘I)")
         }
     }
 
@@ -173,6 +176,7 @@ struct RootView: View {
         c.hasSession = engine.sessionID >= 0 || engine.draft != nil
         c.busy = engine.busy
         c.waiting = engine.attention.count
+        c.reviewVisible = !engine.current.notes.comments.isEmpty
         c.canCompare = shell.canCompare && engine.agents.filter(\.ready).count > 1
     }
 
@@ -198,7 +202,15 @@ struct RootView: View {
         case .nextWaiting: shell.openNextWaiting()
         case .chooseModel: shell.showPalette = true
         case .nextEffort: shell.cycleEffort()
-        default: break
+        case .sendReview: shell.sendReview()
+        // Only the conversation; the panel comes back with the sidebar.
+        case .toggleFocusMode:
+            let c = AppCommandCenter.shared
+            c.focusMode.toggle()
+            withAnimation(.snappy) {
+                columns = c.focusMode ? .detailOnly : .all
+                if c.focusMode { shell.showPanel = false; shell.showTerminal = false }
+            }
         }
     }
 }
@@ -216,10 +228,10 @@ enum ShellTool: String, Identifiable {
 
     var title: String {
         switch self {
-        case .ship: "Commit & PR"
+        case .ship: "Commit"
         case .terminal: "เทอร์มินัล"
         case .search: "ค้นทุก session"
-        case .monitor: "System Monitor"
+        case .monitor: "การใช้เครื่อง"
         }
     }
 

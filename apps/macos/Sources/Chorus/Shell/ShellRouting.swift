@@ -28,8 +28,7 @@ extension ShellModel {
                 attachments: send.attachments)
             return
         }
-        let autoRoute = defaults.object(forKey: "chorus.autoRoute") as? Bool ?? true
-        guard c.sessionMode == .autoRoute, autoRoute, !send.explicitAgent else {
+        guard c.sessionMode == .autoRoute, !send.explicitAgent else {
             engine.recordLearnedRoute(
                 workspace: rt.folder, prompt: send.text, model: send.model,
                 agent: agent(for: send.model)?.id ?? "agent",
@@ -63,6 +62,7 @@ extension ShellModel {
               let taskJSON = String(data: taskData, encoding: .utf8),
               let candidatesJSON = String(data: candidatesData, encoding: .utf8),
               !routerModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if send.remote { return dispatch(send.model, send.text, in: rt) }
             c.reviewModel = send.model
             c.pendingRoute = PendingRoute(send: send, reason: "ตั้งค่าโมเดล router ในตั้งค่าก่อน หรือเลือกโมเดลเอง")
             return
@@ -90,6 +90,9 @@ extension ShellModel {
                     preset: rt.routePresetLabel, reason: reason)
                 // The router's own pick is not learned: only overrides are.
                 self.dispatch(chosen.1, send.text, in: rt, attachments: send.attachments, agentOverride: chosen.2)
+            } else if send.remote {
+                c.routeStatus = nil
+                self.dispatch(send.model, send.text, in: rt)
             } else {
                 c.routeStatus = nil
                 c.reviewModel = send.model
@@ -182,35 +185,41 @@ extension ShellModel {
         let id = UUID()
         let title: String
         let icon: String
+        var key: String?
+        /// Left out of the list ⌘K opens with; typing finds it.
+        var whenSearched = false
         let run: () -> Void
     }
 
     func paletteItems(openTool: @escaping (ShellTool) -> Void) -> [PaletteItem] {
         var items: [PaletteItem] = []
-        for a in engine.agents where a.ready {
-            items.append(.init(title: "สลับไปใช้ \(a.label)", icon: "person.crop.circle") { self.choose(a.defaultModel) })
-        }
-        items.append(.init(title: "session ใหม่", icon: "square.and.pencil") { self.newSession() })
-        items.append(.init(title: "เทียบ agent", icon: "square.split.2x1") { self.runCompare() })
-        if engine.sessionID >= 0 {
-            items.append(.init(title: "Snapshot ตอนนี้", icon: "camera") { self.engine.current.snapshot() })
-        }
-        for t in PanelTab.allCases where t != .rewind {
-            items.append(.init(title: "แผงขวา · \(t.title)", icon: t.symbol) { self.openPanel(t) })
-        }
         if !waitingRows.isEmpty {
             items.append(.init(title: "ไป session ที่รอคุณ", icon: "hand.raised") { self.openNextWaiting() })
         }
-        items.append(.init(title: "เทอร์มินัล", icon: "terminal") { self.showTerminal.toggle() })
-        items.append(.init(title: "ส่งไม้…", icon: "arrow.left.arrow.right") { self.showHandoff = true })
-        items.append(.init(title: "ย้อนเวลา (checkpoint)", icon: "clock.arrow.circlepath") {
-            self.openPanel(.rewind)
-        })
-        for t in [ShellTool.ship, .monitor] {
-            items.append(.init(title: t.title, icon: t.symbol) { openTool(t) })
+        items.append(.init(title: "session ใหม่", icon: "square.and.pencil", key: "⌘N") { self.newSession() })
+        items.append(.init(title: "ค้นในเนื้อหาทุก session", icon: "magnifyingglass", key: "⇧⌘F") { self.showSearch = true })
+        if engine.sessionID >= 0 {
+            items.append(.init(title: "ส่งงานต่อให้ agent อื่น…", icon: "arrow.left.arrow.right") { self.showHandoff = true })
+            items.append(.init(title: "ย้อนกลับไปก่อนหน้านี้", icon: "clock.arrow.circlepath") { self.openPanel(.rewind) })
+            items.append(.init(title: "บันทึกจุดย้อนกลับ", icon: "bookmark", whenSearched: true) { self.engine.current.snapshot() })
         }
-        items.append(.init(title: "ค้นทุก session", icon: "magnifyingglass") { self.showSearch = true })
-        items.append(.init(title: "ตั้งค่า", icon: "gearshape") { ShellRoot.openSettings() })
+        if let key = selection {
+            items.append(.init(title: "เปลี่ยนชื่อ session นี้…", icon: "pencil", whenSearched: true) { self.renaming = key })
+        }
+        if let p = projects.projects.first(where: { $0.folders.contains(workspace) }) {
+            items.append(.init(title: "แก้ไขโปรเจกต์ \(p.name)…", icon: "folder.badge.gearshape", whenSearched: true) { self.editingProject = p })
+        }
+        if engine.uncommitted?.isEmpty == false {
+            items.append(.init(title: "Commit…", icon: ShellTool.ship.symbol) { openTool(.ship) })
+        }
+        items.append(.init(title: "ถาม agent ทุกตัวแล้วเทียบ", icon: "square.split.2x1", whenSearched: true) { self.runCompare() })
+        for t in PanelTab.allCases where t != .rewind {
+            items.append(.init(title: "เปิด\(t.title)", icon: t.symbol, whenSearched: true) { self.openPanel(t) })
+        }
+        items.append(.init(title: "เทอร์มินัล", icon: "terminal", whenSearched: true) { self.showTerminal.toggle() })
+        items.append(.init(title: "ความจำทั้งหมด…", icon: "brain", whenSearched: true) { self.engine.showMemoryCenter = true })
+        items.append(.init(title: ShellTool.monitor.title, icon: ShellTool.monitor.symbol, whenSearched: true) { openTool(.monitor) })
+        items.append(.init(title: "ตั้งค่า", icon: "gearshape", key: "⌘,") { ShellRoot.openSettings() })
         return items
     }
 
@@ -238,7 +247,7 @@ extension ShellModel {
         var out: [Suggestion] = []
         let current = agent(for: composer.model)?.id ?? ""
         for a in engine.agents where a.ready && a.id != current && engine.sessionID >= 0 {
-            out.append(.init(title: "/handoff \(a.id)", detail: "ส่งงานต่อให้ \(a.label) พร้อม brief",
+            out.append(.init(title: "/handoff \(a.id)", detail: "ส่งงานต่อให้ \(a.label)",
                              icon: "arrowshape.turn.up.right.fill") {
                 self.engine.current.handoffAuto(to: a.id, level: 2)
             })

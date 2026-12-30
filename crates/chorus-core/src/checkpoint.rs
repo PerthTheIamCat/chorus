@@ -546,6 +546,9 @@ impl Checkpoint {
     /// contains. Used by per-hunk diff review to reject a selection without
     /// touching the rest. The patch must be a valid unified diff.
     pub fn apply_reverse(&self, patch: &str) -> Result<()> {
+        // `--recount` reads blank lines after the last hunk as context that the
+        // file does not have. Real context lines start with a space.
+        let patch = format!("{}\n", patch.trim_end_matches('\n'));
         let mut child = Command::new("git")
             .arg("--git-dir")
             .arg(&self.git_dir)

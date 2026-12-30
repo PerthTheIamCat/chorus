@@ -206,22 +206,35 @@ pub fn call(conn: &Connection, sess: i64, agent: &str, args: &Value) -> Result<V
             .into());
     }
     let ask = asker(conn, sess).ok_or("no one is available to answer right now; decide yourself and say what you assumed")?;
-    let text = match ask(&q) {
-        Some(a) => {
-            let a: String = a.trim().chars().take(MAX_ANSWER).collect();
-            if a.is_empty() {
-                "The user closed the question without answering. Do not ask again; \
-                 decide yourself and say what you assumed."
-                    .to_string()
-            } else {
-                let masked = crate::secrets::user_vault().mask(&a).text;
-                format!("User answered: {masked}")
-            }
-        }
-        None => "The user closed the question without answering. Do not ask again; \
-                 decide yourself and say what you assumed."
-            .to_string(),
+    let answer: String = ask(&q)
+        .map(|a| a.trim().chars().take(MAX_ANSWER).collect())
+        .unwrap_or_default();
+    // Which option it was, before masking can change its text.
+    let chosen = q.options.iter().position(|o| *o == answer);
+    let answer = crate::secrets::user_vault().mask(&answer).text;
+    let text = if answer.is_empty() {
+        "The user closed the question without answering. Do not ask again; \
+         decide yourself and say what you assumed."
+            .to_string()
+    } else {
+        // With the question: the next agent reads this result, not the call.
+        format!("User answered: {answer}\n(to: {})", q.question)
     };
+    crate::journal::note_asked(
+        conn,
+        sess,
+        &crate::journal::Asked {
+            kind: "question",
+            agent,
+            title: &q.question,
+            reason: &q.reason,
+            options: q.options.clone(),
+            chosen,
+            answer: &answer,
+            sent: &text,
+            ..Default::default()
+        },
+    );
     Ok(json!({ "content": [{ "type": "text", "text": text }] }))
 }
 
@@ -289,7 +302,7 @@ mod tests {
         assert!(available(&conn, 7));
         assert!(!available(&conn, 8), "scoped to the session");
         let r = call(&conn, 7, "claude", &json!({"question":"เลือกอันไหน","options":["หนึ่ง","สอง"]})).unwrap();
-        assert_eq!(r["content"][0]["text"], "User answered: ใช้ตัวที่สอง");
+        assert_eq!(r["content"][0]["text"], "User answered: ใช้ตัวที่สอง\n(to: เลือกอันไหน)");
         let q = seen.lock().unwrap().clone().unwrap();
         assert_eq!(q.options, vec!["หนึ่ง", "สอง"]);
         assert_eq!(q.agent, "claude");
@@ -300,5 +313,26 @@ mod tests {
 
         set_asker(&conn, 7, None);
         assert!(!available(&conn, 7));
+    }
+
+    #[test]
+    fn the_thread_keeps_what_was_asked_and_chosen() {
+        std::env::set_var("CHORUS_SECRETS_BACKEND", "memory");
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&d.path().join("s.db")).unwrap();
+        let conn = store.conn();
+        let sess = crate::ledger::new_session(conn, "t", "/tmp").unwrap();
+        set_asker(conn, sess, Some(Arc::new(|_: &Question| Some("สอง".into()))));
+        call(conn, sess, "codex", &json!({"question":"เลือกอันไหน","reason":"ไม่รู้","options":["หนึ่ง","สอง"]})).unwrap();
+        set_asker(conn, sess, None);
+        let events = crate::ledger::history(conn, sess, 10).unwrap();
+        let body = crate::ledger::body(conn, events.last().unwrap()).unwrap();
+        assert!(crate::journal::is_marker(&body), "{body}");
+        let v: Value = serde_json::from_str(body.strip_prefix(crate::journal::ASKED).unwrap()).unwrap();
+        assert_eq!(v["kind"], "question");
+        assert_eq!(v["agent"], "codex");
+        assert_eq!(v["chosen"], 1);
+        assert_eq!(v["options"][0], "หนึ่ง");
+        assert!(v["sent"].as_str().unwrap().starts_with("User answered: สอง"));
     }
 }

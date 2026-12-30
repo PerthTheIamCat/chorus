@@ -147,6 +147,34 @@ fn a_stopped_session_can_work_again() {
     assert_eq!(relay(s, "and again").join().unwrap().as_deref(), Ok("end_turn"));
 }
 
+/// What the agent said and did before Stop is on disk, so it stays in the
+/// thread, and the next agent is told the turn was cut off.
+#[test]
+fn a_stopped_turn_keeps_what_the_agent_had_done() {
+    let _g = serial();
+    let (dir, db) = project();
+    let s = Session::create(&db, dir.path(), "s").unwrap().with_bridge(bridge(&[]));
+    let id = s.session_id();
+    let said: Arc<Mutex<String>> = Default::default();
+    let sink = said.clone();
+    chorus_cli::set_push_sink(Some(Box::new(move |p: &chorus_cli::Push| {
+        if p.kind == "tool" {
+            sink.lock().unwrap().push_str(p.text);
+        }
+    })));
+    let t = relay(s, "MOCK_HANG");
+    wait_until("the tool call", || said.lock().unwrap().contains("Run half"));
+    chorus_cli::stop_session(&db, id).unwrap();
+    assert!(t.join().unwrap().unwrap_err().contains(turns::STOPPED));
+    chorus_cli::set_push_sink(None);
+
+    let texts = body_texts(&db, id);
+    let at = |what: &str| texts.iter().position(|t| t.contains(what)).unwrap_or_else(|| panic!("no {what}: {texts:?}"));
+    assert!(at("MOCK_HANG") < at("ทำไปแล้วครึ่งหนึ่ง"));
+    assert!(at("ทำไปแล้วครึ่งหนึ่ง") < at("Run half"));
+    assert_eq!(at("คุณหยุดเทิร์นนี้"), texts.len() - 1, "{texts:?}");
+}
+
 /// Stop while the agent waits for a permission answer: the shell closes the
 /// card with a No, which must read as "stopped", not as refusing the edits.
 #[test]

@@ -32,33 +32,30 @@ struct CommandPalette: View {
     }
 
     private var rows: [Row] {
+        let q = query.trimmingCharacters(in: .whitespaces)
         var out: [Row] = []
-        let a = shell.paletteItems { openTool($0) }
-        for item in a {
-            out.append(Row(section: "คำสั่ง", title: item.title, icon: item.icon, run: item.run))
+        // What people open this for most: a session, then something to do.
+        let sessions = shell.projects.projects.flatMap(shell.rows(of:))
+            .filter { $0.session.events > 0 && $0.key != shell.selection }
+            .sorted { ($0.session.started_ms + $0.session.last_ms) > ($1.session.started_ms + $1.session.last_ms) }
+        for r in q.isEmpty ? Array(sessions.prefix(5)) : sessions {
+            out.append(Row(section: q.isEmpty ? "session ล่าสุด" : "session", title: shell.title(of: r.session),
+                           provider: r.session.agents.first ?? "", meta: (r.folder as NSString).lastPathComponent,
+                           tag: r.id) { shell.open(r.key) })
         }
-        // paletteItems already lists "use <agent>" rows; drop them there and keep
-        // these, which carry the provider icon and quota.
-        let agentTitles = Set(engine.agents.map { "สลับไปใช้ \($0.label)" })
-        out.removeAll { agentTitles.contains($0.title) }
-        for agent in engine.agents where agent.ready {
-            out.append(Row(section: "สลับไปใช้", title: "เทิร์นถัดไปให้ \(agent.label)", provider: agent.id,
+        for item in shell.paletteItems(openTool: openTool) where !q.isEmpty || !item.whenSearched {
+            out.append(Row(section: "คำสั่ง", title: item.title, icon: item.icon, key: item.key, run: item.run))
+        }
+        let current = shell.agent(for: shell.model)?.id
+        for agent in engine.agents where agent.ready && agent.id != current {
+            out.append(Row(section: "เปลี่ยน agent", title: "ใช้ \(agent.label) กับข้อความถัดไป", provider: agent.id,
                            meta: quota(agent.id)) { shell.choose(agent.defaultModel) })
         }
-        for f in shell.projects.projects.flatMap(\.folders) {
-            for s in shell.sessions(in: f).prefix(30) {
-                out.append(Row(section: "Session", title: shell.title(of: s), provider: s.agents.first,
-                               meta: (f as NSString).lastPathComponent, tag: "\(f)#\(s.id)") { shell.open(SessionKey(folder: f, id: s.id)) })
-            }
+        guard !q.isEmpty else { return out }
+        for f in shell.fileIndex.match(q, limit: 6) {
+            out.append(Row(section: "ไฟล์", title: f, icon: "doc.text") { shell.text += "@\(f) " })
         }
-        if !query.isEmpty {
-            for f in shell.fileIndex.match(query, limit: 6) {
-                out.append(Row(section: "ไฟล์", title: f, icon: "doc.text") { shell.text += "@\(f) " })
-            }
-        }
-        let q = query.trimmingCharacters(in: .whitespaces)
-        return q.isEmpty ? out.filter { $0.section != "Session" || out.firstIndex(where: { $0.section == "Session" }) != nil }.prefix(40).map { $0 }
-            : out.filter { $0.title.localizedCaseInsensitiveContains(q) || $0.meta.localizedCaseInsensitiveContains(q) }
+        return Array(out.filter { $0.title.localizedCaseInsensitiveContains(q) || $0.meta.localizedCaseInsensitiveContains(q) }.prefix(60))
     }
 
     var body: some View {
@@ -94,6 +91,7 @@ struct CommandPalette: View {
                                         Text(r.title).font(.system(size: 13.5)).foregroundStyle(Palette.text).lineLimit(1)
                                         Spacer()
                                         Text(r.meta).font(Typo.tiny).foregroundStyle(Palette.text3)
+                                        if let k = r.key { Kbd(k) }
                                         if i == index { Text("↩").font(Typo.tiny).foregroundStyle(Palette.text3) }
                                     }
                                 }
@@ -101,10 +99,19 @@ struct CommandPalette: View {
                             }
                         }
                         .padding(8)
+                        if list.isEmpty {
+                            VStack(spacing: 8) {
+                                Text("ไม่เจอ “\(query)”").foregroundStyle(Palette.text2)
+                                Button("ค้นในเนื้อหาของทุก session") { dismiss(); shell.showSearch = true }
+                                    .buttonStyle(SecondaryButtonStyle(small: true))
+                            }
+                            .frame(maxWidth: .infinity).padding(.vertical, 24)
+                        }
                     }
                     .onChange(of: index) { _, i in if list.indices.contains(i) { proxy.scrollTo(list[i].id) } }
                 }
-                .frame(maxHeight: 460)
+                // As tall as the results, so a short list has no hole under it.
+                .frame(height: list.isEmpty ? 110 : min(460, CGFloat(list.count) * 41 + CGFloat(Set(list.map(\.section)).count) * 34 + 16))
                 Hairline()
                 HStack(spacing: 16) {
                     HStack(spacing: 4) { Kbd("↑↓"); Text("เลื่อน") }
@@ -157,7 +164,7 @@ struct WelcomeView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 72, height: 72)
                         Text("หลาย agent · บริบทเดียว").font(.system(size: 28, weight: .semibold))
-                        Text("เลือกโฟลเดอร์แล้วสั่งงานได้เลย ตัวไหนติดลิมิต Chorus ส่งไม้ให้ตัวถัดไปพร้อมทุกอย่างที่คุยมา")
+                        Text("เลือกโฟลเดอร์แล้วสั่งงานได้เลย ตัวไหนติดลิมิต Chorus ส่งงานให้ตัวถัดไปพร้อมทุกอย่างที่คุยมา")
                             .font(.system(size: 15)).foregroundStyle(Palette.text2).lineSpacing(3)
                     }
                     HStack(spacing: 16) {
@@ -189,8 +196,8 @@ struct WelcomeView: View {
                     }
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text("วงของคุณบนเครื่องนี้").font(Typo.headline)
-                            Text("\(engine.agents.filter(\.ready).count) พร้อม · ตรวจแค่ว่ามีไฟล์ login ไม่อ่านค่า")
+                            Text("agent บนเครื่องนี้").font(Typo.headline)
+                            Text("พร้อมใช้ \(engine.agents.filter(\.ready).count) จาก \(engine.agents.count)")
                                 .font(Typo.caption).foregroundStyle(Palette.text3)
                         }
                         VStack(spacing: 0) {
@@ -199,13 +206,16 @@ struct WelcomeView: View {
                                 HStack(spacing: 12) {
                                     ProviderAvatar(provider: a.id, size: 26)
                                     Text(a.label).font(.system(size: 13, weight: .medium)).frame(width: 110, alignment: .leading)
-                                    Text(a.ready ? a.detail : a.auth == "needs_login" ? "ยังไม่ได้ login" : (a.hint.isEmpty ? a.detail : a.hint))
-                                        .font(Typo.caption).foregroundStyle(Palette.text3).lineLimit(1)
+                                    if !a.ready { Text(a.detail).font(Typo.caption).foregroundStyle(Palette.text3).lineLimit(1) }
                                     Spacer()
                                     if a.ready { Tag(text: "พร้อม", tone: .ok, symbol: "checkmark") }
                                     else if a.auth == "needs_login" {
                                         LoginControl(agent: a.id, terminal: a.hint).buttonStyle(SecondaryButtonStyle(small: true))
-                                    } else { Tag(text: "ไม่พบ CLI", tone: .warn) }
+                                    } else {
+                                        Button("ติดตั้ง…") { engine.runLoginCommand(a.hint) }
+                                            .buttonStyle(SecondaryButtonStyle(small: true))
+                                            .help("เปิด Terminal พร้อมคำสั่ง \(a.hint)")
+                                    }
                                 }
                                 .padding(.horizontal, 14).padding(.vertical, 8).frame(minHeight: 50)
                             }
@@ -252,12 +262,20 @@ struct HandoffSheet: View {
     @State private var frozenFrom: String?
     @State private var startModel = ""
 
+    private var others: [Engine.AgentInfo] { engine.agents.filter { $0.ready && $0.id != from } }
+
+    private func pick(_ a: Engine.AgentInfo) {
+        if frozenFrom == nil { frozenFrom = from }
+        target = a.id
+        shell.choose(a.defaultModel)
+    }
+
     /// Who last answered in the ledger, not what the composer is set to (after
     /// a relaunch the composer falls back to the default agent). Live until a
     /// target is picked, since the session's events may still be loading.
     private var from: String {
         if let frozenFrom { return frozenFrom }
-        let last = engine.events.last { $0.kind == "msg" && $0.actor != "user" && $0.actor != "chorus" }?.actor
+        let last = engine.events.last(where: \.isReply)?.actor
         let lastID = last.map { ProviderTint.provider(of: $0) }
         return lastID.flatMap { id in engine.agents.first { $0.id == id }?.id }
             ?? shell.agent(for: shell.model)?.id ?? ""
@@ -265,21 +283,17 @@ struct HandoffSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SheetHeader(title: "ส่งไม้", subtitle: "brief สร้างจาก ledger ให้แล้ว ไม่ต้องกรอกเอง") { dismiss() }
+            SheetHeader(title: "ส่งงานต่อ", subtitle: "ตัวที่รับรู้ว่าทำอะไรไปแล้วและเหลืออะไร ไม่ต้องเล่าใหม่", close: cancel)
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {
                     GroupHeader("จาก")
                     ProviderIcon(provider: from, size: 12)
                     Text(shell.agentLabel(from)).font(Typo.caption).foregroundStyle(Palette.text2)
-                    GroupHeader("→ ให้")
+                    GroupHeader("ให้")
                 }
                 HStack(spacing: 8) {
-                    ForEach(engine.agents.filter { $0.ready && $0.id != from }) { a in
-                        Button {
-                            if frozenFrom == nil { frozenFrom = from }
-                            target = a.id
-                            shell.choose(a.defaultModel)
-                        } label: {
+                    ForEach(others) { a in
+                        Button { pick(a) } label: {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 8) {
                                     ProviderAvatar(provider: a.id, size: 22)
@@ -311,11 +325,11 @@ struct HandoffSheet: View {
                         brief("ค้างอยู่ · \((p.pending ?? []).count)", p.pending ?? [])
                         brief("ข้อจำกัด", p.constraints ?? [], symbol: "exclamationmark.shield", tint: Palette.warn)
                     case .preparing:
-                        HStack { ProgressView().controlSize(.small); Text("กำลังสร้าง brief จาก ledger…").foregroundStyle(Palette.text2) }
+                        HStack { ProgressView().controlSize(.small); Text("กำลังสรุปงาน…").foregroundStyle(Palette.text2) }
                     case .failed(let e):
-                        Text("สร้าง brief ไม่สำเร็จ: \(e) ส่งไม้ได้ตามปกติ ระบบจะสรุปตอนส่ง").foregroundStyle(Palette.warn)
+                        Text("แสดงสรุปไม่ได้ (\(Engine.explain(e).text)) แต่ยังส่งงานต่อได้").foregroundStyle(Palette.warn)
                     case .none:
-                        Text("เลือกผู้รับข้างบนเพื่อดู brief").foregroundStyle(Palette.text3)
+                        Text("เลือก agent ข้างบนเพื่อดูสรุปที่จะส่ง").foregroundStyle(Palette.text3)
                     }
                 }
                 .font(Typo.small)
@@ -325,15 +339,14 @@ struct HandoffSheet: View {
             .frame(minHeight: 260)
             Hairline()
             HStack {
-                Text("agent ใหม่จะทวนความเข้าใจก่อนลงมือ").font(Typo.caption).foregroundStyle(Palette.text3)
+                Text("ตัวที่รับจะทวนความเข้าใจก่อนลงมือ").font(Typo.caption).foregroundStyle(Palette.text3)
                 Spacer()
-                Button("ยกเลิก") {
-                    engine.current.cancelHandoffPrep()
-                    if target != nil, !startModel.isEmpty { shell.choose(startModel) }
-                    dismiss()
-                }
-                .buttonStyle(SecondaryButtonStyle())
-                Button("ส่งให้ \(target.map(shell.agentLabel) ?? "…")") {
+                Button("ยกเลิก", action: cancel)
+                    .buttonStyle(SecondaryButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+                // The same words before and after choosing, so ยกเลิก never
+                // moves out from under the pointer.
+                Button("ส่งงานต่อ") {
                     if let t = target { engine.current.handoffAuto(to: t, level: 2) }
                     dismiss()
                 }
@@ -345,7 +358,17 @@ struct HandoffSheet: View {
         }
         .frame(width: 720)
         .background(Palette.elevated)
-        .onAppear { startModel = shell.model }
+        .onAppear {
+            startModel = shell.model
+            // Nothing to choose between, and it is known who it comes from.
+            if !engine.events.isEmpty, others.count == 1 { pick(others[0]) }
+        }
+    }
+
+    private func cancel() {
+        engine.current.cancelHandoffPrep()
+        if target != nil, !startModel.isEmpty { shell.choose(startModel) }
+        dismiss()
     }
 
     @ViewBuilder
@@ -356,7 +379,7 @@ struct HandoffSheet: View {
                 ForEach(items, id: \.self) { i in
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         if let symbol { Image(systemName: symbol).font(.system(size: 10, weight: .bold)).foregroundStyle(tint) }
-                        Text(i).foregroundStyle(Palette.text)
+                        Text(TaskSection.plain(i)).foregroundStyle(Palette.text)
                     }
                 }
             }
@@ -380,10 +403,17 @@ struct SearchSheet: View {
     @EnvironmentObject private var shell: ShellModel
     @Environment(\.dismiss) private var dismiss
 
-    enum Scope: String, CaseIterable, Identifiable { case project = "ใน Chorus", others = "จากแอปอื่น"; var id: String { rawValue } }
+    enum Scope: String, CaseIterable, Identifiable { case project = "ทุกโปรเจกต์", others = "จากแอปอื่น"; var id: String { rawValue } }
     @State private var scope: Scope = .project
     @State private var query = ""
-    @State private var hits: [Engine.SearchHit] = []
+    private struct Found: Identifiable {
+        let folder: String
+        let hit: Engine.SearchHit
+        var id: String { folder + "#" + hit.id }
+    }
+    @State private var found: [Found] = []
+    /// The search on screen; answers to older ones are dropped.
+    @State private var round = 0
     @State private var external: [Engine.ExternalSession] = []
     @State private var pickedExternal: String?
     @State private var searching = false
@@ -395,7 +425,7 @@ struct SearchSheet: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").font(.system(size: 16)).foregroundStyle(Palette.text2)
-                TextField("ค้นทุก session แล้วกด ↩", text: $query).textFieldStyle(.plain).font(.system(size: 16))
+                TextField("ค้นในเนื้อหาของทุก session", text: $query).textFieldStyle(.plain).font(.system(size: 16))
                     .focused($focused).onSubmit(search)
                 Picker("ขอบเขต", selection: $scope) { ForEach(Scope.allCases) { Text($0.rawValue).tag($0) } }
                     .pickerStyle(.segmented).labelsHidden().fixedSize()
@@ -408,25 +438,42 @@ struct SearchSheet: View {
             if searching {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if scope == .project {
-                if hits.isEmpty {
-                    ContentUnavailableView(query.isEmpty ? "ค้นเนื้อหาทุกแชทในโปรเจกต์นี้" : "ไม่เจอ", systemImage: "magnifyingglass")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    List(hits) { h in
-                        Button { shell.open(SessionKey(folder: shell.workspace, id: h.session_id)); dismiss() } label: {
-                            HStack(alignment: .top, spacing: 10) {
-                                ProviderAvatar(provider: h.actor, size: 20)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(h.session_title).font(.system(size: 13, weight: .medium)).lineLimit(1)
-                                    Text(h.snippet).font(Typo.caption).foregroundStyle(Palette.text2).lineLimit(2)
-                                }
-                            }
-                            .padding(.vertical, 4)
-                        }
-                        .buttonStyle(.plain)
+                if found.isEmpty {
+                    ContentUnavailableView {
+                        Label(blank ? "พิมพ์คำที่จำได้" : "ไม่เจอ “\(query)”", systemImage: "magnifyingglass")
+                    } description: {
+                        Text(blank ? "ค้นทั้งข้อความของคุณและคำตอบของ agent" : "ลองคำที่สั้นลง หรือดูในแท็บ “จากแอปอื่น”")
                     }
-                    .scrollContentBackground(.hidden)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 2) {
+                            ForEach(found) { f in
+                                Button { shell.open(SessionKey(folder: f.folder, id: f.hit.session_id)); dismiss() } label: {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 8) {
+                                            Text(ShellModel.shortTitle(f.hit.session_title)).font(.system(size: 13, weight: .medium))
+                                                .foregroundStyle(Palette.text).lineLimit(1)
+                                            Spacer(minLength: 8)
+                                            if f.hit.matches > 1 { Text("เจอ \(f.hit.matches) ที่") }
+                                            Text((f.folder as NSString).lastPathComponent)
+                                        }
+                                        .font(Typo.tiny).foregroundStyle(Palette.text3)
+                                        Text(marked(f.hit.snippet)).font(Typo.caption).foregroundStyle(Palette.text2).lineLimit(2)
+                                    }
+                                    .padding(.vertical, 8)
+                                }
+                                .buttonStyle(RowStyle(height: nil))
+                            }
+                        }
+                        .padding(10)
+                    }
                 }
+            } else if external.isEmpty {
+                ContentUnavailableView {
+                    Label(blank ? "ไม่มี session จากแอปอื่น" : "ไม่เจอ “\(query)”", systemImage: "tray")
+                } description: { Text("Chorus หา session ของ Claude Code, Codex และ Gemini CLI ในเครื่องนี้") }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 HStack(spacing: 0) {
                     List(external, selection: $pickedExternal) { s in
@@ -456,7 +503,7 @@ struct SearchSheet: View {
                             if let sn = s.snippet { Text(sn).font(Typo.ui).foregroundStyle(Palette.text2) }
                             Spacer()
                             HStack {
-                                Text("คัดลอกเข้า ledger ของ Chorus · ไฟล์ต้นทางไม่ถูกแก้").font(Typo.caption).foregroundStyle(Palette.text3)
+                                Text("คัดลอกมาไว้ใน \((shell.workspace as NSString).lastPathComponent) · ของเดิมไม่ถูกแก้").font(Typo.caption).foregroundStyle(Palette.text3)
                                 Spacer()
                                 Button(importing ? "กำลังนำเข้า…" : "นำเข้าแล้วคุยต่อ") { bringIn(s) }
                                     .buttonStyle(PrimaryButtonStyle()).disabled(importing)
@@ -473,17 +520,49 @@ struct SearchSheet: View {
         .frame(width: 980, height: 640, alignment: .top)
         .background(Palette.elevated)
         .onAppear { focused = true }
-        .onChange(of: scope) { _, s in if s == .others && external.isEmpty { search() } }
+        // Shortly after the last letter; a new one cancels this.
+        .task(id: scope.rawValue + query) {
+            try? await Task.sleep(for: .milliseconds(250))
+            if !Task.isCancelled { search() }
+        }
+    }
+
+    private var blank: Bool { query.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    private func marked(_ snippet: String) -> AttributedString {
+        var a = AttributedString(snippet)
+        if let r = a.range(of: query.trimmingCharacters(in: .whitespaces), options: [.caseInsensitive]) {
+            a[r].foregroundColor = Palette.text
+            a[r].backgroundColor = Palette.accentWash
+        }
+        return a
     }
 
     private func search() {
         error = nil
-        searching = true
-        if scope == .project {
-            guard !query.trimmingCharacters(in: .whitespaces).isEmpty else { searching = false; return }
-            engine.searchSessions(dbPath: shell.currentDB, query: query) { hits = $0; searching = false }
-        } else {
-            engine.externalSessions(query: query) { s, e in external = s; error = e; searching = false }
+        round += 1
+        let mine = round, q = query.trimmingCharacters(in: .whitespaces)
+        guard scope == .project else {
+            searching = external.isEmpty
+            engine.externalSessions(query: q) { s, e in
+                guard mine == round else { return }
+                external = s; error = e; searching = false
+            }
+            return
+        }
+        // One ledger per project; each once.
+        var seen = Set<String>()
+        let places = shell.projects.projects.flatMap(\.folders).map { ($0, shell.dbPath(for: $0)) }.filter { seen.insert($0.1).inserted }
+        guard !q.isEmpty, !places.isEmpty else { found = []; searching = false; return }
+        searching = found.isEmpty
+        var all: [Found] = [], left = places.count
+        for (folder, db) in places {
+            engine.searchSessions(dbPath: db, query: q) { hits in
+                guard mine == round else { return }
+                all += hits.map { Found(folder: folder, hit: $0) }
+                left -= 1
+                if left == 0 { found = all; searching = false }
+            }
         }
     }
 
@@ -494,7 +573,7 @@ struct SearchSheet: View {
             importing = false
             guard let res, res.ok else { error = res?.error ?? "นำเข้าไม่สำเร็จ"; return }
             if let skipped = res.not_appended, skipped > 0 {
-                error = "session นี้คุยต่อใน Chorus ไปแล้ว \(skipped) ข้อความใหม่จากแอปเดิมไม่ได้ต่อท้าย"
+                error = "session นี้คุยต่อใน Chorus ไปแล้ว จึงไม่ได้ใส่ข้อความใหม่ \(skipped) ข้อความจากแอปเดิม"
             } else {
                 shell.reloadSessions()
                 dismiss()
@@ -513,7 +592,7 @@ struct CompareConfirmSheet: View {
         let agents = engine.agents.filter(\.ready)
         let source = shell.comparePrompt
         VStack(alignment: .leading, spacing: 0) {
-            SheetHeader(title: "เทียบ agent", subtitle: "คำถามเดียวกัน แยก fork ต่อ agent · ใช้โควตาของแต่ละตัวหนึ่งเทิร์น") {
+            SheetHeader(title: "เทียบ agent", subtitle: "ให้ทุกตัวทำงานเดียวกันในสำเนาของตัวเอง แล้วเลือกผลที่ชอบ · ใช้โควตาตัวละหนึ่งครั้ง") {
                 shell.confirmCompare = false
             }
             VStack(alignment: .leading, spacing: 14) {
@@ -523,12 +602,11 @@ struct CompareConfirmSheet: View {
                 HStack(spacing: 8) {
                     ForEach(agents) { a in
                         HStack(spacing: 6) { ProviderAvatar(provider: a.id, size: 20); Text(a.label) }
-                            .font(Typo.small).padding(.horizontal, 10).frame(height: 32)
-                            .overlay(Capsule().strokeBorder(Palette.line2))
+                            .font(Typo.small).padding(.trailing, 10)
                     }
                 }
-                Toggle("ตัดสินด้วยหลักฐาน: รันเทสต์ในแต่ละสำเนา แล้วให้อีกเจ้าจัดอันดับ", isOn: $shell.compareJudge)
-                Toggle("เทียบ agent เดี่ยว กับ Orchestra ของ agent เดียวกัน", isOn: $shell.compareOrchestra)
+                Toggle("รันเทสต์ในแต่ละสำเนา แล้วให้ agent อีกตัวจัดอันดับ", isOn: $shell.compareJudge)
+                Toggle("เทียบทำตัวเดียวกับแบ่งงานหลายตัว (Orchestra)", isOn: $shell.compareOrchestra)
             }
             .toggleStyle(.checkbox).font(Typo.small)
             .padding(.horizontal, 20)
@@ -583,10 +661,7 @@ struct CompareSheet: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 ProviderAvatar(provider: b.agent, size: 32)
-                VStack(alignment: .leading) {
-                    Text(shell.agentLabel(b.agent)).font(Typo.headline)
-                    Text(b.agent).font(Typo.monoSmall).foregroundStyle(Palette.text3)
-                }
+                Text(shell.agentLabel(b.agent)).font(Typo.headline)
                 Spacer()
                 if best { Tag(text: "อันดับ 1", tone: .ok) }
             }
@@ -595,9 +670,9 @@ struct CompareSheet: View {
             HStack {
                 stat("เวลา", b.elapsed_ms.map(CompareResultsSheet.duration) ?? "—")
                 stat("token", b.context_used.map(CompareResultsSheet.compactCount) ?? "—")
-                stat("ราคาเทียบ API", b.cost_usd.map { String(format: "$%.2f", $0) } ?? "—")
+                stat("ราคาโดยประมาณ", b.cost_usd.map { String(format: "$%.2f", $0) } ?? "—")
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("diff").font(Typo.tiny).foregroundStyle(Palette.text3)
+                    Text("แก้").font(Typo.tiny).foregroundStyle(Palette.text3)
                     HStack(spacing: 4) { Text("+\(add)").foregroundStyle(Palette.ok); Text("−\(del)").foregroundStyle(Palette.bad) }
                         .font(Typo.mono)
                 }
@@ -606,7 +681,8 @@ struct CompareSheet: View {
             Hairline()
             VStack(alignment: .leading, spacing: 10) {
                 if let e = b.error { Text(e).foregroundStyle(Palette.bad).font(Typo.small) }
-                Text(CompareResultsSheet.markdown(b.message)).font(Typo.ui).lineLimit(8).textSelection(.enabled)
+                // The whole reply, drawn as in the thread: this is what is being compared.
+                MarkdownBody(text: b.message)
                 if !hunks.isEmpty {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(hunks.prefix(2).flatMap { $0.lines.prefix(8) }.enumerated()), id: \.offset) { i, l in
@@ -628,8 +704,8 @@ struct CompareSheet: View {
             Hairline()
             HStack {
                 Spacer()
-                Button("ใช้ผลนี้") { shell.open(SessionKey(folder: shell.workspace, id: b.session_id)); dismiss() }
-                    .buttonStyle(PrimaryButtonStyle(small: true))
+                let use = Button("ใช้ผลนี้") { shell.open(SessionKey(folder: shell.workspace, id: b.session_id)); dismiss() }
+                if best { use.buttonStyle(PrimaryButtonStyle(small: true)) } else { use.buttonStyle(SecondaryButtonStyle(small: true)) }
             }
             .padding(12)
         }
@@ -694,23 +770,17 @@ struct RouteReviewSheet: View {
     }
 }
 
-// MARK: Commit & PR
+// MARK: commit
 
-/// Design board "Commit & PR". The git work itself (status, commit, push, PR)
-/// stays in `GitShipSheet`'s engine calls; this is its frame.
+/// The git work itself (status, commit, push, PR) is `GitShipSheet`'s.
 struct ShipSheet: View {
     @EnvironmentObject private var engine: Engine
-    @EnvironmentObject private var shell: ShellModel
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(spacing: 0) {
-            SheetHeader(title: "Commit & PR", subtitle: "เฉพาะก้อนที่คุณเก็บ · push ทำนอก sandbox ด้วยสิทธิ์ของคุณ") { dismiss() }
-            Hairline()
-            GitShipSheet(workspace: engine.current.workdir, sessionFiles: engine.diffFiles,
-                         goal: TaskSection.parse(engine.taskState).first?.items.first ?? "") { dismiss() }
-        }
-        .frame(width: 640)
-        .background(Palette.elevated)
+        GitShipSheet(workspace: engine.current.workdir, sessionFiles: engine.diffFiles,
+                     goal: TaskSection.parse(engine.taskState).first?.items.first ?? "") { dismiss(); engine.current.refresh() }
+            .frame(width: 600)
+            .background(Palette.elevated)
     }
 }

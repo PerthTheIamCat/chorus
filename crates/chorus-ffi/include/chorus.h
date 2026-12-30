@@ -337,6 +337,16 @@ typedef int (*ChorusVariantsCallback)(void *ctx, const char *offer_json,
 void chorus_set_variants_callback(ChorusEngine *e,
                                   ChorusVariantsCallback callback, void *ctx);
 
+/* Does one thing in the shell's browser for an agent's `browser` tool. Request
+ * and reply are JSON, described at `Driver` in chorus-core/src/browser.rs.
+ * Return a malloc'ed string (freed by the engine), or NULL when there is no
+ * browser any more. Called on an MCP server thread. */
+typedef char *(*ChorusBrowserCallback)(void *ctx, const char *request_json);
+void chorus_set_browser_callback(ChorusEngine *e,
+                                 ChorusBrowserCallback callback, void *ctx);
+/* The script every page of that browser runs before its own. Static. */
+const char *chorus_browser_page_script(void);
+
 /* Computer use (the `computer` and `app` MCP tools) on/off for the open
  * session. Off by default. Read-only turns may only look; interactive turns
  * ask through the permission callback (kind "computer"): once per turn for an
@@ -605,6 +615,9 @@ char *chorus_set_ask_policy(const char *json);
 /* action: "accept" (copies into .chorus/skills/) or "reject". */
 char *chorus_learn_draft_json(const char *cwd, const char *name, const char *action);
 
+/* A raw error in words: {"ok":true,"text":"…","detail":"…"|null,"retry":bool}. */
+char *chorus_explain_error(const char *raw);
+
 /* Cross-session search and export */
 char *chorus_search_sessions_json(const char *db_path, const char *query);
 char *chorus_export_session_md(const char *db_path, int64_t session_id);
@@ -672,10 +685,20 @@ char *chorus_markdown_spans(const char *text);
 /* media_types: JSON array. {"ok","note":null|"..."} — shown when attachments narrow the router. */
 char *chorus_attachment_route_note(const char *media_types);
 
-/* Remote Companion & Pairing Management (Phase 6) */
-char *chorus_pairing_initiate_json(void);
-char *chorus_pairing_devices_json(void);
-char *chorus_pairing_revoke_json(const char *device_id);
+/* Phones (docs/mobile/api.md). Call chorus_mobile_start once at launch, before
+ * any session opens; nothing listens until op "on". cb does what a phone
+ * asked, on a background thread, and blocks until done: json is
+ * {"op":"send"|"stop"|"answer","folder","db","session",...}; write
+ * {"ok":true,"queued":bool,"gone":bool} or {"error":"..."} to buf, return 1.
+ * It listens on loopback only; the shell answers phones with TLS at
+ * "address":"tls_port" (address null: no network) and passes the bytes on.
+ * Ops: status | on | off | identity ({"ok","cert","key"}: DER files to answer
+ * with) | pair (arg = SHA-256 of cert, hex) | revoke (arg = device id) | projects (arg =
+ * [{"name","folder","db"}]) | failed (arg = {"db","session","text"}).
+ * Both return {"ok","on","port","tls_port","address","problem","devices":[{"device_id",
+ * "device_name","paired_at","last_seen_at"}]}; "pair" adds "qr". */
+char *chorus_mobile_start(int32_t (*cb)(void *ctx, const char *json, char *buf, size_t cap), void *ctx);
+char *chorus_mobile_json(const char *op, const char *arg);
 
 /* Subagents & Multi-Agent Sessions */
 char *chorus_list_subagents(const char *db_path, int64_t parent_sess);

@@ -20,7 +20,10 @@ struct GitShipSheet: View {
     }
     struct GitInfo: Decodable { let status: GitStatus; let suggestion: String }
     private struct Reply<T: Decodable>: Decodable { let ok: Bool; let error: String?; let git: T? }
-    private struct Generic: Decodable { let ok: Bool; let error: String?; let url: String?; let branch: String? }
+    private struct Generic: Decodable {
+        struct Commit: Decodable { let branch: String }
+        let ok: Bool; let error: String?; let url: String?; let commit: Commit?
+    }
 
     @State private var showAll = false
     @State private var info: GitInfo?
@@ -35,93 +38,144 @@ struct GitShipSheet: View {
     @State private var failure: String?
     @State private var prURL: String?
 
+    private var done: Bool { !log.isEmpty && !busy && failure == nil }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("ส่งขึ้น Git", systemImage: "arrow.up.circle").font(.headline)
-                Spacer()
-                if let s = info?.status { Text(s.branch).font(.caption.monospaced()).foregroundStyle(.secondary) }
-            }
-            if let loadError {
-                Text(loadError).foregroundStyle(.red)
-            } else if let info {
-                content(info.status)
-            } else {
-                ProgressView()
-            }
-            HStack {
-                Spacer()
-                Button(prURL == nil ? "ยกเลิก" : "ปิด", action: onClose)
-                if prURL == nil {
-                    Button(action: run) { busy ? AnyView(ProgressView().controlSize(.small)) : AnyView(Text(actionTitle)) }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(busy || chosen.isEmpty || message.trimmingCharacters(in: .whitespaces).isEmpty)
+        VStack(alignment: .leading, spacing: 0) {
+            SheetHeader(title: "Commit", subtitle: info.map(place), close: onClose)
+            Hairline()
+            VStack(alignment: .leading, spacing: 14) {
+                if let loadError {
+                    Text(loadError).foregroundStyle(Palette.bad).textSelection(.enabled)
+                } else if let info {
+                    if done { result } else { form(info.status) }
+                } else {
+                    ProgressView().frame(maxWidth: .infinity).padding(.vertical, 30)
+                }
+                if let failure {
+                    Label(failure, systemImage: "xmark.octagon.fill").font(Typo.caption).foregroundStyle(Palette.bad).textSelection(.enabled)
                 }
             }
+            .padding(20)
+            Hairline()
+            HStack(spacing: 8) {
+                Spacer()
+                if done {
+                    Button("เสร็จ", action: onClose).buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction)
+                } else {
+                    Button("ยกเลิก", action: onClose).buttonStyle(SecondaryButtonStyle()).disabled(busy)
+                    Button(action: run) {
+                        HStack(spacing: 6) {
+                            if busy { Spinner(size: 12) }
+                            Text(actionTitle)
+                        }
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(busy || info == nil || chosen.isEmpty || message.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            .padding(16)
         }
-        .padding(18)
-        .frame(width: 520)
         .onAppear(perform: load)
     }
 
-    private var actionTitle: String {
-        doPR ? "Commit · Push · เปิด PR" : (doPush ? "Commit · Push" : "Commit")
+    private func place(_ i: GitInfo) -> String {
+        i.status.on_default ? "จะแยก branch ใหม่ให้ ไม่ลง \(i.status.branch) ตรง ๆ" : "ลง branch \(i.status.branch)"
     }
 
-    @ViewBuilder private func content(_ s: GitStatus) -> some View {
+    private var actionTitle: String {
+        doPR ? "Commit, push และเปิด PR" : doPush ? "Commit และ push" : "Commit \(chosen.count) ไฟล์"
+    }
+
+    private var result: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(log, id: \.self) { Label($0, systemImage: "checkmark.circle.fill").foregroundStyle(Palette.ok) }
+            if let prURL, let url = URL(string: prURL) { Link(prURL, destination: url).font(Typo.small) }
+        }
+        .font(Typo.ui)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private func form(_ s: GitStatus) -> some View {
         if s.files.isEmpty {
-            Text("ไม่มีไฟล์ที่เปลี่ยน").foregroundStyle(.secondary)
+            Text("ไม่มีไฟล์ที่เปลี่ยน").foregroundStyle(Palette.text2).frame(maxWidth: .infinity).padding(.vertical, 24)
         } else {
-            if let hidden = s.hidden, hidden > 0 {
-                HStack(spacing: 6) {
-                    Text("ซ่อน \(hidden) ไฟล์ที่ session นี้ไม่ได้แตะ").font(.caption).foregroundStyle(.secondary)
-                    Button("แสดงทั้งหมด") { showAll = true; load() }.buttonStyle(.link).font(.caption)
-                }
-            }
-            if s.on_default {
-                Label("อยู่บน \(s.branch) — จะแตก branch ใหม่ให้ก่อน commit ไม่ลง \(s.branch) ตรง ๆ", systemImage: "info.circle")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(s.files) { f in
-                        Toggle(isOn: Binding(
-                            get: { chosen.contains(f.path) },
-                            set: { on in if on { chosen.insert(f.path) } else { chosen.remove(f.path) } }
-                        )) {
-                            HStack(spacing: 6) {
-                                Text(f.code.trimmingCharacters(in: .whitespaces)).font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary).frame(width: 22, alignment: .leading)
-                                Text(f.path).font(.system(size: 11, design: .monospaced)).lineLimit(1)
-                                if f.blocked { Label("ไฟล์ลับ", systemImage: "lock.fill").font(.caption2).foregroundStyle(.orange) }
-                            }
-                        }
-                        .disabled(f.blocked)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    GroupHeader("ไฟล์ \(chosen.count) จาก \(s.files.count)")
+                    Spacer()
+                    if let hidden = s.hidden, hidden > 0 {
+                        Button("แสดงอีก \(hidden) ไฟล์ที่ session นี้ไม่ได้แก้") { showAll = true; load() }
+                            .buttonStyle(QuietButtonStyle(small: true))
                     }
                 }
-            }
-            .frame(maxHeight: 130)
-            TextEditor(text: $message)
-                .font(.system(size: 12, design: .monospaced))
-                .frame(height: 96)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
-            Toggle("Push ขึ้น remote", isOn: $doPush).disabled(!s.has_remote)
-            Toggle("เปิด Pull Request (gh)", isOn: $doPR)
-                .disabled(!s.has_remote || !s.gh_ready)
-                .onChange(of: doPR) { _, on in if on { doPush = true } }
-            if !s.has_remote { Text("repo นี้ไม่มี remote").font(.caption).foregroundStyle(.secondary) }
-            else if !s.gh_ready { Text("ยังไม่ได้ login gh — รัน `gh auth login` ใน Terminal ก่อนถ้าอยากเปิด PR").font(.caption).foregroundStyle(.secondary) }
-            if doPR {
-                TextEditor(text: $prBody).font(.system(size: 12)).frame(height: 70)
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
-                    .overlay(alignment: .topLeading) {
-                        if prBody.isEmpty { Text("รายละเอียด PR (ไม่บังคับ)").foregroundStyle(.tertiary).padding(6).allowsHitTesting(false) }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(s.files) { file($0) }
                     }
+                    .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: min(CGFloat(s.files.count) * 24 + 16, 168))
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.line))
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                GroupHeader("ข้อความ commit")
+                editor($message, height: 84)
+            }
+            // Nowhere to push: nothing to choose.
+            if s.has_remote {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("Push ขึ้น remote", isOn: $doPush).disabled(doPR)
+                    Toggle("เปิด pull request", isOn: $doPR).disabled(!s.gh_ready)
+                        .onChange(of: doPR) { _, on in if on { doPush = true } }
+                    if !s.gh_ready {
+                        Text("เปิด PR ได้หลังรัน gh auth login ในเทอร์มินัล").font(Typo.caption).foregroundStyle(Palette.text3)
+                    }
+                }
+                .toggleStyle(.checkbox).font(Typo.ui)
+                if doPR {
+                    VStack(alignment: .leading, spacing: 6) {
+                        GroupHeader("รายละเอียด PR (ไม่บังคับ)")
+                        editor($prBody, height: 64)
+                    }
+                }
+            } else {
+                Text("โปรเจกต์นี้ยังไม่มี remote จึง commit ไว้ในเครื่องอย่างเดียว").font(Typo.caption).foregroundStyle(Palette.text3)
             }
         }
-        ForEach(log, id: \.self) { Label($0, systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green) }
-        if let failure { Label(failure, systemImage: "xmark.octagon.fill").font(.caption).foregroundStyle(.red).textSelection(.enabled) }
-        if let prURL, let url = URL(string: prURL) { Link(prURL, destination: url).font(.caption) }
+    }
+
+    private func file(_ f: FileRow) -> some View {
+        Toggle(isOn: Binding(
+            get: { chosen.contains(f.path) },
+            set: { on in if on { chosen.insert(f.path) } else { chosen.remove(f.path) } }
+        )) {
+            HStack(spacing: 8) {
+                Text(f.path).font(Typo.monoSmall).foregroundStyle(Palette.text).lineLimit(1).truncationMode(.head)
+                Text(Self.change(f.code)).font(Typo.caption).foregroundStyle(Palette.text3)
+                if f.blocked { Label("ไฟล์ลับ", systemImage: "lock.fill").font(Typo.caption).foregroundStyle(Palette.warn) }
+            }
+        }
+        .toggleStyle(.checkbox)
+        .disabled(f.blocked)
+    }
+
+    /// git's two-letter status in words.
+    private static func change(_ code: String) -> String {
+        if code.contains("?") || code.contains("A") { return "ใหม่" }
+        if code.contains("D") { return "ลบ" }
+        if code.contains("R") { return "ย้าย" }
+        return "แก้"
+    }
+
+    private func editor(_ text: Binding<String>, height: CGFloat) -> some View {
+        TextEditor(text: text)
+            .font(Typo.mono).scrollContentBackground(.hidden).padding(8)
+            .frame(height: height)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.line2))
     }
 
     private static func call(_ f: () -> UnsafeMutablePointer<CChar>?) -> Data {
@@ -164,7 +218,7 @@ struct GitShipSheet: View {
             let pathsJSON = String(data: (try? JSONEncoder().encode(paths)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
             let c = step({ ws.withCString { w in msg.withCString { m in pathsJSON.withCString { chorus_git_commit_json(w, m, $0) } } } })
             guard c?.ok == true else { return fail(c?.error ?? "commit ไม่สำเร็จ") }
-            DispatchQueue.main.async { log.append("commit แล้ว") }
+            DispatchQueue.main.async { log.append("commit \(paths.count) ไฟล์ลง \(c?.commit?.branch ?? "branch นี้") แล้ว") }
             if push || pr {
                 let p = step({ ws.withCString { chorus_git_push_json($0) } })
                 guard p?.ok == true else { return fail("commit แล้วแต่ push ไม่สำเร็จ: " + (p?.error ?? "")) }

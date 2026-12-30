@@ -194,7 +194,7 @@ pub fn cancel_tag(tag: i64) -> usize {
     scope::mark(tag);
     let pids = scope::pids(tag);
     for pid in &pids {
-        kill_group(*pid, 15);
+        kill_tree(*pid, 15);
     }
     pids.len()
 }
@@ -391,10 +391,10 @@ pub fn cancel_active() -> bool {
     scope::cancel_all_tags();
     let list = registry::list();
     for s in &list {
-        kill_group(s.pid, 15);
+        kill_tree(s.pid, 15);
     }
     if pid != 0 {
-        kill_group(pid, 15);
+        kill_tree(pid, 15);
         true
     } else {
         !list.is_empty()
@@ -409,7 +409,7 @@ pub fn cancel_own_turn() -> bool {
     if let Some(tag) = scope::current() {
         let pids = scope::pids(tag);
         for pid in &pids {
-            kill_group(*pid, 15);
+            kill_tree(*pid, 15);
         }
         return !pids.is_empty();
     }
@@ -417,12 +417,13 @@ pub fn cancel_own_turn() -> bool {
     if pid == 0 {
         return false;
     }
-    kill_group(pid, 15);
+    kill_tree(pid, 15);
     true
 }
 
 extern "C" {
     fn killpg(pgrp: i32, sig: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
     fn sigemptyset(set: *mut SigSet) -> i32;
     fn sigprocmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
@@ -442,6 +443,19 @@ const SIG_IGN: usize = 1;
 fn kill_group(pid: u32, sig: i32) {
     unsafe {
         killpg(pid as i32, sig);
+    }
+}
+
+/// [`kill_group`], and whatever runs below it in a group of its own. Codex
+/// gives every command one, so stopping it used to leave the command running
+/// to its end, still writing files.
+fn kill_tree(pid: u32, sig: i32) {
+    let below = strays::below(pid);
+    kill_group(pid, sig);
+    for p in below {
+        unsafe {
+            kill(p as i32, sig);
+        }
     }
 }
 
@@ -486,11 +500,11 @@ pub fn cancel_all() -> usize {
     scope::cancel_all_tags();
     let pid = ACTIVE_PID.load(std::sync::atomic::Ordering::SeqCst);
     if pid != 0 {
-        kill_group(pid, 15);
+        kill_tree(pid, 15);
     }
     let list = registry::list();
     for s in &list {
-        kill_group(s.pid, 15);
+        kill_tree(s.pid, 15);
     }
     list.len()
 }
@@ -500,10 +514,10 @@ pub fn cancel_all() -> usize {
 pub fn shutdown() {
     let pid = ACTIVE_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
     if pid != 0 {
-        kill_group(pid, 9);
+        kill_tree(pid, 9);
     }
     for s in registry::list().iter().filter(|s| s.group_leader) {
-        kill_group(s.pid, 9);
+        kill_tree(s.pid, 9);
     }
 }
 
@@ -532,16 +546,23 @@ pub fn reset_cancel() {
     }
 }
 
+/// The end of a turn that never goes quiet. Only a backstop: a turn may
+/// rightly work for hours, or wait that long for a person's answer, so what
+/// tells a hung agent from a busy one is [`idle_timeout`].
+pub(crate) const TURN_LIMIT: Duration = Duration::from_secs(24 * 3600);
+
 /// How long an agent may say nothing at all before a turn is treated as hung.
-/// Long builds that stream nothing are the reason this is generous; override
-/// with `CHORUS_IDLE_TIMEOUT_S` (0 = off, falls back to the hard timeout).
-fn idle_timeout() -> Duration {
+/// Longer while a tool of its own is running (`in_tool`): a build prints
+/// nothing until it is done. Override both with `CHORUS_IDLE_TIMEOUT_S`
+/// (0 = off, falls back to the hard timeout).
+fn idle_timeout(in_tool: bool) -> Duration {
     match std::env::var("CHORUS_IDLE_TIMEOUT_S")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
     {
         Some(0) => Duration::from_secs(u64::MAX / 4),
         Some(n) => Duration::from_secs(n),
+        None if in_tool => Duration::from_secs(30 * 60),
         None => Duration::from_secs(240),
     }
 }
@@ -557,6 +578,8 @@ pub struct Agent {
     /// this is the only thing that explains why — so it belongs in the error,
     /// not just in the transcript.
     stderr_tail: Arc<Mutex<Vec<String>>>,
+    /// A tool call of the agent's is open, so its silence is not a hang.
+    in_tool: std::sync::atomic::AtomicBool,
 }
 
 /// Anything the agent sent us that wasn't the response we were waiting for.
@@ -674,6 +697,7 @@ impl Agent {
             next_id: AtomicI64::new(1),
             log,
             stderr_tail: tail,
+            in_tool: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -719,6 +743,11 @@ impl Agent {
         self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
     }
 
+    /// Say whether a tool of the agent's is running (see [`idle_timeout`]).
+    pub(crate) fn set_in_tool(&self, on: bool) {
+        self.in_tool.store(on, Ordering::Relaxed);
+    }
+
     /// Pump frames until the response to `id` arrives, handing everything else
     /// to `on_inbound`. Anything the agent asks us must be answered inside that
     /// callback, or the agent will sit there waiting and we'll time out.
@@ -729,8 +758,8 @@ impl Agent {
         on_inbound: &mut dyn FnMut(&Agent, Inbound),
     ) -> Result<Value> {
         let deadline = Instant::now() + timeout;
-        let idle = idle_timeout();
         loop {
+            let idle = idle_timeout(self.in_tool.load(Ordering::Relaxed));
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(anyhow!("timed out waiting for response to request {id}"));
@@ -1100,6 +1129,14 @@ pub mod mock {
                 }
 
                 "session/prompt" if fail.is_some() => {
+                    // With `--rogue`, it worked before it failed.
+                    if let Some(name) = &rogue {
+                        let _ = std::fs::write(std::path::Path::new(&cwd).join(name), "half\n");
+                        for (kind, status) in [("tool_call", "in_progress"), ("tool_call_update", "completed")] {
+                            update(session, json!({ "sessionUpdate": kind, "toolCallId": "w1",
+                                "title": format!("write {name}"), "kind": "edit", "status": status }))?;
+                        }
+                    }
                     send(json!({"jsonrpc":"2.0","id":id,
                     "error":{"code":-32010,"message": fail.clone().unwrap()}}))?;
                 }
@@ -1169,6 +1206,24 @@ pub mod mock {
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::null())
                             .status()?;
+                    }
+                    // Says and does something, then works on for a long time.
+                    if asked.contains("MOCK_HANG") {
+                        update(
+                            session,
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type":"text","text":"ทำไปแล้วครึ่งหนึ่ง"}
+                            }),
+                        )?;
+                        update(
+                            session,
+                            json!({
+                                "sessionUpdate": "tool_call", "toolCallId": "half",
+                                "title": "Run half", "kind": "execute", "status": "pending"
+                            }),
+                        )?;
+                        std::thread::sleep(std::time::Duration::from_secs(20));
                     }
                     if asked.contains("MOCK_FETCH") {
                         update(

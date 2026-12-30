@@ -406,6 +406,9 @@ pub struct CodexAgent {
     cost_seen: f64,
     /// Frames received since the last prompt was sent.
     frames: usize,
+    /// What the agent had said and done when its last prompt failed or was
+    /// stopped, so the caller can still record it.
+    partial: Option<TurnOutcome>,
 }
 
 impl CodexAgent {
@@ -519,6 +522,11 @@ impl CodexAgent {
         &self.mode
     }
 
+    /// The unfinished turn of a prompt that returned an error, once.
+    pub fn take_partial(&mut self) -> Option<TurnOutcome> {
+        self.partial.take()
+    }
+
     /// The models this agent reported when the session opened. Empty when the
     /// bridge does not report any — callers must treat that as "unknown",
     /// never as "none".
@@ -617,6 +625,7 @@ impl CodexAgent {
 
         let mut frames = 0usize;
         self.frames = 0;
+        self.partial = None;
         // Stop pressed while a process that was already running was being
         // taken over: it was not this turn's yet, so nothing killed it.
         if crate::scope::current().is_some_and(crate::scope::is_marked) {
@@ -636,6 +645,7 @@ impl CodexAgent {
             Inbound::Notification { method, params } => {
                 if method == "session/update" {
                     acc.absorb(&params);
+                    a.set_in_tool(acc.in_tool());
                 }
             }
             Inbound::Request { id, method, params } => {
@@ -663,12 +673,22 @@ impl CodexAgent {
             }
         };
 
-        let res = self.agent.wait_for(id, Duration::from_secs(600), &mut handle);
+        self.agent.set_in_tool(false);
+        let res = self.agent.wait_for(id, crate::TURN_LIMIT, &mut handle);
         if res.is_ok() {
             self.agent.drain(Duration::from_millis(400), &mut handle);
         }
         self.frames = frames;
-        let res = res.context("session/prompt")?;
+        let res = match res.context("session/prompt") {
+            Ok(res) => res,
+            Err(e) => {
+                acc.stop_reason = "cancelled".to_string();
+                let mut partial = acc.finish();
+                partial.model = self.model.clone();
+                self.partial = Some(partial);
+                return Err(e);
+            }
+        };
 
         acc.stop_reason = res
             .get("stopReason")
@@ -706,6 +726,7 @@ impl CodexAgent {
             embedded_context_prompt: false,
             cost_seen: 0.0,
             frames: 0,
+            partial: None,
         };
 
         let init = this.agent.request(
@@ -1128,6 +1149,8 @@ struct Transcript {
     /// `toolCallId` → the diffs already taken from it. A later frame of the
     /// same call restates the edit (proposed, then applied), it does not add one.
     diffs: std::collections::HashMap<String, Vec<AgentEvent>>,
+    /// The calls that have not reported an end.
+    running: std::collections::HashSet<String>,
     open_message: bool,
 }
 
@@ -1163,6 +1186,13 @@ impl Transcript {
                     .unwrap_or("");
                 if !id.is_empty() {
                     self.titles.insert(id.to_string(), title.clone());
+                    let ended = matches!(
+                        update.get("status").and_then(Value::as_str),
+                        Some("completed" | "failed")
+                    );
+                    if !ended {
+                        self.running.insert(id.to_string());
+                    }
                 }
                 self.events.push(AgentEvent::ToolCall { title, kind });
             }
@@ -1184,6 +1214,9 @@ impl Transcript {
                     })
                     .unwrap_or_else(|| "tool".to_string());
                 let id = update.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+                if matches!(status.as_str(), "completed" | "failed") {
+                    self.running.remove(id);
+                }
                 self.rename(id, &title);
                 let diffs: Vec<AgentEvent> = update
                     .get("content")
@@ -1207,7 +1240,9 @@ impl Transcript {
                     }
                     self.events.extend(diffs);
                 }
-                if !status.is_empty() {
+                // Not a result yet: Antigravity says `pending` and
+                // `in_progress` on the way, and each became a ledger row.
+                if !matches!(status.as_str(), "" | "pending" | "in_progress") {
                     let (exit, output) = tool_output(update);
                     self.events.push(AgentEvent::ToolResult { title, status, exit, output });
                 }
@@ -1299,7 +1334,37 @@ struct Accumulator {
     stop_reason: String,
 }
 
+/// What a call to one of our own MCP tools was for, after its name: both
+/// bridges title every one of them alike ("chorus: browser"). Only the action
+/// and where it goes: the rest may be text typed into a page.
+/// `known` is the call's title so far: Claude's arguments come without one.
+fn named_call(update: &Value, known: Option<&str>) -> Option<Value> {
+    let title = update.get("title").and_then(Value::as_str).or(known)?;
+    let tool = ["mcp__chorus__", "chorus: ", "Tool: chorus/"].iter().find_map(|p| title.strip_prefix(p))?;
+    if !["browser", "app", "computer"].contains(&tool) {
+        return None;
+    }
+    let raw = update.get("rawInput")?;
+    let args = raw.get("arguments").unwrap_or(raw);
+    let of = |k: &str| args.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+    let action = of("action")?;
+    // An address without what follows the path: a query can carry a token.
+    let to = of("url").or_else(|| of("app")).map(|s| s.split(['?', '#']).next().unwrap_or(s));
+    let mut named = update.clone();
+    named["title"] = match to {
+        Some(to) => format!("{title} ({action} {})", to.chars().take(80).collect::<String>()),
+        None => format!("{title} ({action})"),
+    }
+    .into();
+    Some(named)
+}
+
 impl Accumulator {
+    /// Whether the agent, or a child of its own, is waiting on a tool.
+    fn in_tool(&self) -> bool {
+        !self.main.running.is_empty() || self.children.iter().any(|c| !c.t.running.is_empty())
+    }
+
     /// `(title, kind)` of every tool call so far, the agent's own and its
     /// subagents' — what a permission ask is judged against.
     fn tool_calls(&self) -> Vec<(String, String)> {
@@ -1318,6 +1383,17 @@ impl Accumulator {
             Some(u) => u,
             None => return,
         };
+        let known = update.get("toolCallId").and_then(Value::as_str).and_then(|id| self.main.titles.get(id));
+        let named = named_call(update, known.map(String::as_str)).or_else(|| {
+            // A later frame of the same call may repeat the bare name.
+            let title = update.get("title").and_then(Value::as_str)?;
+            let known = known?;
+            known.strip_prefix(title)?.strip_prefix(" (")?;
+            let mut u = update.clone();
+            u["title"] = known.clone().into();
+            Some(u)
+        });
+        let update = named.as_ref().unwrap_or(update);
         let kind = update
             .get("sessionUpdate")
             .and_then(Value::as_str)
@@ -1459,7 +1535,8 @@ impl Accumulator {
             return;
         }
         let known = self.main.titles.get(id).cloned().unwrap_or_default();
-        if kind == "tool_call_update" && (title.is_some() || update.get("status").is_some()) {
+        let says = title.is_some() || update.get("status").is_some() || args_digest(update).is_some();
+        if kind == "tool_call_update" && says {
             if let Some(tool_kind) = self.unnamed.remove(id) {
                 let name = title.unwrap_or(&known);
                 crate::observe_tool(name, args_digest(update));
@@ -1983,6 +2060,57 @@ fn tool_output(update: &Value) -> (Option<i32>, String) {
 mod tool_output_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_call_to_our_own_tool_says_what_it_did_and_not_what_was_typed() {
+        // The loop guard tells calls apart by name and arguments.
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        let before = crate::set_tool_observer(Some(Box::new(move |t: &str, args| sink.borrow_mut().push((t.to_string(), args.is_some())))));
+        let mut acc = Accumulator { root_session_id: "s".into(), ..Default::default() };
+        for u in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"1","title":"chorus: browser","kind":"execute",
+                   "rawInput":{"server":"chorus","tool":"browser","arguments":{"action":"open","url":"http://localhost:3000/a?token=abc"}}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"1","title":"chorus: browser","status":"completed"}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"2","title":"mcp__chorus__browser","kind":"other",
+                   "rawInput":{"action":"type","ref":3,"text":"private words"}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"2","status":"completed"}),
+            // Claude: the arguments follow, without a title.
+            json!({"_meta":{"claudeCode":{"toolName":"x"}},"sessionUpdate":"tool_call","toolCallId":"3","title":"chorus: browser","kind":"other","rawInput":{}}),
+            json!({"_meta":{"claudeCode":{"toolName":"x"}},"sessionUpdate":"tool_call_update","toolCallId":"3","rawInput":{"action":"look"}}),
+            json!({"_meta":{"claudeCode":{"toolName":"x"}},"sessionUpdate":"tool_call_update","toolCallId":"3","status":"completed"}),
+        ] {
+            acc.absorb(&json!({"sessionId": "s", "update": u}));
+        }
+        crate::set_tool_observer(before);
+        let titles: Vec<String> = acc.main.events.iter().filter_map(|e| match e {
+            AgentEvent::ToolCall { title, .. } | AgentEvent::ToolResult { title, .. } => Some(title.clone()),
+            _ => None,
+        }).collect();
+        let open = "chorus: browser (open http://localhost:3000/a)";
+        let typed = "mcp__chorus__browser (type)";
+        let look = "chorus: browser (look)";
+        assert_eq!(titles, [open, open, typed, typed, look, look]);
+        assert_eq!(*seen.borrow(), [(open.to_string(), true), (typed.into(), true), (look.into(), true)]);
+    }
+
+    /// A build that prints nothing is work, not a hang.
+    #[test]
+    fn a_call_is_open_until_it_reports_its_end() {
+        let mut acc = Accumulator::default();
+        let mut say = |u: Value| {
+            acc.absorb(&json!({ "update": u }));
+            acc.in_tool()
+        };
+        assert!(say(json!({"sessionUpdate":"tool_call","toolCallId":"1","title":"make","kind":"execute","status":"in_progress"})));
+        assert!(say(json!({"sessionUpdate":"tool_call","toolCallId":"2","title":"ls","kind":"execute","status":"in_progress"})));
+        assert!(say(json!({"sessionUpdate":"tool_call_update","toolCallId":"1","status":"completed"})));
+        assert!(!say(json!({"sessionUpdate":"tool_call_update","toolCallId":"2","status":"failed"})));
+        assert!(!say(json!({"sessionUpdate":"tool_call","toolCallId":"3","title":"cat a","status":"completed"})));
+        assert!(!say(json!({"sessionUpdate":"tool_call_update","toolCallId":"3","status":"pending"})));
+        let results = acc.main.events.iter().filter(|e| matches!(e, AgentEvent::ToolResult { .. })).count();
+        assert_eq!(results, 2, "a step on the way is not a result");
+    }
 
     /// The frames claude-agent-acp sends for one Bash and one Edit call.
     #[test]

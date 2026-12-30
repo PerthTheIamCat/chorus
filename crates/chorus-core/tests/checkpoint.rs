@@ -116,7 +116,8 @@ fn apply_reverse_undoes_the_hunks_in_a_patch() {
     let b_start = full.find("diff --git a/b.txt").unwrap();
     let b_patch = &full[b_start..];
 
-    ckpt.apply_reverse(b_patch).unwrap();
+    // The app cuts hunks out of the diff, which can leave blank lines at the end.
+    ckpt.apply_reverse(&format!("{b_patch}\n\n")).unwrap();
     assert_eq!(
         std::fs::read_to_string(ws.join("b.txt")).unwrap(),
         "one\ntwo\n",

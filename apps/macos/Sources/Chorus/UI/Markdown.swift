@@ -71,13 +71,17 @@ struct MarkdownBody: View {
                     Prose(text: s, cached: settled, font: .system(size: level == 1 ? 18 : level == 2 ? 16 : 14, weight: .semibold))
                         .padding(.top, i == 0 && first ? 0 : 6)
                 case .list(let items): ListBlock(items: items, cached: settled)
-                case .quote(let s):
-                    Prose(text: s, cached: settled, color: Palette.text2)
-                        .padding(.leading, 12)
-                        .overlay(alignment: .leading) { Rectangle().fill(Palette.line2).frame(width: 3) }
+                case .quote(let s): QuoteBlock(text: s, cached: settled)
+                case .image(let alt, let target): ImageBlock(alt: alt, target: target)
                 case .table(let t): TableBlock(table: t, cached: settled)
                 case .rule: Hairline().padding(.vertical, 4)
-                case .code(let lang, let s): CodeBlock(language: lang, code: s)
+                case .code(let lang, let s):
+                    // Drawn once it is whole: half a diagram is an error.
+                    if settled, let rich = RichBlock.of(lang, s) {
+                        RichBlockView(block: rich, language: lang, code: s)
+                    } else {
+                        CodeBlock(language: lang, code: s, settled: settled)
+                    }
                 }
             }
         }
@@ -102,6 +106,7 @@ struct MarkdownBody: View {
 
     enum Block: Equatable {
         case prose(String), heading(Int, String), list([Item]), quote(String), table(Table), rule, code(String, String)
+        case image(alt: String, target: String)
     }
 
     static func blocks(_ text: String) -> [Block] {
@@ -134,6 +139,27 @@ struct MarkdownBody: View {
                 continue
             }
             if inCode { code.append(line); continue }
+            // A formula on lines of its own: `$$ … $$` or `\[ … \]`.
+            if let close = t.hasPrefix("$$") ? "$$" : t.hasPrefix("\\[") ? "\\]" : nil {
+                var body = String(t.dropFirst(2)), whole = body.hasSuffix(close), j = i
+                while !whole, j < lines.count, j - i < 200 {
+                    body += "\n" + lines[j]
+                    whole = lines[j].trimmingCharacters(in: .whitespaces).hasSuffix(close)
+                    j += 1
+                }
+                if whole {
+                    flush()
+                    body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                    out.append(.code("math", String(body.dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)))
+                    i = j
+                    continue
+                }
+            }
+            if t.hasPrefix("!["), let m = t.wholeMatch(of: #/!\[([^\]]*)\]\(\s*<?([^)>\s]+)>?(?:\s+"[^"]*")?\s*\)/#) {
+                flush()
+                out.append(.image(alt: String(m.1), target: String(m.2)))
+                continue
+            }
             if t.isEmpty {
                 // A list goes on over blank lines while the next line is still part of it.
                 let next = lines[i...].first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -332,9 +358,44 @@ struct MarkdownBody: View {
         }
     }
 
+    /// A quote, or a note when it opens with `[!NOTE]` and the like.
+    private struct QuoteBlock: View {
+        let text: String
+        let cached: Bool
+
+        var body: some View {
+            let lines = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            if let (label, symbol, tint) = Self.note(lines[0]) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Label(label, systemImage: symbol).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(tint)
+                    if lines.count > 1 { Prose(text: lines[1], cached: cached) }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else {
+                Prose(text: text, cached: cached, color: Palette.text2)
+                    .padding(.leading, 12)
+                    .overlay(alignment: .leading) { Rectangle().fill(Palette.line2).frame(width: 3) }
+            }
+        }
+
+        private static func note(_ line: String) -> (String, String, Color)? {
+            switch line.trimmingCharacters(in: .whitespaces).uppercased() {
+            case "[!NOTE]": ("หมายเหตุ", "info.circle.fill", Palette.accent)
+            case "[!TIP]": ("เคล็ดลับ", "lightbulb.fill", Palette.ok)
+            case "[!IMPORTANT]": ("สำคัญ", "exclamationmark.bubble.fill", Palette.accent)
+            case "[!WARNING]": ("ระวัง", "exclamationmark.triangle.fill", Palette.warn)
+            case "[!CAUTION]": ("อันตราย", "exclamationmark.octagon.fill", Palette.bad)
+            default: nil
+            }
+        }
+    }
+
     private struct CodeBlock: View {
         let language: String
         let code: String
+        var settled = true
         var body: some View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
@@ -344,10 +405,7 @@ struct MarkdownBody: View {
                 }
                 .padding(.leading, 12).padding(.trailing, 4).frame(height: 30)
                 Hairline()
-                ScrollView(.horizontal) {
-                    Text(code).font(Typo.mono).foregroundStyle(Palette.text).lineSpacing(3)
-                        .padding(12).fixedSize(horizontal: true, vertical: false)
-                }
+                CodeText(language: language, code: code, settled: settled)
             }
             .background(Palette.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.line))

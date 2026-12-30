@@ -251,7 +251,7 @@ func parseHunks(_ diff: String) -> [DiffHunk] {
             flush()
             inPreamble = false
             curHeader = line
-        } else if curHeader != nil {
+        } else if curHeader != nil, !line.isEmpty {   // the newline that ends the diff
             curLines.append(line)
         }
     }

@@ -25,16 +25,30 @@ use std::sync::Arc;
 pub const ALLOW: &str = "อนุญาต";
 pub const DENY: &str = "ไม่อนุญาต";
 
-/// Chorus's own mouse and app tools as Claude names them. Their gate
-/// (`computer::permit`) decides.
-const OWN_GATED_TOOLS: [&str; 2] = ["mcp__chorus__computer", "mcp__chorus__app"];
+/// Chorus's own mouse, app and browser tools. Their gates
+/// (`computer::permit`, `browser::call`) decide.
+const OWN_GATED_TOOLS: [&str; 3] = ["computer", "app", "browser"];
+
+/// The name of a tool of ours, however the bridge writes it: Claude's says
+/// `mcp__chorus__app`, and since 0.120 `chorus: app`.
+fn own_tool(title: &str) -> Option<&str> {
+    ["mcp__chorus__", "chorus: "].iter().find_map(|p| title.strip_prefix(p))
+}
 
 pub struct Gate {
     pub judge: Judge,
     /// What the agent read from outside in earlier turns it still remembers.
     pub carried: Option<taint::Taint>,
+    /// `computer::gate_key` and session: what our own browser read this turn
+    /// is marked there, its call says only "browser".
+    pub live: Option<(String, i64)>,
     /// The turn runs on "ให้ทำเลย": nobody answers its asks.
     pub free_hand: bool,
+    /// Commands and edits need no answer until the turn has read from outside
+    /// and one of them reaches out: our sandbox is the wall, as it is for
+    /// Codex, which does not even ask. For Antigravity, whose one mode without
+    /// a sandbox of its own asks before every command.
+    pub walled: bool,
     pub asker: Option<Asker>,
     pub agent: String,
     pub log: bool,
@@ -50,17 +64,22 @@ impl Gate {
         // Claude asks before every MCP call and says nothing about what it will
         // do. Our own tool has its own gate, which asks "click at …?" per
         // action, so asking here too is a second, blank question.
-        if OWN_GATED_TOOLS.contains(&ask.tool.as_str()) {
+        if own_tool(&ask.tool).is_some_and(|t| OWN_GATED_TOOLS.contains(&t)) {
             return Permission::Allow;
         }
         let taint = self
             .judge
             .taint_of(ask.prior_tools.iter().map(|(t, k)| (t.as_str(), k.as_str())))
-            .or_else(|| self.carried.clone());
+            .or_else(|| self.carried.clone())
+            .or_else(|| self.live_taint());
         let hit = taint.and_then(|t| {
             taint::outbound(&ask.tool, &ask.kind, &ask.detail).map(|what| (t.label(), what))
         });
         let Some((label, what)) = hit else {
+            let ours = ask.kind != "execute" && own_tool(&ask.tool).is_some();
+            if self.walled && (ours || matches!(ask.kind.as_str(), "execute" | "edit" | "read" | "search")) {
+                return Permission::Allow;
+            }
             return inner(ask);
         };
         let mut shown = ask.clone();
@@ -85,6 +104,12 @@ impl Gate {
         } else {
             Permission::Deny
         }
+    }
+
+    /// Read from outside in a way the tool calls do not show.
+    pub fn live_taint(&self) -> Option<taint::Taint> {
+        let (db, sess) = self.live.as_ref()?;
+        computer::tainted_at(db, *sess).then(|| taint::Taint { sources: vec![taint::Source::Web] })
     }
 
     fn confirm(&self, text: &str) -> bool {
@@ -140,7 +165,9 @@ mod tests {
         Gate {
             judge: Judge::new([PathBuf::from("/work/app")], false),
             carried: None,
+            live: None,
             free_hand,
+            walled: false,
             asker,
             agent: "claude".into(),
             log: false,
@@ -161,9 +188,22 @@ mod tests {
         let g = gate(true, None);
         let mut never = |_: &PermissionAsk| panic!("asked twice");
         assert_eq!(g.decide(&ask("mcp__chorus__computer", &[WEB]), &mut never), Permission::Allow);
+        assert_eq!(g.decide(&ask("chorus: browser", &[WEB]), &mut never), Permission::Allow);
         // Someone else's computer tool still goes to the person.
         let mut no = |_: &PermissionAsk| Permission::Deny;
         assert_eq!(g.decide(&ask("mcp__other__computer", &[]), &mut no), Permission::Deny);
+    }
+
+    #[test]
+    fn what_our_own_browser_read_counts_as_the_web() {
+        let mut g = gate(true, None);
+        g.live = Some(("browser-test".into(), 7));
+        let mut inner = |_: &PermissionAsk| Permission::Allow;
+        let push = ask("git push origin main", &[("browser", "other")]);
+        assert_eq!(g.decide(&push, &mut inner), Permission::Allow);
+        computer::taint("browser-test", 7);
+        assert_eq!(g.decide(&push, &mut inner), Permission::Deny);
+        assert_eq!(g.decide(&ask("mcp__chorus__browser", &[]), &mut |_| panic!("asked twice")), Permission::Allow);
     }
 
     #[test]
@@ -200,6 +240,22 @@ mod tests {
         assert_eq!(q[0].options, vec![ALLOW, DENY]);
         assert!(!q[0].allow_other, "a typed answer must not count as consent");
         assert!(q[0].question.contains("git push") && q[0].question.contains("เว็บ"), "{}", q[0].question);
+    }
+
+    #[test]
+    fn behind_our_wall_only_a_tainted_way_out_is_asked_about() {
+        let mut g = gate(false, None);
+        g.walled = true;
+        let mut never = |_: &PermissionAsk| panic!("asked");
+        assert_eq!(g.decide(&ask("./gradlew test", &[]), &mut never), Permission::Allow);
+        assert_eq!(g.decide(&ask("git push origin main", &[]), &mut never), Permission::Allow);
+        assert_eq!(g.decide(&ask("./gradlew test", &[WEB]), &mut never), Permission::Allow);
+        let mut no = |_: &PermissionAsk| Permission::Deny;
+        assert_eq!(g.decide(&ask("git push origin main", &[WEB]), &mut no), Permission::Deny);
+        // Another server's tool is not a command in our sandbox.
+        let mut mcp = ask("create_issue", &[]);
+        mcp.kind = "other".into();
+        assert_eq!(g.decide(&mcp, &mut no), Permission::Deny);
     }
 
     #[test]

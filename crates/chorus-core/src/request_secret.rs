@@ -185,6 +185,7 @@ pub fn call(conn: &Connection, sess: i64, agent: &str, args: &Value) -> Result<V
     let reg = registered(conn, sess).ok_or(
         "no one is available to enter it right now; say what you need and stop",
     )?;
+    let mut kept_for = "";
     let text = match (reg.asker)(&req) {
         None => "The user declined to provide it. Do not ask again this turn; continue without it \
                  or say what is blocked."
@@ -201,6 +202,11 @@ pub fn call(conn: &Connection, sess: i64, agent: &str, args: &Value) -> Result<V
                 };
                 let (placeholder, stored) =
                     secrets::user_vault().put_requested(&req.name, &ans.value, scope);
+                kept_for = match ans.remember {
+                    Remember::Once => "once",
+                    Remember::Project => "project",
+                    Remember::All => "all",
+                };
                 let kept = match ans.remember {
                     Remember::Once => "for this run of Chorus only",
                     Remember::Project => "for this project",
@@ -221,6 +227,19 @@ pub fn call(conn: &Connection, sess: i64, agent: &str, args: &Value) -> Result<V
             }
         }
     };
+    crate::journal::note_asked(
+        conn,
+        sess,
+        &crate::journal::Asked {
+            kind: "secret",
+            agent,
+            title: &req.name,
+            reason: &req.reason,
+            answer: kept_for,
+            sent: &text,
+            ..Default::default()
+        },
+    );
     Ok(json!({ "content": [{ "type": "text", "text": text }] }))
 }
 
