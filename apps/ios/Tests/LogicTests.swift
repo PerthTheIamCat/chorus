@@ -54,6 +54,12 @@ struct LogicTests {
         let api = API(endpoint: pairing.endpoint, token: pairing.token)
         let health = try await api.health()
         precondition(health == "ok")
+        // Without a QR code: the digits are the ones the Mac computes (knock.rs).
+        let (a, one, two) = (String(repeating: "a", count: 64), String(repeating: "1", count: 64), String(repeating: "2", count: 64))
+        precondition(Knock.code(pin: a, number: one, nonce: two) == "541291")
+        var digits = ""
+        let knocked = try await Knock(pairing.endpoint).pair(device: "Test") { digits = $0 }
+        precondition(digits.count == 6 && knocked.token == pairing.token && knocked.endpoint == pairing.endpoint)
         let anonymous = API(endpoint: pairing.endpoint, token: nil)
         do { _ = try await anonymous.sessions(); fatalError("401") } catch APIError.unauthorized {}
         do { try await anonymous.events { _ in }; fatalError("stream 401") } catch APIError.unauthorized {}

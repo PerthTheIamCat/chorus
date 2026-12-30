@@ -13,6 +13,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -41,6 +42,7 @@ class MainActivity : ComponentActivity() {
             apiClient = app.apiClient,
             sseClient = app.sseClient,
             defaultDeviceName = deviceName,
+            nearbyMacs = app.nearbyMacs,
         )
     }
 
@@ -112,11 +114,18 @@ private fun ChorusNavApp(viewModel: ChorusViewModel) {
         startDestination = startDestination,
     ) {
         composable(Routes.PAIR) {
+            LifecycleStartEffect(Unit) {
+                viewModel.findMacs()
+                onStopOrDispose { viewModel.stopFindingMacs() }
+            }
             PairScreen(
                 state = uiState.pair,
                 onLinkChanged = viewModel::onPairLinkChanged,
                 onDeviceNameChanged = viewModel::onDeviceNameChanged,
                 onSubmit = viewModel::submitPairing,
+                onMac = viewModel::knock,
+                onSame = viewModel::digitsMatch,
+                onCancel = viewModel::cancelKnock,
             )
         }
 

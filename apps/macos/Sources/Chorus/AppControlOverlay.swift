@@ -142,7 +142,7 @@ final class AppControlOverlay: ObservableObject {
 }
 
 /// Buttons in a window that is not active answer the first click.
-private final class FirstClickHost: NSHostingView<AnyView> {
+final class FirstClickHost: NSHostingView<AnyView> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 

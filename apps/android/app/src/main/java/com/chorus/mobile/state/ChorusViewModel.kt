@@ -16,7 +16,10 @@ import com.chorus.mobile.core.SseEvent
 import com.chorus.mobile.core.SseStreamSignal
 import com.chorus.mobile.core.ThreadMessage
 import com.chorus.mobile.core.ThreadOrganizer
+import com.chorus.mobile.core.Knock
+import com.chorus.mobile.data.NearbyMacs
 import com.chorus.mobile.data.PairingStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,7 +35,16 @@ enum class ConnectionStatus {
     OFFLINE,
 }
 
+/** Asking a Mac found on the network, until both screens said yes. */
+data class KnockUiState(
+    val mac: String,
+    val digits: String? = null,
+    val same: Boolean = false,
+)
+
 data class PairUiState(
+    val macs: List<String> = emptyList(),
+    val knock: KnockUiState? = null,
     val linkInput: String = "",
     val deviceName: String = "Android",
     val isSubmitting: Boolean = false,
@@ -98,6 +110,7 @@ class ChorusViewModel(
     private val apiClient: ChorusApiClient,
     private val sseClient: SseClient,
     defaultDeviceName: String,
+    private val nearbyMacs: NearbyMacs? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -108,6 +121,9 @@ class ChorusViewModel(
     val uiState: StateFlow<ChorusUiState> = _uiState.asStateFlow()
 
     private var sseJob: Job? = null
+    private var findJob: Job? = null
+    private var knockJob: Job? = null
+    private var allowed: PairedConfig? = null
     private var activeThreadSessionId: String? = null
     private var activeChangesSessionId: String? = null
 
@@ -154,6 +170,82 @@ class ChorusViewModel(
         }
     }
 
+    private fun keep(config: PairedConfig) {
+        pairingStore.save(config)
+        _uiState.update { state ->
+            state.copy(
+                pairedConfig = config,
+                connectionStatus = ConnectionStatus.CONNECTING,
+                connectionDetail = null,
+                pair = state.pair.copy(
+                    knock = null,
+                    linkInput = "",
+                    isSubmitting = false,
+                    errorMessage = null,
+                    noticeMessage = null,
+                ),
+            )
+        }
+        startSse(config)
+        refreshSessions(isPullToRefresh = false)
+    }
+
+    fun findMacs() {
+        val nearby = nearbyMacs ?: return
+        if (findJob?.isActive == true) return
+        findJob = viewModelScope.launch {
+            nearby.names().collect { names -> _uiState.update { it.copy(pair = it.pair.copy(macs = names)) } }
+        }
+    }
+
+    fun stopFindingMacs() {
+        findJob?.cancel()
+        findJob = null
+    }
+
+    fun knock(mac: String) {
+        val nearby = nearbyMacs ?: return
+        if (knockJob?.isActive == true) return
+        allowed = null
+        _uiState.update {
+            it.copy(pair = it.pair.copy(knock = KnockUiState(mac), errorMessage = null, noticeMessage = null))
+        }
+        knockJob = viewModelScope.launch {
+            try {
+                val base = nearby.address(mac) ?: throw ChorusApiException.Unreachable()
+                allowed = Knock(base).pair(_uiState.value.pair.deviceName.trim().ifBlank { "Android" }) { digits ->
+                    _uiState.update { it.copy(pair = it.pair.copy(knock = it.pair.knock?.copy(digits = digits))) }
+                }
+                finishKnock()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val why = (e as? ChorusApiException)?.message ?: "ติดต่อ Mac ไม่ได้"
+                _uiState.update { it.copy(pair = it.pair.copy(knock = null, errorMessage = why)) }
+            }
+        }
+    }
+
+    fun digitsMatch() {
+        _uiState.update { it.copy(pair = it.pair.copy(knock = it.pair.knock?.copy(same = true))) }
+        finishKnock()
+    }
+
+    /** The Mac allowed it, and the person said the digits here are the same. */
+    private fun finishKnock() {
+        val config = allowed ?: return
+        if (_uiState.value.pair.knock?.same != true) return
+        allowed = null
+        keep(config)
+    }
+
+    fun cancelKnock() {
+        knockJob?.cancel()
+        knockJob = null
+        allowed = null
+        _uiState.update { it.copy(pair = it.pair.copy(knock = null)) }
+    }
+
     fun submitPairing(rawOverride: String? = null) {
         val currentPair = _uiState.value.pair
         val raw = (rawOverride ?: currentPair.linkInput).trim()
@@ -198,22 +290,7 @@ class ChorusViewModel(
                     deviceName = paired.deviceName.ifBlank { deviceName },
                     machineName = "",
                 )
-                pairingStore.save(config)
-                _uiState.update { state ->
-                    state.copy(
-                        pairedConfig = config,
-                        connectionStatus = ConnectionStatus.CONNECTING,
-                        connectionDetail = null,
-                        pair = state.pair.copy(
-                            linkInput = "",
-                            isSubmitting = false,
-                            errorMessage = null,
-                            noticeMessage = null,
-                        ),
-                    )
-                }
-                startSse(config)
-                refreshSessions(isPullToRefresh = false)
+                keep(config)
             } catch (e: ChorusApiException) {
                 val msg = when (e) {
                     is ChorusApiException.Unreachable -> "ติดต่อ Mac ไม่ได้ กรุณาตรวจสอบว่าเปิด Chorus และอยู่ในเครือข่ายเดียวกัน"
@@ -822,6 +899,7 @@ class ChorusViewModel(
         private val apiClient: ChorusApiClient,
         private val sseClient: SseClient,
         private val defaultDeviceName: String,
+        private val nearbyMacs: NearbyMacs,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -830,6 +908,7 @@ class ChorusViewModel(
                 apiClient = apiClient,
                 sseClient = sseClient,
                 defaultDeviceName = defaultDeviceName,
+                nearbyMacs = nearbyMacs,
             ) as T
         }
     }

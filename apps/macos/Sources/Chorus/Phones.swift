@@ -20,6 +20,12 @@ final class Phones: ObservableObject {
         let last_seen_at: Double
         var id: String { device_id }
     }
+    /// A phone that found this Mac and waits for a yes.
+    struct Knock: Decodable, Equatable {
+        let id: String
+        let name: String
+        let code: String
+    }
     struct Status: Decodable {
         let ok: Bool
         var error: String?
@@ -32,6 +38,7 @@ final class Phones: ObservableObject {
         var key: String?
         var devices: [Device]?
         var qr: String?
+        var knock: Knock?
     }
 
     @Published private(set) var on = false
@@ -45,6 +52,8 @@ final class Phones: ObservableObject {
     private var projects: AnyCancellable?
     private var door: PhoneDoor?
     private let network = NWPathMonitor()
+    private let knock = PhoneKnock()
+    private var again: DispatchWorkItem?
 
     func start(_ shell: ShellModel) {
         guard self.shell == nil else { return }
@@ -135,6 +144,9 @@ final class Phones: ObservableObject {
         guard let shell else { return then(Outcome(error: "Chorus ยังเปิดไม่เสร็จ")) }
         let open = shell.engine.runtime(StoreSession(db: cmd.db, id: cmd.session))
         switch cmd.op {
+        case "knock":
+            refresh()
+            then(Outcome(ok: true))
         case "stop":
             // What a phone queued goes back to the phone, not to the Mac's field.
             let mine = open.map { rt in
@@ -178,6 +190,7 @@ final class Phones: ObservableObject {
         guard s.ok else { problem = s.error; return s }
         guard let isOn = s.on else { return s }
         if on != isOn { on = isOn }
+        ask(s.knock)
         let why = s.problem ?? follow(s)
         if problem != why { problem = why }
         let there = door?.address != nil
@@ -188,6 +201,19 @@ final class Phones: ObservableObject {
 }
 
 extension Phones {
+    private func ask(_ k: Knock?) {
+        knock.show(k) { [weak self] yes in
+            guard let self, let k else { return }
+            self.call(yes ? "allow" : "deny", k.id)
+        }
+        again?.cancel()
+        guard k != nil else { return }
+        // The phone may give up first, and then the question goes too.
+        let next = DispatchWorkItem { [weak self] in self?.refresh() }
+        again = next
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: next)
+    }
+
     /// Keep the TLS door where the network is. Returns what went wrong.
     private func follow(_ s: Status) -> String? {
         guard s.on == true, let address = s.address, let port = s.tls_port, let api = s.port else {
@@ -201,7 +227,7 @@ extension Phones {
                   let d = PhoneDoor(cert: c, key: k) else { return "สร้างกุญแจเข้ารหัสสำหรับมือถือไม่ได้" }
             door = d
         }
-        door?.open(address, port: port, api: api) { [weak self] e in
+        door?.open(address, port: port, api: api, announce: true) { [weak self] e in
             self?.problem = "เปิดรับมือถือไม่ได้: \(e)"
             self?.reachable = false
         }

@@ -7,10 +7,12 @@
 //!
 //! This is plain HTTP and listens on loopback only. The app puts TLS in front
 //! of it on the local network (`PhoneDoor.swift`) with the key made here, and
-//! a phone accepts only the certificate whose hash was in the QR code.
+//! a phone accepts only the certificate it paired with: from the QR code, or
+//! from six digits compared by the person (`knock.rs`).
 
 use crate::http::{read_head, write_json, Head, HttpRequest, MAX_BODY_BYTES};
-use crate::pairing::{lan_address, PairingManager};
+use crate::knock::{sha256, Knocks};
+use crate::pairing::{lan_address, secure_token, PairingManager};
 use chorus_core::{actor, journal, ledger, secrets, EventKind, Store};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -19,7 +21,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Fixed: a paired phone remembers it.
 pub const PORT: u16 = 47832;
@@ -78,7 +80,8 @@ pub fn identity(dir: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
 
 /// Does what the phone asked, in the app. Blocks until done.
 /// `{"op":"send"|"stop"|"answer","folder","db","session",…}` in,
-/// `{"ok":true,…}` or `{"error":"…"}` out.
+/// `{"ok":true,…}` or `{"error":"…"}` out. `{"op":"knock"}`: `status` has a
+/// new `knock` to show.
 pub type Shell = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 
 /// A folder the person has as a project, and its ledger.
@@ -153,6 +156,9 @@ struct State {
 struct Inner {
     shell: Shell,
     pairing: PairingManager,
+    knocks: Mutex<Knocks>,
+    /// Where the certificate is.
+    dir: PathBuf,
     port: u16,
     state: Mutex<State>,
     beat: Condvar,
@@ -190,10 +196,13 @@ fn public_id(key: &Key) -> String {
 impl Mobile {
     /// Nothing listens until [`Self::set_on`].
     pub fn start(store: PathBuf, port: u16, shell: Shell) -> std::io::Result<Self> {
+        let dir = store.parent().map(Path::to_path_buf).unwrap_or_default();
         let pairing = PairingManager::new().with_store(store)?.with_endpoint(Some(format!("http://127.0.0.1:{port}")));
         let inner = Arc::new(Inner {
             shell,
             pairing,
+            knocks: Mutex::default(),
+            dir,
             port,
             state: Mutex::default(),
             beat: Condvar::new(),
@@ -221,6 +230,9 @@ impl Mobile {
             }
             start
         };
+        if !on {
+            lock(&self.inner.knocks).clear();
+        }
         self.inner.bind();
         if start {
             let inner = self.inner.clone();
@@ -239,17 +251,17 @@ impl Mobile {
         if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("bad certificate hash".into());
         }
-        let ip = lan_address().ok_or("Mac ยังไม่ได้ต่อ Wi-Fi หรือสาย LAN")?;
-        // The address changes with the router's mood; the name does not.
-        let host = match bonjour_name() {
-            Some(n) => format!("&host={n}.local"),
-            None => String::new(),
-        };
-        let endpoint = format!("https://{ip}:{}#pin={pin}{host}", self.inner.port.wrapping_add(1));
+        let endpoint = self.inner.endpoint(pin).ok_or("Mac ยังไม่ได้ต่อ Wi-Fi หรือสาย LAN")?;
         Ok(self.inner.pairing.initiate_host_session().map_err(|e| e.to_string())?.link(&endpoint))
     }
 
+    /// The person's answer to the `knock` in `status`.
+    pub fn answer_knock(&self, id: &str, allow: bool) -> bool {
+        lock(&self.inner.knocks).answer(id, allow, Instant::now())
+    }
+
     pub fn status(&self) -> Value {
+        let knock = lock(&self.inner.knocks).asking(Instant::now());
         let mut devices = self.inner.pairing.list_devices();
         devices.sort_by_key(|d| d.paired_at);
         let devices: Vec<Value> = devices
@@ -265,6 +277,8 @@ impl Mobile {
             "tls_port": self.inner.port.wrapping_add(1),
             "address": s.on.then(lan_address).flatten().map(|ip| ip.to_string()),
             "devices": devices,
+            // A phone that found this Mac and waits for a yes: {id, name, code}.
+            "knock": knock,
         })
     }
 
@@ -438,7 +452,7 @@ impl Inner {
         if req.headers.contains_key("origin") {
             return fail(&mut stream, 403, "Browser origins are not allowed");
         }
-        let pairing = req.method == "POST" && req.path == "/api/pairing/complete";
+        let pairing = req.method == "POST" && matches!(req.path.as_str(), "/api/pairing/complete" | "/api/pairing/hello" | "/api/pairing/open" | "/api/pairing/wait" | "/api/pairing/cancel");
         let health = req.method == "GET" && req.path == "/health";
         let device = req
             .headers
@@ -458,7 +472,13 @@ impl Inner {
             return write_json(&mut stream, 200, &json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")}));
         }
         if pairing {
-            return self.pair(&mut stream, &req);
+            if req.path == "/api/pairing/complete" {
+                return self.pair(&mut stream, &req);
+            }
+            return match self.knock(&req) {
+                Ok(v) => write_json(&mut stream, 200, &v),
+                Err((code, why)) => fail(&mut stream, code, why),
+            };
         }
         if req.method == "GET" && req.path == "/api/mobile/v1/events" {
             return self.stream(stream, &device.unwrap_or_default());
@@ -466,6 +486,53 @@ impl Inner {
         match self.reply(&req) {
             Ok(v) => write_json(&mut stream, 200, &v),
             Err((code, why)) => fail(&mut stream, code, &why),
+        }
+    }
+
+    /// How a phone reaches the app, given the certificate it answers with.
+    /// None without a network.
+    fn endpoint(&self, pin: &str) -> Option<String> {
+        let ip = lan_address()?;
+        // The address changes with the router's mood; the name does not.
+        let host = bonjour_name().map(|n| format!("&host={n}.local")).unwrap_or_default();
+        Some(format!("https://{ip}:{}#pin={pin}{host}", self.port.wrapping_add(1)))
+    }
+
+    /// Pairing with six digits (`knock.rs`).
+    fn knock(&self, req: &HttpRequest) -> Result<Value, (u16, &'static str)> {
+        const FAILED: (u16, &str) = (500, "จับคู่ไม่ได้ ลองใหม่อีกครั้ง");
+        let b: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        let text = |k: &str| b[k].as_str().unwrap_or_default();
+        let pin = || {
+            let cert = identity(&self.dir).and_then(|(cert, _)| std::fs::read(cert)).map_err(|_| FAILED)?;
+            sha256(&cert).map_err(|_| FAILED)
+        };
+        match req.path.rsplit('/').next().unwrap_or_default() {
+            "hello" => {
+                let (id, nonce) = (secure_token().map_err(|_| FAILED)?, secure_token().map_err(|_| FAILED)?);
+                lock(&self.knocks).hello(text("promise"), text("device_name"), id, nonce, Instant::now())
+            }
+            "open" => {
+                let pin = pin()?;
+                lock(&self.knocks).open(text("id"), text("number"), &pin, Instant::now())?;
+                // The app shows the question; it blocks, the phone does not wait for it.
+                let shell = self.shell.clone();
+                std::thread::spawn(move || shell(&json!({"op": "knock", "folder": "", "db": "", "session": 0})));
+                Ok(json!({"ok": true}))
+            }
+            "wait" => {
+                let endpoint = self.endpoint(&pin()?);
+                lock(&self.knocks).wait(text("id"), Instant::now(), |name| {
+                    let d = self.pairing.admit(name).map_err(|e| e.to_string())?;
+                    let mut v = serde_json::to_value(&d).map_err(|e| e.to_string())?;
+                    v["endpoint"] = endpoint.into();
+                    Ok(v)
+                })
+            }
+            _ => {
+                lock(&self.knocks).cancel(text("id"));
+                Ok(json!({"ok": true}))
+            }
         }
     }
 

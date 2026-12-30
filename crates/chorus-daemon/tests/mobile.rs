@@ -342,3 +342,64 @@ fn plain_http_is_never_offered_to_the_network() {
         assert!(TcpStream::connect_timeout(&(ip, f.port).into(), Duration::from_secs(1)).is_err());
     }
 }
+
+/// Found on the network, no QR code: the phone promises a number, the person
+/// sees six digits on the Mac, and only their yes makes a token.
+#[test]
+fn a_phone_pairs_with_six_digits_only_after_a_yes() {
+    let f = fixture();
+    let sha = |s: &str| {
+        let mut p = std::process::Command::new("/usr/bin/openssl")
+            .args(["dgst", "-sha256"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        p.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
+        String::from_utf8(p.wait_with_output().unwrap().stdout).unwrap().trim().rsplit(' ').next().unwrap().to_string()
+    };
+    let post = |step: &str, body: Value| f.call("", "POST", &format!("/api/pairing/{step}"), body);
+    let number = "1".repeat(64);
+    let knock = || {
+        let (code, r) = post("hello", json!({"promise": sha(&number), "device_name": "iPad"}));
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(f.mobile.status()["knock"], Value::Null, "asked before the promise was kept");
+        let id = r["id"].as_str().unwrap().to_string();
+        assert_eq!(post("open", json!({"id": id, "number": number})).0, 200);
+        id
+    };
+
+    let id = knock();
+    assert_eq!(post("wait", json!({"id": id})), (200, json!({"status": "waiting"})));
+    let shown = f.mobile.status()["knock"].clone();
+    assert_eq!(shown["name"], "iPad");
+    assert_eq!(shown["code"].as_str().unwrap().len(), 6);
+    assert!(f.mobile.status()["devices"].as_array().unwrap().is_empty());
+    for _ in 0..100 {
+        if f.asked.lock().unwrap().iter().any(|v| v["op"] == "knock") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(f.asked.lock().unwrap().iter().any(|v| v["op"] == "knock"), "the app was not told");
+
+    assert!(f.mobile.answer_knock(shown["id"].as_str().unwrap(), true));
+    let (code, got) = post("wait", json!({"id": id}));
+    assert_eq!((code, got["status"].as_str()), (200, Some("allowed")));
+    assert_eq!(f.call(got["auth_token"].as_str().unwrap(), "GET", "/api/mobile/v1/sessions", json!({})).0, 200);
+    assert_eq!(f.mobile.status()["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(f.mobile.status()["knock"], Value::Null);
+
+    // The phone changed its mind: the question goes away.
+    let id = knock();
+    post("cancel", json!({"id": id}));
+    assert_eq!(f.mobile.status()["knock"], Value::Null);
+    assert_eq!(post("wait", json!({"id": id})).0, 410);
+
+    let id = knock();
+    let shown = f.mobile.status()["knock"]["id"].as_str().unwrap().to_string();
+    assert!(f.mobile.answer_knock(&shown, false));
+    assert_eq!(post("wait", json!({"id": id})).0, 403);
+    assert_eq!(post("hello", json!({"promise": sha(&number)})).0, 429);
+    assert_eq!(f.mobile.status()["devices"].as_array().unwrap().len(), 1);
+}

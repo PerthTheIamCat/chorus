@@ -16,7 +16,7 @@ enum APIError: LocalizedError {
 
 /// Where the Mac is: `https://address:port#pin=…&host=…`. What follows `#`
 /// never leaves the phone.
-private struct Route {
+struct Route {
     /// SHA-256 of the Mac's certificate; none on loopback, where the simulator
     /// and the tests are.
     let pin: String?
@@ -59,20 +59,25 @@ private final class LastRoute: @unchecked Sendable {
     func worked(_ base: URL) { lock.withLock { good = base } }
 }
 
-private final class MacOnly: NSObject, URLSessionTaskDelegate {
+final class MacOnly: NSObject, URLSessionTaskDelegate {
     let pin: String?
     init(_ pin: String?) { self.pin = pin }
 
+    /// SHA-256 of the certificate that answered.
+    static func hash(_ trust: SecTrust) -> String? {
+        guard let leaf = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first else { return nil }
+        return SHA256.hash(data: SecCertificateCopyData(leaf) as Data).map { String(format: "%02x", $0) }.joined()
+    }
+
     /// The Mac's certificate is its own, so what counts is that it is the one
-    /// from the QR code, whatever address answers.
+    /// this phone paired with, whatever address answers.
     func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
             return completionHandler(.performDefaultHandling, nil)
         }
         guard let pin, let trust = challenge.protectionSpace.serverTrust,
-              let leaf = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first,
-              SHA256.hash(data: SecCertificateCopyData(leaf) as Data).map({ String(format: "%02x", $0) }).joined() == pin
+              Self.hash(trust) == pin
         else { return completionHandler(.cancelAuthenticationChallenge, nil) }
         completionHandler(.useCredential, URLCredential(trust: trust))
     }

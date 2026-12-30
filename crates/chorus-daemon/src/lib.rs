@@ -9,6 +9,7 @@ pub mod events;
 pub mod http;
 pub mod interaction;
 pub mod ipc;
+mod knock;
 pub mod lifecycle;
 pub mod mobile;
 pub mod monitor;

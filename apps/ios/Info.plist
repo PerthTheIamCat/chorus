@@ -4,7 +4,8 @@
 <key>CFBundleShortVersionString</key><string>1.0</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>NSCameraUsageDescription</key><string>ใช้กล้องสแกนรหัส QR เพื่อเชื่อมกับ Mac</string>
-<key>NSLocalNetworkUsageDescription</key><string>เชื่อมกับ Chorus บน Mac เพื่อดูและตอบข้อความ</string>
+<key>NSLocalNetworkUsageDescription</key><string>หา Chorus บน Mac ใน Wi-Fi เดียวกัน แล้วเชื่อมต่อเพื่อดูและตอบข้อความ</string>
+<key>NSBonjourServices</key><array><string>_chorus._tcp</string></array>
 <key>NSAppTransportSecurity</key><dict>
 <key>NSAllowsLocalNetworking</key><true/>
 <key>NSExceptionDomains</key><dict>

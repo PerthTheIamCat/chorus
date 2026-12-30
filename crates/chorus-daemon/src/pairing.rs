@@ -110,6 +110,31 @@ impl PairingState {
         std::io::Write::write_all(&mut o.open(&tmp)?, &serde_json::to_vec_pretty(&list)?)?;
         std::fs::rename(tmp, path)
     }
+
+    fn enroll(&mut self, device_name: &str) -> Result<PairedDevice> {
+        // Persistent auth bearer token.
+        let now = now_secs();
+        let device_id = format!("device_{}", secure_token()?);
+        let auth_token = format!("cpt_{}", secure_token()?);
+
+        let device = PairedDevice {
+            device_id: device_id.clone(),
+            device_name: device_name.to_string(),
+            auth_token: auth_token.clone(),
+            paired_at: now,
+            last_seen_at: now,
+        };
+
+        let token_hash = hash(&auth_token);
+        self.devices.insert(device_id.clone(), PairedDevice { auth_token: String::new(), ..device.clone() });
+        self.token_to_device.insert(token_hash.clone(), device_id.clone());
+        if let Err(e) = self.save() {
+            self.devices.remove(&device_id);
+            self.token_to_device.remove(&token_hash);
+            return Err(e.into());
+        }
+        Ok(device)
+    }
 }
 
 impl Default for PairingManager {
@@ -226,31 +251,17 @@ impl PairingManager {
             return Err(DaemonError::InvalidRequest("invalid pairing token".into()));
         }
 
-        // Generate persistent auth bearer token
-        let device_id = format!("device_{}", secure_token()?);
-        let auth_token = format!("cpt_{}", secure_token()?);
-
-        let device = PairedDevice {
-            device_id: device_id.clone(),
-            device_name: device_name.to_string(),
-            auth_token: auth_token.clone(),
-            paired_at: now,
-            last_seen_at: now,
-        };
-
-        let token_hash = hash(&auth_token);
-        lock.devices.insert(device_id.clone(), PairedDevice { auth_token: String::new(), ..device.clone() });
-        lock.token_to_device.insert(token_hash.clone(), device_id.clone());
-        if let Err(e) = lock.save() {
-            lock.devices.remove(&device_id);
-            lock.token_to_device.remove(&token_hash);
-            return Err(e.into());
-        }
+        let device = lock.enroll(device_name)?;
 
         // Consume one-time pairing session
         lock.active_session = None;
 
         Ok(device)
+    }
+
+    /// A phone the person allowed on this Mac's screen.
+    pub fn admit(&self, device_name: &str) -> Result<PairedDevice> {
+        self.inner.lock().unwrap().enroll(device_name)
     }
 
     /// Verify authorization bearer token from mobile request.
@@ -287,7 +298,7 @@ impl PairingManager {
 }
 
 /// Use the OS entropy source; fail closed if it is unavailable.
-fn secure_token() -> std::io::Result<String> {
+pub(crate) fn secure_token() -> std::io::Result<String> {
     let mut bytes = [0u8; 32];
     // SAFETY: bytes is writable for its full length, below getentropy's 256-byte limit.
     if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {

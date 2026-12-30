@@ -20,20 +20,24 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,6 +55,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.chorus.mobile.state.KnockUiState
 import com.chorus.mobile.state.PairUiState
 import com.chorus.mobile.ui.components.QrScannerScreen
 
@@ -60,6 +65,9 @@ fun PairScreen(
     onLinkChanged: (String) -> Unit,
     onDeviceNameChanged: (String) -> Unit,
     onSubmit: (String?) -> Unit,
+    onMac: (String) -> Unit,
+    onSame: () -> Unit,
+    onCancel: () -> Unit,
 ) {
     var showScanner by rememberSaveable { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
@@ -74,6 +82,8 @@ fun PairScreen(
         )
         return
     }
+
+    state.knock?.let { KnockDialog(it, onSame, onCancel) }
 
     Scaffold { innerPadding ->
         Column(
@@ -100,7 +110,7 @@ fun PairScreen(
                     modifier = Modifier.semantics { heading() },
                 )
                 Text(
-                    text = "สแกน QR ที่แสดงบนแอป Chorus บน Mac หรือวางลิงก์ chorus://pair ด้านล่างเพื่อดูและตอบเอเจนต์จากมือถือ",
+                    text = "เปิด Chorus บน Mac ที่ต่อ Wi-Fi เดียวกัน แล้วเปิดสวิตช์ที่ ตั้งค่า › มือถือ",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -132,7 +142,34 @@ fun PairScreen(
                 }
             }
 
-            Button(
+            if (state.macs.isEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Text("กำลังหา Mac ในเครือข่ายนี้", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            for (mac in state.macs) {
+                Button(
+                    onClick = { onMac(mac) },
+                    enabled = !state.isSubmitting,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Icon(imageVector = Icons.Outlined.Computer, contentDescription = null)
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(text = mac, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                }
+            }
+
+            Text(
+                text = "หา Mac ไม่เจอ",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedButton(
                 onClick = { showScanner = true },
                 enabled = !state.isSubmitting,
                 modifier = Modifier
@@ -260,4 +297,38 @@ fun PairScreen(
             Spacer(modifier = Modifier.height(8.dp))
         }
     }
+}
+
+/** The digits, until both screens said yes: allowed there, and the same here. */
+@Composable
+private fun KnockDialog(knock: KnockUiState, onSame: () -> Unit, onCancel: () -> Unit) {
+    AlertDialog(
+        // Only the buttons: a stray tap outside must not end it.
+        onDismissRequest = {},
+        title = { Text(knock.mac) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                val digits = knock.digits
+                if (digits == null) {
+                    Text("กำลังติดต่อ Mac")
+                } else {
+                    Text(
+                        text = "${digits.take(3)} ${digits.drop(3)}",
+                        style = MaterialTheme.typography.displaySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.semantics { contentDescription = digits.toList().joinToString(" ") },
+                    )
+                    Text(
+                        if (knock.same) "รอกดอนุญาตบน Mac"
+                        else "ดูเลขบนจอ Mac ถ้าตรงกัน กดอนุญาตที่ Mac แล้วกดปุ่มด้านล่าง",
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onSame, enabled = knock.digits != null && !knock.same) { Text("เลขตรงกัน") }
+        },
+        dismissButton = { TextButton(onClick = onCancel) { Text("ยกเลิก") } },
+    )
 }

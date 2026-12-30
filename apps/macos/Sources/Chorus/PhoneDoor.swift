@@ -9,6 +9,7 @@ import Security
 final class PhoneDoor: @unchecked Sendable {
     /// SHA-256 of the certificate. A phone accepts this one and no other.
     let pin: String
+    static let service = "_chorus._tcp"
     private let identity: sec_identity_t
     private let queue = DispatchQueue(label: "chorus.phone.door")
     private var listener: NWListener?
@@ -24,10 +25,11 @@ final class PhoneDoor: @unchecked Sendable {
     }
 
     /// Listen at `address`:`port` for the API on loopback at `api`. `failed` is
-    /// called on the main queue.
-    func open(_ address: String, port: UInt16, api: UInt16, failed: @escaping @MainActor (String) -> Void) {
+    /// called on the main queue. `announce`: phones on the network see this Mac's
+    /// name; the QR code works without.
+    func open(_ address: String, port: UInt16, api: UInt16, announce: Bool = false, failed: @escaping @MainActor (String) -> Void) {
         close()
-        guard let port = NWEndpoint.Port(rawValue: port), let api = NWEndpoint.Port(rawValue: api) else { return }
+        guard let at = NWEndpoint.Port(rawValue: port), let api = NWEndpoint.Port(rawValue: api) else { return }
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_local_identity(tls.securityProtocolOptions, identity)
         sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
@@ -36,14 +38,17 @@ final class PhoneDoor: @unchecked Sendable {
         tcp.enableKeepalive = true
         let params = NWParameters(tls: tls, tcp: tcp)
         params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = .hostPort(host: .init(address), port: port)
+        params.requiredLocalEndpoint = .hostPort(host: .init(address), port: at)
         do {
             let l = try NWListener(using: params)
+            if announce { l.service = .init(type: Self.service) }
             l.stateUpdateHandler = { [weak self, weak l] state in
                 guard case let .failed(e) = state else { return }
                 DispatchQueue.main.async {
                     guard let self, let l, self.listener === l else { return }
                     self.close()
+                    // The person may have said no to being seen.
+                    if announce { return self.open(address, port: port, api: api.rawValue, failed: failed) }
                     failed(e.localizedDescription)
                 }
             }

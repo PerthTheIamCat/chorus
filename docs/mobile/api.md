@@ -11,7 +11,8 @@ No third-party dependency beyond what is listed per app below.
 
 ## Screens
 
-1. **Pair** (first run): "เชื่อมกับ Mac". Scan the QR shown on the Mac, or paste
+1. **Pair** (first run): "เชื่อมกับ Mac". Macs on this network by name; tap one, compare
+   six digits, allow it on the Mac. Otherwise scan the QR shown on the Mac, or paste
    the `chorus://pair?...` link. Errors: expired, wrong code, Mac not reachable.
 2. **Sessions**: grouped by project; each row has title, agent, status
    (`running`, `waiting`, `idle`) and time. `waiting` rows come first, with a badge.
@@ -33,12 +34,12 @@ otherwise the platform's own.
 
 ## Transport
 
-HTTP/1.1 over TLS to `endpoint` from the QR, on the same Wi-Fi or cable as the
+HTTP/1.1 over TLS to `endpoint` from pairing, on the same Wi-Fi or cable as the
 Mac: `https://<address>:47833#pin=<hex>&host=<name>.local`. What follows `#`
 stays on the phone. `pin` is the SHA-256 of the Mac's own certificate (DER):
 accept that one, whatever name or address it answers at, and no other. `host` is
 for when the address changes; try both. Refuse `https` without a `pin`, and
-`http` except on loopback, where the mock is. Every call except `pair` and
+`http` except on loopback, where the mock is. Every call except pairing and
 `health` sends `Authorization: Bearer <auth_token>`. No `Origin` header. The token
 lives in the Keychain / Android Keystore-encrypted storage; never log it.
 A `401` means unpaired: forget the token and show Pair.
@@ -53,6 +54,27 @@ QR: `chorus://pair?token=<pairing_token>&endpoint=<url, percent-encoded>`
 
 `POST /api/pairing/complete` `{"pairing_token","device_name"}` →
 `{"device_id","device_name","auth_token","paired_at","last_seen_at"}`
+
+Without a QR, the phone finds the Mac as Bonjour service `_chorus._tcp` (the
+instance name is the Mac's name) and connects with TLS, accepting any certificate
+on the first call and only that one afterwards. `pin` is its SHA-256. Then:
+
+1. `number` = 32 random bytes as lowercase hex.
+   `POST /api/pairing/hello` `{"promise": sha256(number), "device_name"}` → `{"id","nonce"}`
+2. `POST /api/pairing/open` `{"id","number"}` → `{"ok":true}`. The Mac asks the person.
+3. Both show six digits: the first 8 hex digits of
+   `sha256("chorus-pair-1|" + pin + "|" + number + "|" + nonce)` as a number, mod
+   1,000,000, padded with zeros. Hashes are of the ASCII text, in lowercase hex.
+   Check: pin `a`×64, number `1`×64, nonce `2`×64 gives `541291`.
+4. `POST /api/pairing/wait` `{"id"}` every second → `{"status":"waiting"}`, then
+   `{"status":"allowed","endpoint", ...as from complete...}`. `endpoint` may be null,
+   and is used only if its `pin` is the one seen. Keep the token only once the
+   person also said on the phone that the digits match.
+5. `POST /api/pairing/cancel` `{"id"}` when the phone gives up.
+
+`400` bad request, `403` the person said no, `409` another phone is asking, `410`
+over (2 minutes, or 15 s without `wait`), `429` right after a no. The order matters:
+`crates/chorus-daemon/src/knock.rs` says why.
 
 `GET /api/mobile/v1/sessions` →
 ```json

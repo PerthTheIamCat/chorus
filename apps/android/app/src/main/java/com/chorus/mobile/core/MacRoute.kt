@@ -18,7 +18,7 @@ import javax.net.ssl.X509TrustManager
  * never leaves the phone: `pin` is the SHA-256 of the Mac's certificate, `host`
  * its name on the network, for when its address changes.
  */
-class MacRoute private constructor(val url: HttpUrl, private val pin: String?, private val host: String?) {
+class MacRoute private constructor(val url: HttpUrl, val pin: String?, private val host: String?) {
     companion object {
         private val LOOPBACK = setOf("127.0.0.1", "localhost", "::1", "10.0.2.2")
 

@@ -55,6 +55,17 @@ class MockServerIntegrationTest {
         pairLink = firstLine.trim()
     }
 
+    /** The digits are the ones the Mac computes (knock.rs), and a yes pairs. */
+    @Test
+    fun pairsWithSixDigits() = runBlocking {
+        assertEquals("541291", Knock.code("a".repeat(64), "1".repeat(64), "2".repeat(64)))
+        val base = (PairingLinkParser.parse(pairLink) as PairingLinkResult.Valid).params.endpoint
+        var digits = ""
+        val config = withTimeout(10_000) { Knock(base).pair("Test") { digits = it } }
+        assertEquals(6, digits.length)
+        assertEquals("Mac จำลอง", api.getSessions(config.endpoint, config.authToken).machine)
+    }
+
     @After
     fun tearDown() {
         process?.destroyForcibly()

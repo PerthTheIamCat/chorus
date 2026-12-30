@@ -5212,7 +5212,8 @@ impl Drop for PhoneAsk {
 /// Serve paired phones (`docs/mobile/api.md`). Call once at launch, before any
 /// session opens; nothing listens until `chorus_mobile_json("on")`. `cb` does
 /// what a phone asked: given `{"op":"send"|"stop"|"answer","folder","db",
-/// "session",…}`, write `{"ok":true,"queued":bool,"gone":bool}` or
+/// "session",…}` (or `{"op":"knock",…}`: read `status` again, a phone waits
+/// for a yes), write `{"ok":true,"queued":bool,"gone":bool}` or
 /// `{"error":"…"}` and return non-zero. Called on a background thread; block
 /// until it is done. Returns the same JSON as `chorus_mobile_json("status")`.
 ///
@@ -5245,10 +5246,11 @@ pub unsafe extern "C" fn chorus_mobile_start(cb: QuestionCallback, ctx: *mut std
 /// `op`: `status` | `on` | `off` | `identity` (files of the certificate
 /// and key to answer phones with: `{ok, cert, key}`) | `pair` (`arg` = SHA-256
 /// of that certificate, hex) | `revoke` (`arg` = device id) |
+/// `allow` / `deny` (`arg` = `knock.id`) |
 /// `projects` (`arg` = `[{"name","folder","db"}]`) | `failed` (`arg` =
 /// `{"db","session","text"}`: why a turn failed, in the person's words).
 /// JSON: `{ok, on, port, tls_port, address, problem, devices:[{device_id, device_name,
-/// paired_at, last_seen_at}]}`; `pair` adds `qr` (the link, good for 5
+/// paired_at, last_seen_at}], knock: null | {id, name, code}}`; `pair` adds `qr` (the link, good for 5
 /// minutes and one phone).
 ///
 /// # Safety
@@ -5277,6 +5279,10 @@ fn mobile_reply(op: &str, arg: &str) -> *mut c_char {
                 if !m.revoke(arg) {
                     return Err("ไม่พบมือถือเครื่องนี้แล้ว".into());
                 }
+            }
+            // False: the phone gave up first. `status` no longer has it.
+            "allow" | "deny" => {
+                m.answer_knock(arg, op == "allow");
             }
             "projects" => m.set_projects(serde_json::from_str(arg).map_err(|e| e.to_string())?),
             "failed" => {

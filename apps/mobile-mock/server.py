@@ -6,12 +6,13 @@
 Send "ask" in a thread to get a permission, "question" for a question; any
 other text gets a streamed answer.
 """
-import json, queue, sys, threading, time, uuid
+import hashlib, json, queue, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 47900
 PAIR, TOKEN = "mock-pair", "mock-token"
+KNOCK = {}
 now = lambda: int(time.time() * 1000)
 lock, streams, seen, seq = threading.RLock(), [], set(), [100]
 
@@ -147,6 +148,24 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         p, b = [unquote(x) for x in urlparse(self.path).path.strip("/").split("/")], self.body()
+        if p == ["api", "pairing", "hello"]:
+            KNOCK.update(id="k%d" % now(), promise=b.get("promise"), waits=0)
+            return self.out({"id": KNOCK["id"], "nonce": "2" * 64})
+        if p[:2] == ["api", "pairing"] and p[2] in ("open", "wait", "cancel"):
+            if b.get("id") != KNOCK.get("id"):
+                return self.out({"error": "คำขอจับคู่หมดเวลาแล้ว ลองใหม่อีกครั้ง"}, 410)
+            if p[2] == "open" and hashlib.sha256(b["number"].encode()).hexdigest() != KNOCK["promise"]:
+                return self.out({"error": "คำขอจับคู่ไม่ถูกต้อง"}, 400)
+            if p[2] == "cancel":
+                KNOCK.clear()
+            if p[2] != "wait":
+                return self.out({"ok": True})
+            # Someone at the Mac takes a moment, then allows it.
+            KNOCK["waits"] += 1
+            if KNOCK["waits"] < 2:
+                return self.out({"status": "waiting"})
+            return self.out({"status": "allowed", "device_id": "d1", "device_name": "", "auth_token": TOKEN,
+                             "paired_at": now(), "last_seen_at": now(), "endpoint": None})
         if p == ["api", "pairing", "complete"]:
             if b.get("pairing_token") != PAIR:
                 return self.out({"error": "รหัสเชื่อมไม่ถูกต้องหรือหมดอายุ"}, 400)

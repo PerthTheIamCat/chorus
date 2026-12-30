@@ -75,7 +75,9 @@ struct RemotePairingView: View {
             }
             .padding(.vertical, 6)
         } else {
-            SettingsRow(title: "สร้าง QR ให้มือถือสแกน", detail: "มือถือต้องต่อ Wi-Fi เดียวกับ Mac") {
+            SettingsRow(title: "เปิดแอป Chorus บนมือถือ แล้วแตะชื่อ Mac เครื่องนี้",
+                        detail: "มือถือต้องต่อ Wi-Fi เดียวกับ Mac จากนั้นกดอนุญาตบน Mac") { EmptyView() }
+            SettingsRow(title: "หาไม่เจอ ใช้ QR แทน") {
                 Button("สร้าง QR") { make() }.disabled(!phones.reachable)
             }
         }

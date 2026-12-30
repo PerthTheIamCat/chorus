@@ -110,6 +110,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <string>Chorus ใช้ไมโครโฟนเพื่อถอดเสียงพูดเป็นข้อความในช่องพิมพ์ เสียงประมวลผลบนเครื่องนี้เท่านั้น</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Chorus ถอดเสียงพูดเป็นข้อความบนเครื่องนี้ ไม่ส่งเสียงออกไปที่เซิร์ฟเวอร์</string>
+    <!-- Paired phones reach this Mac on the same Wi-Fi (PhoneDoor.swift). -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Chorus ให้มือถือของคุณที่อยู่ Wi-Fi เดียวกันหา Mac เครื่องนี้เจอและเชื่อมต่อได้</string>
+    <key>NSBonjourServices</key>         <array><string>_chorus._tcp</string></array>
     <!-- Chorus spawns agent CLIs (claude, codex) as child processes and reads
          the user's repo. Both die under the App Sandbox, so it is off until
          the Seatbelt profile in the design doc is actually written. -->

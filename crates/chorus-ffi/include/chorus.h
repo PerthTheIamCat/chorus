@@ -690,13 +690,15 @@ char *chorus_attachment_route_note(const char *media_types);
  * asked, on a background thread, and blocks until done: json is
  * {"op":"send"|"stop"|"answer","folder","db","session",...}; write
  * {"ok":true,"queued":bool,"gone":bool} or {"error":"..."} to buf, return 1.
+ * {"op":"knock",...} means: read status again, a phone waits for a yes.
  * It listens on loopback only; the shell answers phones with TLS at
  * "address":"tls_port" (address null: no network) and passes the bytes on.
  * Ops: status | on | off | identity ({"ok","cert","key"}: DER files to answer
- * with) | pair (arg = SHA-256 of cert, hex) | revoke (arg = device id) | projects (arg =
+ * with) | pair (arg = SHA-256 of cert, hex) | revoke (arg = device id) |
+ * allow | deny (arg = knock.id) | projects (arg =
  * [{"name","folder","db"}]) | failed (arg = {"db","session","text"}).
  * Both return {"ok","on","port","tls_port","address","problem","devices":[{"device_id",
- * "device_name","paired_at","last_seen_at"}]}; "pair" adds "qr". */
+ * "device_name","paired_at","last_seen_at"}],"knock":null|{"id","name","code"}}; "pair" adds "qr". */
 char *chorus_mobile_start(int32_t (*cb)(void *ctx, const char *json, char *buf, size_t cap), void *ctx);
 char *chorus_mobile_json(const char *op, const char *arg);
 
