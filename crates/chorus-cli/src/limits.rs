@@ -427,6 +427,36 @@ fn usage_cache_path(dir: &Path) -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(format!(".chorus/cache/claude-usage-{tag}.json")))
 }
 
+/// What a CLI prints, for up to 20 seconds.
+fn answer_of(mut cmd: std::process::Command) -> Option<String> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    chorus_acp::own_group(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
+        s
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            _ => {
+                chorus_acp::end_group(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    reader.join().ok()
+}
+
 /// Claude's 5-hour / weekly usage for the login in `dir` (`custom` = a
 /// Chorus-made account that needs `CLAUDE_CONFIG_DIR`; otherwise the CLI's
 /// own default). Cached; `None` if the CLI is missing, logged out or slow.
@@ -457,35 +487,11 @@ pub fn claude_rate_limits(dir: &Path, custom: bool) -> Option<RateLimits> {
     }
     let mut cmd = std::process::Command::new("claude");
     cmd.args(["-p", "/usage"])
-        .current_dir(std::env::temp_dir())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .current_dir(std::env::temp_dir());
     if custom {
         cmd.env("CLAUDE_CONFIG_DIR", dir);
     }
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
-        s
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(50))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-        }
-    }
-    let r = parse_claude_usage(&reader.join().ok()?)?;
+    let r = parse_claude_usage(&answer_of(cmd)?)?;
     if let Some(p) = cache {
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);
@@ -606,16 +612,18 @@ fn parse_antigravity_group(g: &serde_json::Value) -> Option<ModelQuotaGroup> {
     Some(ModelQuotaGroup { name, description, weekly, five_hour })
 }
 
-/// Parse Antigravity quota snapshots from statusline bridges (AIUsageBar, Chorus cache, or raw status JSON).
+/// Parse Antigravity's quota: `agy usage --json`, or a snapshot from a
+/// statusline bridge (AIUsageBar, Chorus cache, or raw status JSON).
 pub fn parse_antigravity_usage(text: &str) -> Option<RateLimits> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
 
     // 1. Model groups. Two shapes carry them: the language server's
-    // RetrieveUserQuotaSummary (`displayName` + `buckets`), and the record
+    // RetrieveUserQuotaSummary (`displayName` + `buckets`; `agy usage --json`
+    // has it under `command.data`, in snake case), and the record
     // AIUsageBar persists from it (`name` + flat `five_hour_used`/`weekly_used`
     // per group). The second used to fall through the first reader and come
     // out as nameless "Model Group" rows with no numbers.
-    let groups_val = v.get("response").and_then(|r| r.get("groups")).or_else(|| v.get("groups"));
+    let groups_val = v.get("response").and_then(|r| r.get("groups")).or_else(|| v.get("groups")).or_else(|| v.pointer("/command/data/groups"));
     if let Some(groups_arr) = groups_val.and_then(|g| g.as_array()) {
         let model_groups: Vec<ModelQuotaGroup> = groups_arr.iter().filter_map(parse_antigravity_group).collect();
         let with_data = |g: &ModelQuotaGroup| g.five_hour.is_some() || g.weekly.is_some();
@@ -752,15 +760,39 @@ fn fresh_antigravity_snapshot(path: &Path, now_secs: i64) -> Option<RateLimits> 
     parse_antigravity_usage(&text)
 }
 
-/// Antigravity 5-hour and weekly usage snapshot. Reads only statusline bridge
-/// files (AIUsageBar, Chorus cache, account directory), and only a fresh
-/// one; otherwise unknown.
-pub fn antigravity_rate_limits(dir: &Path) -> Option<RateLimits> {
-    // No live query. Antigravity exposes quota only through its language
-    // server, and reaching that meant scraping another product's CSRF token
-    // out of `ps` (every user's processes) and replaying it with `curl -k`.
-    // Chorus never reads another tool's credentials, so without a statusline
-    // bridge file the quota is unknown (`None`).
+/// `agy usage --json` (seen in 1.6.5): the account's quota, without a model
+/// call. An older `agy` does not know it. Reused like Claude's answer, and so
+/// is a failure, which can take the whole wait.
+fn ask_agy(dir: &Path, custom: bool) -> Option<RateLimits> {
+    type Asked = std::collections::HashMap<PathBuf, (i64, Option<RateLimits>)>;
+    static ASKED: std::sync::Mutex<Option<Asked>> = std::sync::Mutex::new(None);
+    // Held while asking: two panes opening at once ask once.
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    let asked = asked.get_or_insert_default();
+    if let Some((at, r)) = asked.get(dir) {
+        if now_ms() - at < USAGE_TTL_MS {
+            return r.clone();
+        }
+    }
+    let mut cmd = std::process::Command::new(chorus_acp::agy::find_agy(std::env::var_os("PATH")));
+    cmd.args(["usage", "--json"]).current_dir(std::env::temp_dir());
+    if custom {
+        cmd.env("ANTIGRAVITY_CONFIG_DIR", dir);
+    }
+    let r = answer_of(cmd).and_then(|s| parse_antigravity_usage(&s));
+    asked.insert(dir.to_path_buf(), (now_ms(), r.clone()));
+    r
+}
+
+/// Antigravity's 5-hour and weekly usage: what `agy` says, else a fresh
+/// statusline bridge file (AIUsageBar, Chorus cache, account directory), else
+/// unknown.
+pub fn antigravity_rate_limits(dir: &Path, custom: bool) -> Option<RateLimits> {
+    if let Some(r) = ask_agy(dir, custom) {
+        return Some(r);
+    }
+    // Never its language server: reaching that meant scraping another
+    // product's CSRF token out of `ps` and replaying it with `curl -k`.
     let mut candidates = vec![dir.join("antigravity-statusline.json")];
     if let Some(h) = std::env::var_os("HOME").map(PathBuf::from) {
         candidates.push(h.join("Library/Application Support/AIUsageBar/antigravity-statusline.json"));
@@ -823,8 +855,8 @@ pub fn usage_report() -> Vec<AccountUsage> {
                 codex_rate_limits(&dir)
             } else if agent == "claude" && ready {
                 claude_rate_limits(&dir, a.is_some())
-            } else if antigravity {
-                antigravity_rate_limits(&dir)
+            } else if antigravity && ready {
+                antigravity_rate_limits(&dir, a.is_some())
             } else {
                 None
             };
@@ -900,6 +932,18 @@ mod tests {
         assert_eq!(s.used_percent, 46.693975);
         assert_eq!(s.window_minutes, Some(10080));
         assert_eq!(s.resets_at, Some(1791949101));
+    }
+
+    /// From agy 1.6.5, shortened.
+    #[test]
+    fn parses_the_real_agy_usage_output() {
+        let t = r#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t96%","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Neon","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.96,"reset_time":"2027-01-01T10:13:59Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.85,"reset_time":"2026-12-30T08:33:10Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}"#;
+        let r = parse_antigravity_usage(t).unwrap();
+        let p = r.primary.unwrap();
+        assert_eq!(p.used_percent.round(), 15.0);
+        assert_eq!(p.resets_at, Some(1798619590));
+        assert_eq!(r.secondary.unwrap().used_percent.round(), 4.0);
+        assert_eq!(r.groups.unwrap()[1].five_hour.as_ref().unwrap().used_percent, 0.0);
     }
 
     #[test]

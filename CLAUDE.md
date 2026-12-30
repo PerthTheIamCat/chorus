@@ -737,6 +737,7 @@ cache ใน `RepoMapCache` (หน่วยความจำ ไม่ลง�
 ### 7.44 Antigravity ผ่าน ACP ของมันเอง + เวลาของเทิร์น (30 ธ.ค. 2026 · agy 1.6.5 ใต้ Seatbelt)
 
 - `antigravity-acp` เช็ค `agy acp --help` ถ้ามีก็ส่งต่อให้ `agy acp` ทั้งหมด (`pass_through`, ปิดด้วย `CHORUS_AGY_ACP=off`) แปลแค่โหมด, id โมเดล (`x[high]` ↔ `x-high`) และชื่อ tool · ได้ MCP ของ Chorus, เปิดค้างระหว่างเทิร์น และเห็นขั้นตอนสด · รุ่นเก่ายังใช้ print mode
+- โควตามาจาก `agy usage --json` (ไม่ใช้ token, cache 2 นาที, `limits::ask_agy`) ถ้าไม่ตอบค่อยอ่านไฟล์ของ AIUsageBar ที่อายุไม่เกิน 10 นาที · ห้ามกลับไปดึง token จาก `ps`
 - **ห้ามใช้โหมด `auto` ของ agy** — มันเปิด sandbox ของตัวเอง ซึ่ง macOS ไม่ให้ซ้อนใน Seatbelt (`sandbox_apply: Operation not permitted`) ใช้ `accept-edits` แล้ว `taint_gate` (`walled`) อนุญาตแทนคน เพราะ Seatbelt กั้นอยู่แล้ว ยกเว้นทางออกนอกเครื่องหลังอ่านของภายนอก
 - ชื่อ MCP call ของ agy คือ `MCP Tool x` kind `execute` → `name_call` เปลี่ยนเป็น `mcp__<server>__<tool>` kind `other` ไม่งั้นถูกนับเป็นคำสั่ง shell
 - Claude ส่ง argument ของ tool มาใน update ที่**ไม่มี title** — `named_call(update, known)` ต้องใช้ชื่อเดิม ไม่งั้นแถวขึ้นแค่ "ใช้เบราว์เซอร์" และ loop guard เตือนผิด
