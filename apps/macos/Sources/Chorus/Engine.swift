@@ -96,6 +96,12 @@ private struct CatalogProgressResult: Decodable {
     let progress: CatalogProgress?
 }
 
+private struct CatalogLatestResult: Decodable {
+    struct Row: Decodable { let id: String; let installed: String; let latest: String }
+    let ok: Bool
+    let entries: [Row]?
+}
+
 private struct CatalogListResult: Decodable {
     struct Entry: Decodable {
         struct Installed: Decodable {
@@ -109,7 +115,6 @@ private struct CatalogListResult: Decodable {
         let source: String
         let maintainer: String
         let license: String
-        let reviewed_version: String
         let modes: [String]
         let required_runtimes: [String]
         let actions: [String]
@@ -648,10 +653,18 @@ final class Engine: ObservableObject, CoreJSON {
             }
             var result = list()
             var updateFailures: [String] = []
+            // Nothing is pinned: ask the official registries what is current, so
+            // an upstream release shows as "มีเวอร์ชันใหม่" without a Chorus release.
+            let latest: [String: String] = {
+                let json = Self.string(from: chorus_catalog_latest_json())
+                let rows = Self.decode(CatalogLatestResult.self, json)?.entries ?? []
+                return Dictionary(rows.map { ($0.id, $0.latest) }, uniquingKeysWith: { a, _ in a })
+            }()
             if automaticUpdates, let entries = result?.entries {
                 for entry in entries {
                     guard let installed = entry.installed, entry.brew_formula != nil,
-                          installed.version.compare(entry.reviewed_version, options: .numeric) == .orderedAscending else { continue }
+                          let newest = latest[entry.id],
+                          installed.version.compare(newest, options: .numeric) == .orderedAscending else { continue }
                     DispatchQueue.main.async {
                         self?.catalogBackgroundStatus = "Homebrew กำลังอัปเดต \(entry.title)…"
                         self?.catalogWorking.insert(entry.id)
@@ -679,7 +692,7 @@ final class Engine: ObservableObject, CoreJSON {
                         return CatalogIntegration(
                             id: entry.id, title: entry.title, maintainer: entry.maintainer,
                             license: entry.license, sourceURL: source,
-                            reviewedVersion: entry.reviewed_version, modes: entry.modes,
+                            latestVersion: latest[entry.id], modes: entry.modes,
                             requiredRuntimes: entry.required_runtimes, actions: entry.actions,
                             projectAccess: entry.project_access, networkBehavior: entry.network,
                             requiredSecretNames: entry.secret_names,
@@ -1197,6 +1210,8 @@ final class Engine: ObservableObject, CoreJSON {
         let auth: String        // "ok" | "needs_login" | "missing_cli"
         let hint: String        // the exact command that fixes it
         let detail: String
+        /// "npm" or "brew" when that has to be installed before the CLI; `hint` installs it.
+        let missing_tool: String?
 
         var ready: Bool { auth == "ok" }
         var defaultModel: String { models.first(where: { $0.is_default })?.id ?? models.first?.id ?? id }
@@ -1337,6 +1352,8 @@ final class Engine: ObservableObject, CoreJSON {
         let label: String?
         let icon: String?
         let color: String?
+        /// Which provider account this login is, as its CLI reported it.
+        let email: String?
         var id: String { name }
         var title: String { label ?? (account.isEmpty ? "ค่าเริ่มต้น" : account) }
         /// Limited right now, as far as we know.
@@ -1424,6 +1441,54 @@ final class Engine: ObservableObject, CoreJSON {
         ioQueue.async { [weak self] in
             _ = agent.withCString { a in name.withCString { Self.string(from: chorus_remove_account(a, $0)) } }
             DispatchQueue.main.async { self?.loadUsage() }
+        }
+    }
+
+    struct ProviderVersions: Codable, Hashable {
+        let id: String
+        let cli_version: String?
+        let cli_latest: String?
+        let cli_update_available: Bool
+        let cli_update_command: String
+        let bridge_version: String?
+        let bridge_latest: String?
+        let bridge_update_available: Bool
+    }
+    private struct ProviderVersionsResult: Decodable { let ok: Bool; let providers: [ProviderVersions]? }
+    private struct BridgeUpdateResult: Decodable { let ok: Bool; let error: String? }
+
+    /// CLI and bridge versions per provider id, for the providers page.
+    @Published var providerVersions: [String: ProviderVersions] = [:]
+    @Published var updatingBridge: Set<String> = []
+
+    /// Asks npm and Homebrew, so it runs off the main thread.
+    func loadProviderVersions() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let json = Self.string(from: chorus_provider_versions_json())
+            let rows = Self.decode(ProviderVersionsResult.self, json)?.providers ?? []
+            DispatchQueue.main.async {
+                self?.providerVersions = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            }
+        }
+    }
+
+    /// The CLI updates itself in Terminal: a global install may ask for the
+    /// user's password, which the app must never see.
+    func updateProviderCLI(_ id: String) {
+        guard let v = providerVersions[id] else { return }
+        runLoginCommand(v.cli_update_command)
+    }
+
+    func updateBridge(_ id: String) {
+        updatingBridge.insert(id)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let json = id.withCString { Self.string(from: chorus_bridge_update_json($0)) }
+            let r = Self.decode(BridgeUpdateResult.self, json)
+            DispatchQueue.main.async {
+                self?.updatingBridge.remove(id)
+                if r?.ok != true { self?.current.lastError = r?.error ?? "อัปเดต bridge ไม่สำเร็จ" }
+                self?.loadProviderVersions()
+            }
         }
     }
 

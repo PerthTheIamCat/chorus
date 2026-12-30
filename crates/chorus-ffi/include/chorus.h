@@ -55,6 +55,15 @@ int64_t chorus_engine_session_id(const ChorusEngine *e);
 /* Curated integration catalog. JSON list includes reviewed entries and
  * install/project state. Actions: install, update, remove, enable, disable. */
 char *chorus_catalog_list_json(const char *project);
+
+/* Installed vs. latest upstream version per managed tool (network; off the main thread). */
+char *chorus_catalog_latest_json(void);
+
+/* Per provider: CLI and ACP bridge versions, installed vs. latest (network; off the main thread). */
+char *chorus_provider_versions_json(void);
+
+/* Update one provider's ACP bridge ("claude" | "codex") to npm's latest. */
+char *chorus_bridge_update_json(const char *agent);
 char *chorus_catalog_action_json(const char *project, const char *id,
                                  const char *action);
 

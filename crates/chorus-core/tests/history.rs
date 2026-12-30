@@ -147,6 +147,24 @@ fn history_search_is_scoped_to_the_project_and_skips_tool_output() {
     assert!(history::render_hits(&[]).contains("no matches"));
 }
 
+#[test]
+fn history_search_takes_a_question_in_plain_words() {
+    let s = Store::open_in_memory().unwrap();
+    let c = s.conn();
+    let a = ledger::new_session(c, "a", "/proj").unwrap();
+    let b = ledger::new_session(c, "b", "/proj").unwrap();
+    say(c, a, "user", EventKind::Msg, "let's put the session cache in Redis");
+    say(c, a, "codex", EventKind::Decision, "decided: Redis cache with a 10 minute TTL");
+    say(c, a, "user", EventKind::Msg, "the login page needs a dark mode");
+    // Every word required, this found nothing: no message says "what" or "decide".
+    let hits = history::search(c, b, "what did we decide about the cache?", 10).unwrap();
+    assert!(!hits.is_empty(), "a question in plain words found nothing");
+    assert!(hits.iter().all(|h| !h.snippet.contains("dark mode")), "{hits:?}");
+    assert!(hits[0].snippet.contains("cache"));
+    // A longer word also matches as a prefix.
+    assert!(!history::search(c, b, "decide", 10).unwrap().is_empty());
+}
+
 fn rpc(server: &McpServer, secret: &str, body: serde_json::Value) -> serde_json::Value {
     let addr = server.url().trim_start_matches("http://").split('/').next().unwrap().to_string();
     let payload = serde_json::to_vec(&body).unwrap();

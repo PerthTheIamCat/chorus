@@ -8,7 +8,8 @@ struct CatalogIntegration: Identifiable, Hashable {
     let maintainer: String
     let license: String
     let sourceURL: URL
-    let reviewedVersion: String
+    /// What the official registry offers now; nil until it was checked.
+    var latestVersion: String?
     let modes: [String]
     let requiredRuntimes: [String]
     let actions: [String]
@@ -30,10 +31,9 @@ struct CatalogIntegration: Identifiable, Hashable {
     var isInstalled: Bool { installedVersion != nil }
     var updateAvailable: Bool {
         guard let installedVersion else { return false }
-        if brewFormula != nil {
-            return installedVersion.compare(reviewedVersion, options: .numeric) == .orderedAscending
-        }
-        return installedMethod == "bundled" && installedVersion != reviewedVersion
+        // A tool the user installed themselves is theirs to update.
+        guard installedMethod != "external", let latestVersion else { return false }
+        return installedVersion.compare(latestVersion, options: .numeric) == .orderedAscending
     }
 
     var installerURL: URL? {
@@ -313,9 +313,9 @@ private struct IntegrationCard: View {
     }
 
     private var installStatus: String {
-        if entry.updateAvailable { return "มีเวอร์ชันใหม่ · \(entry.installedVersion ?? "")" }
+        if entry.updateAvailable { return "มีเวอร์ชันใหม่ \(entry.latestVersion ?? "") · ตอนนี้ \(entry.installedVersion ?? "")" }
         if entry.isHealthy == false { return "ใช้งานไม่ได้ · \(entry.healthMessage ?? "ตรวจรายละเอียด")" }
-        return "พร้อมใช้ · \(entry.installedVersion ?? entry.reviewedVersion)"
+        return "พร้อมใช้ · \(entry.installedVersion ?? "รุ่นล่าสุด")"
     }
 }
 

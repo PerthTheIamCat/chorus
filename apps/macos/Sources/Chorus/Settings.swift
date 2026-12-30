@@ -631,7 +631,11 @@ struct AccountRow: View {
                     .help(!account.ready ? "ยังไม่ได้ login" : account.limited ? "ติดลิมิต" : "พร้อมใช้")
                 VStack(alignment: .leading, spacing: 0) {
                     Text(account.title).fontWeight(.medium)
-                    if account.label != nil, !account.account.isEmpty {
+                    // Two Claude (or Codex) logins look alike until you see whose they are.
+                    if let email = account.email {
+                        Text(email).font(.caption2).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    } else if account.label != nil, !account.account.isEmpty {
                         Text(account.name).font(.caption2).foregroundStyle(.secondary)
                     }
                 }
@@ -749,13 +753,39 @@ struct AgentsSettings: View {
                     if a.auth == "needs_login" || engine.logins[a.id] != nil {
                         LoginControl(agent: a.id, terminal: a.hint)
                     } else if !a.ready {
-                        Button("เริ่มติดตั้ง") { engine.runLoginCommand(a.hint) }
-                            .help("เปิด Terminal พร้อมคำสั่งติดตั้ง")
+                        // A fresh Mac: Node.js or Homebrew comes first, then the CLI.
+                        Button(a.missing_tool == "npm" ? "ติดตั้ง Node.js ก่อน"
+                               : a.missing_tool == "brew" ? "ติดตั้ง Homebrew ก่อน" : "เริ่มติดตั้ง") {
+                            engine.runLoginCommand(a.hint)
+                        }
+                        .help("เปิด Terminal พร้อมคำสั่ง \(a.hint)")
                     }
                 }
                 SettingsRow(title: "โมเดล", detail: a.baseModels.map(\.label).joined(separator: " · ")) { EmptyView() }
+                if let v = engine.providerVersions[a.id] {
+                    if let have = v.cli_version {
+                        SettingsRow(title: "โปรแกรม \(a.label)",
+                                    detail: v.cli_update_available ? "\(have) · มีเวอร์ชันใหม่ \(v.cli_latest ?? "")" : have) {
+                            if v.cli_update_available {
+                                Button("อัปเดต") { engine.updateProviderCLI(a.id) }
+                                    .help("เปิด Terminal พร้อมคำสั่ง \(v.cli_update_command)")
+                            }
+                        }
+                    }
+                    if let have = v.bridge_version {
+                        SettingsRow(title: "ตัวเชื่อม ACP",
+                                    detail: v.bridge_update_available ? "\(have) · มีเวอร์ชันใหม่ \(v.bridge_latest ?? "")" : have) {
+                            if engine.updatingBridge.contains(a.id) {
+                                ProgressView().controlSize(.small)
+                            } else if v.bridge_update_available {
+                                Button("อัปเดต") { engine.updateBridge(a.id) }
+                            }
+                        }
+                    }
+                }
             }
         }
+        .onAppear { engine.loadProviderVersions() }
         SettingsGroup(title: "รายชื่อโมเดล") {
             SettingsRow(title: "ถามรายชื่อล่าสุดจาก agent ทุกตัว") {
                 HStack(spacing: 8) {

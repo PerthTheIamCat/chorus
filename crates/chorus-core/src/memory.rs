@@ -238,6 +238,10 @@ pub fn ranked_with(
                 })
                 .collect(),
         ),
+        None if lexical_mode() == Lexical::Hybrid => {
+            let floor = lexical_floor();
+            return Ok(hybrid_rank(all, query, floor, k));
+        }
         None => {
             let q = embed(query);
             (
@@ -272,6 +276,162 @@ pub fn ranked_with(
     }
     picked.truncate(k);
     Ok(picked)
+}
+
+/// Which lexical ranking [`ranked_with`] uses when there is no embedding model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lexical {
+    /// BM25 over words (and Thai character trigrams) fused with the n-gram
+    /// cosine by reciprocal rank. The default.
+    Hybrid,
+    /// The n-gram cosine alone: `CHORUS_MEMORY_LEXICAL=ngram`.
+    Ngram,
+}
+
+fn lexical_mode() -> Lexical {
+    match std::env::var("CHORUS_MEMORY_LEXICAL").as_deref() {
+        Ok("ngram") => Lexical::Ngram,
+        _ => Lexical::Hybrid,
+    }
+}
+
+/// Terms for BM25. Latin letters and digits make words (`pnpm`, `postgres16`);
+/// a run of any other letters (Thai has no spaces between words) makes
+/// overlapping character trigrams, so Thai still matches mid-sentence.
+fn bm25_terms(text: &str) -> Vec<String> {
+    fn flush(latin: &mut String, other: &mut Vec<char>, out: &mut Vec<String>) {
+        if latin.len() >= 2 {
+            out.push(latin.clone());
+        }
+        latin.clear();
+        match other.len() {
+            0 | 1 => {}
+            2 => out.push(other.iter().collect()),
+            _ => out.extend(other.windows(3).map(|w| w.iter().collect::<String>())),
+        }
+        other.clear();
+    }
+    let (mut out, mut latin, mut other) = (Vec::new(), String::new(), Vec::new());
+    for ch in text.to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            if !other.is_empty() {
+                flush(&mut String::new(), &mut other, &mut out);
+            }
+            latin.push(ch);
+        } else if ch.is_ascii() || !(ch.is_alphanumeric() || ('\u{0E00}'..='\u{0E7F}').contains(&ch)) {
+            flush(&mut latin, &mut other, &mut out);
+        } else {
+            // Thai letters, vowels and tone marks alike (the marks are not
+            // `alphanumeric`, hence the block check): one unbroken run.
+            if !latin.is_empty() {
+                flush(&mut latin, &mut Vec::new(), &mut out);
+            }
+            other.push(ch);
+        }
+    }
+    flush(&mut latin, &mut other, &mut out);
+    out
+}
+
+/// Okapi BM25 (k1 = 1.2, b = 0.75) of `query` against every document.
+fn bm25_scores(query: &[String], docs: &[Vec<String>]) -> Vec<f32> {
+    use std::collections::{HashMap, HashSet};
+    let n = docs.len() as f32;
+    if docs.is_empty() || query.is_empty() {
+        return vec![0.0; docs.len()];
+    }
+    let avg = docs.iter().map(|d| d.len()).sum::<usize>() as f32 / n;
+    let mut df: HashMap<&str, f32> = HashMap::new();
+    for d in docs {
+        for t in d.iter().map(String::as_str).collect::<HashSet<_>>() {
+            *df.entry(t).or_default() += 1.0;
+        }
+    }
+    let q: HashSet<&str> = query.iter().map(String::as_str).collect();
+    docs.iter()
+        .map(|d| {
+            let len = d.len() as f32;
+            let mut tf: HashMap<&str, f32> = HashMap::new();
+            for t in d {
+                if q.contains(t.as_str()) {
+                    *tf.entry(t.as_str()).or_default() += 1.0;
+                }
+            }
+            tf.iter()
+                .map(|(t, f)| {
+                    let df = df[t];
+                    let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
+                    idf * f * 2.2 / (f + 1.2 * (0.25 + 0.75 * len / avg.max(1.0)))
+                })
+                .sum()
+        })
+        .collect()
+}
+
+/// Query words that never decide which fact is relevant.
+const QUERY_STOP: &[&str] = &[
+    "an", "and", "are", "as", "at", "be", "been", "by", "can", "could", "did", "do", "does", "for",
+    "from", "had", "has", "have", "he", "her", "his", "how", "if", "in", "is", "it", "its", "me",
+    "my", "of", "on", "or", "our", "she", "should", "so", "that", "the", "their", "them", "they",
+    "this", "to", "us", "was", "we", "were", "what", "when", "where", "which", "who", "why",
+    "will", "with", "would", "you", "your",
+];
+
+/// Reciprocal-rank constant: the usual 60.
+const RRF_K: f32 = 60.0;
+
+/// Weight of the n-gram list in the fusion. Measured on LoCoMo (1,536
+/// questions, top 12): 1.0 found 49.2% of the evidence, 0.5 found 52.2%, 0.25
+/// 52.8% but less of the open-domain kind. 0.5 keeps enough of the n-gram
+/// list for Thai, which BM25 sees only as character trigrams.
+const NGRAM_WEIGHT: f32 = 0.5;
+
+/// The model-free ranking: a fact qualifies when it shares a term with the
+/// query (BM25 > 0) or clears the n-gram floor, and qualifying facts are
+/// ordered by reciprocal-rank fusion of the two lists. BM25 catches the rare
+/// word that names the subject; the n-gram cosine keeps Thai and near-spellings.
+/// The score handed back is still the n-gram cosine, so the inspector's number
+/// means what it always meant.
+fn hybrid_rank(all: Vec<Fact>, query: &str, floor: f32, k: usize) -> Vec<(Fact, Option<f32>)> {
+    // A shared "with" or "how" is not a reason to show a fact.
+    let q_terms: Vec<String> = bm25_terms(query).into_iter().filter(|t| !QUERY_STOP.contains(&t.as_str())).collect();
+    let docs: Vec<Vec<String>> = all.iter().map(|f| bm25_terms(&f.text)).collect();
+    let bm = bm25_scores(&q_terms, &docs);
+    let qv = embed(query);
+    let ng: Vec<f32> = all.iter().map(|f| crate::VectorOps::cosine_similarity(&qv, &embed(&f.text))).collect();
+    let rank_of = |scores: &[f32], keep: &dyn Fn(usize) -> bool| -> Vec<Option<usize>> {
+        let mut idx: Vec<usize> = (0..scores.len()).filter(|&i| keep(i)).collect();
+        idx.sort_by(|a, b| scores[*b].partial_cmp(&scores[*a]).unwrap_or(std::cmp::Ordering::Equal));
+        let mut r = vec![None; scores.len()];
+        for (pos, i) in idx.into_iter().enumerate() {
+            r[i] = Some(pos);
+        }
+        r
+    };
+    let bm_rank = rank_of(&bm, &|i| bm[i] > 0.0);
+    let ng_rank = rank_of(&ng, &|i| ng[i] >= floor);
+    let mut picked: Vec<(Fact, Option<f32>)> = Vec::new();
+    let mut rest: Vec<(f32, usize)> = Vec::new();
+    for i in 0..all.len() {
+        if all[i].pinned {
+            picked.push((all[i].clone(), Some(ng[i])));
+            continue;
+        }
+        let fused = bm_rank[i].map_or(0.0, |r| 1.0 / (RRF_K + r as f32))
+            + NGRAM_WEIGHT * ng_rank[i].map_or(0.0, |r| 1.0 / (RRF_K + r as f32));
+        if fused > 0.0 {
+            rest.push((fused, i));
+        } else if !r2_on() {
+            rest.push((0.0, i));
+        }
+    }
+    // Stable: ties keep the pinned/hits/recency order the rows came in.
+    rest.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    for (_, i) in rest {
+        picked.push((all[i].clone(), Some(ng[i])));
+    }
+    picked.truncate(k);
+    picked
 }
 
 /// Lowest hashed-n-gram cosine that counts as "about the query".

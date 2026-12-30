@@ -192,6 +192,13 @@ fn run(
             crate::live::forget_agent(&name);
             chorus_acp::codex::warm::clear();
             if verify() {
+                let (agent, account) = accounts::split(&name);
+                // A new login may be a different account: forget the old address.
+                let mut m = accounts::meta(agent, account);
+                if m.email.take().is_some() {
+                    let _ = accounts::set_meta_with_email(agent, account, m);
+                }
+                accounts::refresh_email(agent, account);
                 Ok(())
             } else {
                 Err(format!("`{program}` บอกว่าเสร็จแล้ว แต่ยังไม่พบ login ลองใหม่อีกครั้ง"))

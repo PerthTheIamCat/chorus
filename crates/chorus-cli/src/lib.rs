@@ -2,6 +2,7 @@
 //! future UniFFI shell) can drive the Session Engine directly.
 
 pub mod accounts;
+pub mod versions;
 pub mod agents;
 pub mod child_verify;
 pub mod drafts;

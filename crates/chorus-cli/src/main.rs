@@ -1785,12 +1785,12 @@ fn doctor_cmd() -> Result<()> {
     Ok(())
 }
 
-/// `chorus bridges`: install the pinned Codex and Claude bridges, so a turn
-/// starts them directly instead of through `npx`.
+/// `chorus bridges`: install (or update to) the latest Codex and Claude
+/// bridges, so a turn starts them directly instead of through `npx`.
 fn bridges_cmd() -> Result<()> {
     for p in chorus_acp::bridges::ALL {
-        println!("{}@{} …", p.npm, p.version);
-        println!("  {}", p.install()?.display());
+        println!("{}@latest …", p.npm);
+        println!("  {}", p.update()?.display());
     }
     Ok(())
 }

@@ -216,19 +216,40 @@ pub struct Hit {
 
 const SNIPPET_MAX: usize = 160;
 
+/// Words that say nothing about the subject of a search. Under OR they would
+/// match nearly every message; BM25 ranks them low, but dropping them keeps
+/// the match set small.
+const SEARCH_STOP: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "been", "by", "can", "could", "did", "do", "does",
+    "for", "from", "had", "has", "have", "how", "i", "in", "is", "it", "its", "me", "my", "of",
+    "on", "or", "our", "should", "so", "that", "the", "their", "them", "they", "this", "to",
+    "us", "was", "we", "were", "what", "when", "where", "which", "who", "why", "will", "with",
+    "would", "you", "your",
+];
+
 /// FTS5 query for free text: each word quoted (so punctuation can't be read as
-/// syntax) and prefix-matched, all required.
+/// syntax), any of them may match (`OR`), and `ORDER BY rank` puts the
+/// messages sharing the rarest words first (FTS5's rank is BM25). Requiring
+/// every word made a question asked in plain words ("what did we decide about
+/// the cache?") find nothing. Words of four letters or more also match as a
+/// prefix (`deploy` finds `deployed`); shorter ones only whole, or `db*` would
+/// match half the ledger. Stop words go unless they are all there is.
 fn fts_query(q: &str) -> Option<String> {
     let words: Vec<String> = q
-        .split_whitespace()
-        .map(|w| w.replace('"', ""))
+        .split(|c: char| c.is_whitespace() || (c.is_ascii_punctuation() && !"_-./".contains(c)))
+        .map(|w| w.trim_matches(|c: char| ".-/".contains(c)).to_string())
         .filter(|w| !w.is_empty())
-        .map(|w| format!("\"{w}\"*"))
         .collect();
-    if words.is_empty() {
+    let content: Vec<&String> = words.iter().filter(|w| !SEARCH_STOP.contains(&w.to_lowercase().as_str())).collect();
+    let chosen: Vec<&String> = if content.is_empty() { words.iter().collect() } else { content };
+    let terms: Vec<String> = chosen
+        .into_iter()
+        .map(|w| if w.chars().count() >= 4 { format!("\"{w}\"*") } else { format!("\"{w}\"") })
+        .collect();
+    if terms.is_empty() {
         None
     } else {
-        Some(words.join(" "))
+        Some(terms.join(" OR "))
     }
 }
 

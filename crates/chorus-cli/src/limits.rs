@@ -370,6 +370,8 @@ pub struct AccountUsage {
     pub label: Option<String>,
     pub icon: Option<String>,
     pub color: Option<String>,
+    /// Which provider account this login is (`a@b.com`), when its CLI told us.
+    pub email: Option<String>,
 }
 
 /// `Current session: 18% used · resets Oct 5 at 9:30pm (Asia/Bangkok)` and
@@ -861,10 +863,15 @@ pub fn usage_report() -> Vec<AccountUsage> {
                 None
             };
             let look = crate::accounts::meta(agent, a);
+            if ready && look.email.is_none() {
+                // Shows on the next refresh of the list.
+                crate::accounts::refresh_email(agent, a);
+            }
             out.push(AccountUsage {
                 label: look.label,
                 icon: look.icon,
                 color: look.color,
+                email: look.email,
                 ready,
                 login: crate::accounts::login_command(agent, a),
                 quota_note: (antigravity && ready && rate_limits.is_none())

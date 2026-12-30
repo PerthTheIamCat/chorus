@@ -24,6 +24,45 @@ use std::path::{Path, PathBuf};
 
 mod composer;
 
+/// For each installed tool Chorus manages: the installed version and the one
+/// its official registry offers now, for the app's "update available" notice.
+/// Reaches PyPI, npm, git or Homebrew, so call it off the main thread.
+#[no_mangle]
+pub extern "C" fn chorus_catalog_latest_json() -> *mut c_char {
+    match catch_unwind(integration_catalog::latest_versions) {
+        Ok(Ok(list)) => out(serde_json::json!({"ok": true, "entries": list}).to_string()),
+        Ok(Err(error)) => err(error),
+        Err(_) => err("panic in catalog latest"),
+    }
+}
+
+/// Each provider's CLI and ACP bridge: installed version, the latest one
+/// upstream offers, and the command that updates the CLI. Reaches npm and
+/// Homebrew, so call it off the main thread.
+#[no_mangle]
+pub extern "C" fn chorus_provider_versions_json() -> *mut c_char {
+    match catch_unwind(chorus_cli::versions::report) {
+        Ok(list) => out(serde_json::json!({"ok": true, "providers": list}).to_string()),
+        Err(_) => err("panic in provider versions"),
+    }
+}
+
+/// Update one provider's bridge (`claude`, `codex`) to npm's latest.
+///
+/// # Safety
+/// `agent` must point to a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn chorus_bridge_update_json(agent: *const c_char) -> *mut c_char {
+    let Some(agent) = borrow(agent) else {
+        return err("agent must be valid UTF-8");
+    };
+    match catch_unwind(AssertUnwindSafe(|| chorus_cli::versions::update_bridge(agent))) {
+        Ok(Ok(dir)) => out(serde_json::json!({"ok": true, "dir": dir}).to_string()),
+        Ok(Err(e)) => err(e),
+        Err(_) => err("panic in bridge update"),
+    }
+}
+
 /// Curated catalog and user/project state, without reading any secret values.
 /// A project path is used only to scope enabled integrations.
 ///
@@ -53,7 +92,7 @@ pub unsafe extern "C" fn chorus_catalog_list_json(project: *const c_char) -> *mu
             serde_json::json!({
                 "id": entry.id, "title": entry.title, "source": entry.source,
                 "maintainer": entry.maintainer, "license": entry.license,
-                "reviewed_version": entry.reviewed_version, "modes": entry.modes,
+                "modes": entry.modes,
                 "required_runtimes": entry.required_runtimes, "actions": entry.actions,
                 "project_access": entry.project_access, "network": entry.network,
                 "secret_names": entry.secret_names, "installed": installed,
@@ -3205,6 +3244,7 @@ struct AgentInfoJson {
     model_source: &'static str,
     hint: String,
     detail: String,
+    missing_tool: Option<String>,
 }
 
 fn agent_info_json(a: chorus_cli::agents::AgentInfo) -> AgentInfoJson {
@@ -3224,6 +3264,7 @@ fn agent_info_json(a: chorus_cli::agents::AgentInfo) -> AgentInfoJson {
         model_source: a.model_source.as_str(),
         hint: a.hint,
         detail: a.detail,
+        missing_tool: a.missing_tool,
     }
 }
 

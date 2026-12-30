@@ -173,6 +173,9 @@ pub struct AgentInfo {
     pub hint: String,
     /// One short human sentence about the current state.
     pub detail: String,
+    /// What has to be installed before the CLI can be: `npm` (Node.js) or
+    /// `brew` (Homebrew). `hint` is then that tool's installer, not the CLI's.
+    pub missing_tool: Option<String>,
 }
 
 /// Is `cli` on `PATH`? Shelling out to `which` is the one check that behaves
@@ -407,6 +410,21 @@ fn check(
     let (models, model_source) = models;
     let bridge = chorus_acp::codex::bridge_for(id);
     if !cli_on_path(cli) {
+        // The install command needs its own installer first (a fresh Mac has
+        // neither Node.js nor Homebrew): offer that one instead, in order.
+        if let Some((tool, hint, detail)) = prerequisite(install_hint, label) {
+            return AgentInfo {
+                id: id.to_string(),
+                label: label.to_string(),
+                bridge,
+                models,
+                model_source,
+                auth: AuthState::MissingCli,
+                hint,
+                detail,
+                missing_tool: Some(tool.to_string()),
+            };
+        }
         return AgentInfo {
             id: id.to_string(),
             label: label.to_string(),
@@ -416,6 +434,7 @@ fn check(
             auth: AuthState::MissingCli,
             hint: install_hint.to_string(),
             detail: format!("ยังไม่ได้ติดตั้งโปรแกรมของ {label} (คำสั่ง {cli})"),
+            missing_tool: None,
         };
     }
     if !logged_in {
@@ -428,6 +447,7 @@ fn check(
             auth: AuthState::NeedsLogin,
             hint: login_hint.to_string(),
             detail: "ติดตั้งแล้ว เหลือ login".to_string(),
+            missing_tool: None,
         };
     }
     AgentInfo {
@@ -439,7 +459,50 @@ fn check(
         auth: AuthState::Ok,
         hint: login_hint.to_string(),
         detail: "ติดตั้งและ login แล้ว".to_string(),
+        missing_tool: None,
     }
+}
+
+/// Homebrew's official installer (brew.sh, read 30 Dec 2026). It explains
+/// itself and waits for the user before changing anything; it may ask for
+/// the Mac password and installs Apple's command line tools if they are
+/// missing. Run in Terminal, never by Chorus itself.
+pub const HOMEBREW_INSTALL: &str =
+    "/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"";
+
+/// What `install_hint` needs before it can run, when that is missing:
+/// `(tool, command that installs it, sentence for the user)`.
+/// `npm` comes from Node.js, installed through Homebrew; so with neither, the
+/// first step is Homebrew and the user presses install again after it.
+fn prerequisite(install_hint: &str, label: &str) -> Option<(&'static str, String, String)> {
+    let needs = install_hint.split_whitespace().next()?;
+    let has = |tool: &str| cli_on_path(tool) || known_tool(tool);
+    match needs {
+        "npm" if !has("npm") && has("brew") => Some((
+            "npm",
+            "brew install node".to_string(),
+            format!("ต้องมี Node.js (npm) ก่อนติดตั้ง {label} กดติดตั้งเพื่อลง Node.js ผ่าน Homebrew แล้วกดอีกครั้ง"),
+        )),
+        "npm" if !has("npm") => Some((
+            "brew",
+            HOMEBREW_INSTALL.to_string(),
+            format!("ต้องมี Node.js ก่อนติดตั้ง {label} และเครื่องนี้ยังไม่มี Homebrew ไว้ลง Node.js กดติดตั้งเพื่อลง Homebrew ก่อน"),
+        )),
+        "brew" if !has("brew") => Some((
+            "brew",
+            HOMEBREW_INSTALL.to_string(),
+            format!("ต้องมี Homebrew ก่อนติดตั้ง {label} กดติดตั้งเพื่อลง Homebrew แล้วกดอีกครั้ง"),
+        )),
+        _ => None,
+    }
+}
+
+/// Homebrew and its Node.js live outside a Finder-launched app's PATH until
+/// the user's shell profile is set up, so look where they always land too.
+fn known_tool(tool: &str) -> bool {
+    ["/opt/homebrew/bin", "/usr/local/bin"]
+        .iter()
+        .any(|d| std::path::Path::new(d).join(tool).is_file())
 }
 
 /// Does a generic-password item with this service name exist in the login
@@ -488,10 +551,22 @@ fn claude_logged_in(cred_paths: &[PathBuf]) -> bool {
 /// check that works for an extra account (`CLAUDE_CONFIG_DIR`), whose
 /// credentials macOS keeps under a keychain name we do not know.
 ///
-/// Reads one boolean; the rest of the output (it includes the account email)
-/// is dropped unprinted. `None` when the CLI is missing or too old to have
-/// the subcommand, so callers fall back to the file/keychain check.
+/// Reads one boolean; the rest is dropped unprinted. `None` when the CLI is
+/// missing or too old to have the subcommand, so callers fall back to the
+/// file/keychain check.
 pub fn claude_auth_status(config_dir: Option<&std::path::Path>) -> Option<bool> {
+    claude_auth_info(config_dir).map(|i| i.logged_in)
+}
+
+/// What `claude auth status --json` says about a login: whether it holds,
+/// and which account it is. No token is in that output, and only these two
+/// fields are kept.
+pub struct ClaudeAuth {
+    pub logged_in: bool,
+    pub email: Option<String>,
+}
+
+pub fn claude_auth_info(config_dir: Option<&std::path::Path>) -> Option<ClaudeAuth> {
     use std::io::Read;
     use std::process::Stdio;
     let mut cmd = Command::new("claude");
@@ -510,7 +585,50 @@ pub fn claude_auth_status(config_dir: Option<&std::path::Path>) -> Option<bool> 
     child.stdout.take()?.read_to_string(&mut out).ok()?;
     let _ = child.wait();
     let v: serde_json::Value = serde_json::from_str(out.trim()).ok()?;
-    v.get("loggedIn").and_then(serde_json::Value::as_bool)
+    let logged_in = v.get("loggedIn").and_then(serde_json::Value::as_bool)?;
+    // The field name is not documented; take the first of the usual ones.
+    let email = ["/email", "/emailAddress", "/account/email", "/account/emailAddress", "/oauthAccount/emailAddress"]
+        .iter()
+        .find_map(|p| v.pointer(p).and_then(serde_json::Value::as_str))
+        .and_then(crate::accounts::clean_email);
+    Some(ClaudeAuth { logged_in, email })
+}
+
+/// The ChatGPT account a Codex login belongs to, from `codex app-server`'s
+/// `account/read` (the same server the in-app login drives). Five seconds at
+/// most; `None` for an API-key login or an older CLI without the method.
+pub fn codex_email(codex_home: Option<&std::path::Path>) -> Option<String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let mut cmd = Command::new("codex");
+    cmd.arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    if let Some(d) = codex_home {
+        cmd.env("CODEX_HOME", d);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            if v["id"] == 2 {
+                let _ = tx.send(v["result"]["account"]["email"].as_str().map(str::to_string));
+                return;
+            }
+        }
+    });
+    for msg in [
+        serde_json::json!({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "chorus", "title": "Chorus", "version": env!("CARGO_PKG_VERSION")}}}),
+        serde_json::json!({"method": "initialized"}),
+        serde_json::json!({"id": 2, "method": "account/read", "params": {}}),
+    ] {
+        let _ = writeln!(stdin, "{msg}");
+    }
+    let got = rx.recv_timeout(std::time::Duration::from_secs(5)).ok().flatten();
+    let _ = child.kill();
+    let _ = child.wait();
+    got.and_then(|e| crate::accounts::clean_email(&e))
 }
 
 /// Detect one agent's current runnability. Cheap and non-blocking: a

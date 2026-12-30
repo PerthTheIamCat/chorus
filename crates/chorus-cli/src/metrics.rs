@@ -209,6 +209,7 @@ mod tests {
             label: None,
             icon: None,
             color: None,
+            email: None,
         }
     }
 

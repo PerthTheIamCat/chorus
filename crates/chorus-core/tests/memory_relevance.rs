@@ -54,3 +54,31 @@ fn unrelated_facts_are_left_out_even_when_there_is_room() {
     assert!(got.len() < 6, "topped up with unrelated facts: {:?}", got.iter().map(|f| &f.text).collect::<Vec<_>>());
     assert!(!got.iter().any(|f| f.text.contains("SvelteKit")));
 }
+
+#[test]
+fn a_rare_word_in_the_question_finds_its_fact_among_many() {
+    let s = store();
+    for i in 0..40 {
+        memory::add(s.conn(), 1, &format!("note {i}: the build runs on the shared runner pool")).unwrap();
+    }
+    memory::add(s.conn(), 1, "staging uses pgbouncer in transaction mode").unwrap();
+    let got = memory::relevant(s.conn(), 1, "what pool mode does pgbouncer run in?", 3).unwrap();
+    assert!(got.iter().any(|f| f.text.contains("pgbouncer")), "{:?}", got.iter().map(|f| &f.text).collect::<Vec<_>>());
+    assert!(got[0].text.contains("pgbouncer") || got[0].text.contains("PostgreSQL"));
+}
+
+#[test]
+fn thai_still_matches_in_the_middle_of_a_sentence() {
+    let s = store();
+    let got = memory::relevant(s.conn(), 1, "อยากให้ตอบภาษาไทย", 2).unwrap();
+    assert!(got.first().is_some_and(|f| f.text.contains("ภาษาไทย")), "{:?}", got.iter().map(|f| &f.text).collect::<Vec<_>>());
+}
+
+#[test]
+fn the_old_ngram_ranking_is_one_switch_away() {
+    let s = store();
+    std::env::set_var("CHORUS_MEMORY_LEXICAL", "ngram");
+    let got = memory::relevant(s.conn(), 1, "how do we deploy a release with actions?", 3).unwrap();
+    std::env::remove_var("CHORUS_MEMORY_LEXICAL");
+    assert!(got[0].text.contains("GitHub Actions"));
+}

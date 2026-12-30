@@ -120,6 +120,11 @@ pub struct Meta {
     /// `provider`, or `sf:<symbol>` — the shell decides what each means.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// The provider account this login belongs to, as its own CLI reports it
+    /// (so two Claude or two Codex logins can be told apart). Never typed by
+    /// the user and never a token: see [`refresh_email`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
     /// `#RRGGBB`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
@@ -151,6 +156,7 @@ impl Meta {
                     && i.len() <= 40
                     && i.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
             });
+        self.email = self.email.and_then(|e| clean_email(&e));
         self.color = self.color.map(|c| c.trim().to_string()).filter(|c| {
             c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|x| x.is_ascii_hexdigit())
         });
@@ -173,6 +179,38 @@ pub fn set_meta(agent: &str, account: Option<&str>, m: Meta) -> anyhow::Result<(
         anyhow::ensure!(valid_name(a), "invalid account name");
     }
     let p = meta_path(agent, account).ok_or_else(|| anyhow::anyhow!("no HOME"))?;
+    let mut m = m.cleaned();
+    // The look sheet sends name, icon and colour only; the email is ours.
+    if m.email.is_none() {
+        m.email = meta(agent, account).email;
+    }
+    if m == Meta::default() {
+        let _ = std::fs::remove_file(&p);
+        return Ok(());
+    }
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(p, serde_json::to_string(&m)?)?;
+    Ok(())
+}
+
+/// An address as a CLI printed it, or nothing: one line, one `@`, a dot in the
+/// domain, nothing a label could not show.
+pub fn clean_email(e: &str) -> Option<String> {
+    let e = e.trim();
+    let (user, domain) = e.split_once('@')?;
+    let ok = e.len() <= 254
+        && !user.is_empty()
+        && domain.contains('.')
+        && !domain.contains('@')
+        && e.chars().all(|c| c.is_ascii_graphic() || (!c.is_ascii() && !c.is_control()));
+    ok.then(|| e.to_string())
+}
+
+/// [`set_meta`] that also writes `email` as given, `None` included.
+pub fn set_meta_with_email(agent: &str, account: Option<&str>, m: Meta) -> anyhow::Result<()> {
+    let p = meta_path(agent, account).ok_or_else(|| anyhow::anyhow!("no HOME"))?;
     let m = m.cleaned();
     if m == Meta::default() {
         let _ = std::fs::remove_file(&p);
@@ -183,6 +221,55 @@ pub fn set_meta(agent: &str, account: Option<&str>, m: Meta) -> anyhow::Result<(
     }
     std::fs::write(p, serde_json::to_string(&m)?)?;
     Ok(())
+}
+
+/// Remember which provider account a login belongs to.
+pub fn remember_email(agent: &str, account: Option<&str>, email: &str) -> anyhow::Result<()> {
+    let Some(email) = clean_email(email) else { return Ok(()) };
+    let mut m = meta(agent, account);
+    if m.email.as_deref() == Some(email.as_str()) {
+        return Ok(());
+    }
+    m.email = Some(email);
+    let p = meta_path(agent, account).ok_or_else(|| anyhow::anyhow!("no HOME"))?;
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(p, serde_json::to_string(&m)?)?;
+    Ok(())
+}
+
+/// Ask the provider's own CLI which account this login is, and remember it.
+/// Off the caller's thread, at most one ask per account at a time; nothing
+/// is printed, and only the address is kept. Antigravity's CLI offers no
+/// such answer yet, so its accounts show their folder name only.
+pub fn refresh_email(agent: &str, account: Option<&str>) {
+    static ASKING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let key = format!("{agent}@{}", account.unwrap_or(""));
+    if let Ok(mut a) = ASKING.lock() {
+        if a.contains(&key) {
+            return;
+        }
+        a.push(key.clone());
+    }
+    let (agent, account) = (agent.to_string(), account.map(str::to_string));
+    std::thread::spawn(move || {
+        let acct = account.as_deref();
+        let dir = acct.and_then(|_| dir(&agent, acct));
+        let found = if agent.contains("claude") {
+            crate::agents::claude_auth_info(dir.as_deref()).and_then(|i| i.email)
+        } else if agent == "codex" {
+            crate::agents::codex_email(dir.as_deref())
+        } else {
+            None
+        };
+        if let Some(e) = found {
+            let _ = remember_email(&agent, acct, &e);
+        }
+        if let Ok(mut a) = ASKING.lock() {
+            a.retain(|k| *k != key);
+        }
+    });
 }
 
 /// A directory name for a new account: `wanted` (or the label's ASCII

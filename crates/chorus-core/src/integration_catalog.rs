@@ -49,7 +49,6 @@ pub struct Integration {
     pub source: &'static str,
     pub maintainer: &'static str,
     pub license: &'static str,
-    pub reviewed_version: &'static str,
     pub modes: &'static [Mode],
     pub required_runtimes: &'static [&'static str],
     pub actions: &'static [&'static str],
@@ -75,23 +74,148 @@ description: Review code changes when asked to review a diff, patch, or implemen
 4. Keep the review focused. If no actionable issue is found, say so and mention what remains unverified.
 "#;
 
-/// Versions pinned from first-party release/package pages reviewed 2026-10-05.
-/// Package managers verify package integrity while resolving their lock data.
+/// No versions are pinned: Chorus is only the install button. Each install
+/// takes the version the official registry offers at that moment
+/// ([`latest_version`]), the package manager still verifies what it downloads
+/// (hash lock, npm integrity, git commit), and [`latest_versions`] lets the
+/// app say when upstream has published something newer. `license` describes
+/// what that latest version ships under (Serena 2.x: GPL-3.0-or-later).
+///
 ///
 /// Pruned 2026-11-18 against independent measurements: Headroom and RTK made a
 /// 100-task SWE-bench Verified run *more* expensive (+44% / +13%) without
 /// solving more, and Graft's gains are vendor-measured and overlap Chorus's own
 /// repo map. See [`RETIRED`].
 pub static CATALOG: &[Integration] = &[
-    Integration { id:"serena", title:"Serena", source:"https://github.com/oraios/serena", maintainer:"Serena contributors", license:"GPL-3.0-or-later", reviewed_version:"1.7.0", modes:MCP_ONLY, required_runtimes:&["uv", "Python 3.13"], actions:&["ค้นและแก้โค้ดตามชื่อฟังก์ชันหรือคลาส แทนการอ่านทั้งไฟล์"], project_access:&["Read and edit project files when an agent invokes tools"], network:"Local MCP process; language-server behavior depends on configured backend", secret_names:&[], recipe:Recipe{method:InstallMethod::Uv,package:"serena-agent",health_args:&["--version"],executable:"serena"} },
+    Integration { id:"serena", title:"Serena", source:"https://github.com/oraios/serena", maintainer:"Serena contributors", license:"GPL-3.0-or-later", modes:MCP_ONLY, required_runtimes:&["uv", "Python 3.13"], actions:&["ค้นและแก้โค้ดตามชื่อฟังก์ชันหรือคลาส แทนการอ่านทั้งไฟล์"], project_access:&["Read and edit project files when an agent invokes tools"], network:"Local MCP process; language-server behavior depends on configured backend", secret_names:&[], recipe:Recipe{method:InstallMethod::Uv,package:"serena-agent",health_args:&["--version"],executable:"serena"} },
     // Chrome DevTools (console, network, performance) for any agent; version,
     // bin name and flags checked against the package's own --help on
     // 2026-10-20. Browsing as the user is each provider's own extension
     // (Claude in Chrome — `provider_browser_env` in chorus-cli), not a
     // catalog entry.
-    Integration { id:"chrome-devtools", title:"Chrome DevTools", source:"https://github.com/ChromeDevTools/chrome-devtools-mcp", maintainer:"Google Chrome DevTools", license:"Apache-2.0", reviewed_version:"1.11.0", modes:MCP_ONLY, required_runtimes:&["Node.js 20.19+", "npm", "Google Chrome"], actions:&["เปิด Chrome แยกแล้วดู console, network และความเร็วของหน้าเว็บ"], project_access:&["None — the browser runs outside the project"], network:"Launches its own temporary Chrome profile (--isolated); usage statistics and CrUX lookups are turned off", secret_names:&[], recipe:Recipe{method:InstallMethod::Npm,package:"chrome-devtools-mcp",health_args:&["--version"],executable:"chrome-devtools-mcp"} },
-    Integration { id:"chorus-review", title:"Chorus Review", source:"https://github.com/PerthTheIamCat/chorus", maintainer:"Chorus", license:"MIT", reviewed_version:"1.0.0", modes:SKILL_ONLY, required_runtimes:&[], actions:&["ตรวจโค้ดที่แก้ หาบั๊กและสิ่งที่อาจพัง"], project_access:&["Reads changed code and nearby call sites when invoked"], network:"No network access is built into this skill", secret_names:&[], recipe:Recipe{method:InstallMethod::Bundled,package:"chorus-review",health_args:&[],executable:"SKILL.md"} },
+    Integration { id:"chrome-devtools", title:"Chrome DevTools", source:"https://github.com/ChromeDevTools/chrome-devtools-mcp", maintainer:"Google Chrome DevTools", license:"Apache-2.0", modes:MCP_ONLY, required_runtimes:&["Node.js 20.19+", "npm", "Google Chrome"], actions:&["เปิด Chrome แยกแล้วดู console, network และความเร็วของหน้าเว็บ"], project_access:&["None — the browser runs outside the project"], network:"Launches its own temporary Chrome profile (--isolated); usage statistics and CrUX lookups are turned off", secret_names:&[], recipe:Recipe{method:InstallMethod::Npm,package:"chrome-devtools-mcp",health_args:&["--version"],executable:"chrome-devtools-mcp"} },
+    Integration { id:"chorus-review", title:"Chorus Review", source:"https://github.com/PerthTheIamCat/chorus", maintainer:"Chorus", license:"MIT", modes:SKILL_ONLY, required_runtimes:&[], actions:&["ตรวจโค้ดที่แก้ หาบั๊กและสิ่งที่อาจพัง"], project_access:&["Reads changed code and nearby call sites when invoked"], network:"No network access is built into this skill", secret_names:&[], recipe:Recipe{method:InstallMethod::Bundled,package:"chorus-review",health_args:&[],executable:"SKILL.md"} },
 ];
+
+/// The bundled skill ships inside Chorus, so its version moves with Chorus.
+/// Bump it whenever `CHORUS_REVIEW_SKILL` changes.
+const BUNDLED_SKILL_VERSION: &str = "1.0.0";
+
+/// A version string from a registry, before it goes into `pkg==ver` or
+/// `pkg@ver`: digits first, then only version characters.
+fn clean_version(v: &str) -> Result<String, CatalogError> {
+    let v = v.trim().trim_matches('"').trim_start_matches('v');
+    let ok = v.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && v.len() <= 64
+        && v.chars().all(|c| c.is_ascii_alphanumeric() || ".+-".contains(c));
+    if ok { Ok(v.to_string()) } else { Err(CatalogError::Install(format!("registry returned an unusable version: {v:?}"))) }
+}
+
+fn pypi_latest(package: &str) -> Result<String, CatalogError> {
+    let url = format!("https://pypi.org/pypi/{package}/json");
+    let out = installer_command("curl")?
+        .args(["-fsS", "--proto", "=https", "--max-time", "15"])
+        .arg(&url)
+        .output()?;
+    if !out.status.success() {
+        return Err(CatalogError::Install(format!("could not read the latest {package} version from PyPI")));
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| CatalogError::Install(e.to_string()))?;
+    clean_version(v["info"]["version"].as_str().unwrap_or_default())
+}
+
+fn npm_latest(package: &str) -> Result<String, CatalogError> {
+    let out = installer_command("npm")?
+        .args(["--userconfig=/dev/null", "--registry=https://registry.npmjs.org", "view", package, "version", "--json"])
+        .output()?;
+    if !out.status.success() {
+        return Err(CatalogError::Install(format!("could not read the latest {package} version from npm")));
+    }
+    clean_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Numeric parts of a release version; prereleases (`1.2.0-rc1`) are skipped.
+fn release_key(v: &str) -> Option<Vec<u64>> {
+    if v.contains('-') {
+        return None;
+    }
+    v.split('.').map(|p| p.parse().ok()).collect()
+}
+
+fn git_latest_tag(repo: &str) -> Result<String, CatalogError> {
+    let out = installer_command("git")?.args(["ls-remote", "--tags", "--refs", repo]).output()?;
+    if !out.status.success() {
+        return Err(CatalogError::Install("could not list release tags over TLS".into()));
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|row| row.split_once("refs/tags/").map(|(_, t)| t.trim().trim_start_matches('v').to_string()))
+        .filter_map(|t| release_key(&t).map(|k| (k, t)))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, t)| t)
+        .ok_or_else(|| CatalogError::Install("the repository has no release tags".into()))
+        .and_then(|t| clean_version(&t))
+}
+
+fn brew_latest(formula: &str) -> Result<String, CatalogError> {
+    let out = installer_command("brew")?.args(["info", "--json=v2", "--formula", formula]).output()?;
+    if !out.status.success() {
+        return Err(CatalogError::Install(format!("Homebrew has no information on {formula}")));
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| CatalogError::Install(e.to_string()))?;
+    clean_version(v["formulae"][0]["versions"]["stable"].as_str().unwrap_or_default())
+}
+
+/// The version the official source offers right now (PyPI, npm, the repo's
+/// newest release tag, Homebrew). Reaches the network: never call it on a
+/// turn's path.
+pub fn latest_version(entry: &Integration) -> Result<String, CatalogError> {
+    match entry.recipe.method {
+        InstallMethod::Uv => pypi_latest(entry.recipe.package),
+        InstallMethod::Npm => npm_latest(entry.recipe.package),
+        InstallMethod::CargoGit => git_latest_tag(entry.recipe.package),
+        InstallMethod::Homebrew => brew_latest(entry.recipe.package),
+        InstallMethod::Bundled => Ok(BUNDLED_SKILL_VERSION.into()),
+        InstallMethod::External => Err(CatalogError::Install("an external tool has no registry".into())),
+    }
+}
+
+/// What the app needs for its "update available" notice: for each installed
+/// entry Chorus manages, the installed and the latest upstream version.
+/// Entries whose registry cannot be reached are left out, not failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Available {
+    pub id: &'static str,
+    pub installed: String,
+    pub latest: String,
+    pub update_available: bool,
+}
+
+pub fn latest_versions() -> Result<Vec<Available>, CatalogError> {
+    let state = load_state()?;
+    Ok(catalog()
+        .iter()
+        .filter_map(|entry| {
+            let record = current_record(entry, &state)?;
+            // A tool the user installed themselves is theirs to update.
+            if record.method == InstallMethod::External {
+                return None;
+            }
+            let latest = latest_version(entry).ok()?;
+            let update_available = newer(&latest, &record.version);
+            Some(Available { id: entry.id, installed: record.version, latest, update_available })
+        })
+        .collect())
+}
+
+/// Is `latest` a later release than `installed`? Unparseable versions compare
+/// as different strings, so a changed version still shows as an update.
+pub fn newer(latest: &str, installed: &str) -> bool {
+    match (release_key(latest), release_key(installed.trim_start_matches('v'))) {
+        (Some(a), Some(b)) => a > b,
+        _ => latest != installed.trim_start_matches('v'),
+    }
+}
 
 /// Former catalog entries. Nothing installs or launches them any more; their
 /// records are cleared by [`forget_retired`] so an old install neither lingers
@@ -379,7 +503,7 @@ pub fn external_installed(entry: &Integration) -> Option<InstallRecord> {
     };
     let version = health.detail.split_whitespace()
         .rev().find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()))
-        .unwrap_or(entry.reviewed_version).to_owned();
+        .unwrap_or("unknown").to_owned();
     Some(InstallRecord {
         id: entry.id.into(), version, source: entry.source.into(), license: entry.license.into(),
         method: InstallMethod::External, runtime_path: executable,
@@ -402,7 +526,7 @@ pub fn current_record(entry: &Integration, state: &CatalogState) -> Option<Insta
     external_installed(entry)
 }
 
-fn install_uv_locked(entry: &Integration, root: &Path) -> Result<(PathBuf, String), CatalogError> {
+fn install_uv_locked(entry: &Integration, root: &Path, version: &str) -> Result<(PathBuf, String), CatalogError> {
     let python = installer_command("uv")?
         .args(["--no-config", "python", "find", "3.13"])
         .env_remove("UV_INDEX_URL")
@@ -421,7 +545,7 @@ fn install_uv_locked(entry: &Integration, root: &Path) -> Result<(PathBuf, Strin
     let venv = root.join("venv");
     std::fs::write(
         &input,
-        format!("{}=={}\n", entry.recipe.package, entry.reviewed_version),
+        format!("{}=={}\n", entry.recipe.package, version),
     )?;
     note("กำลังคำนวณแพ็กเกจและ hash ที่ต้องใช้");
     let compiled = installer_command("uv")?
@@ -502,8 +626,8 @@ fn install_uv_locked(entry: &Integration, root: &Path) -> Result<(PathBuf, Strin
     Ok((binary, format!("uv-requirements-lock-blake3:{digest}")))
 }
 
-fn approved_git_commit(entry: &Integration) -> Result<String, CatalogError> {
-    let tag = format!("v{}", entry.reviewed_version);
+fn approved_git_commit(entry: &Integration, version: &str) -> Result<String, CatalogError> {
+    let tag = format!("v{version}");
     let peeled = format!("refs/tags/{tag}^{{}}");
     let refs = installer_command("git")?
         .args([
@@ -617,15 +741,17 @@ pub fn install(id: &str) -> Result<InstallRecord, CatalogError> {
         save_state(&state)?;
         return Ok(record);
     }
+    // Whatever the official registry offers now; nothing is pinned here.
+    let version = latest_version(entry)?;
     if let Some(record) = state
         .installed
         .get(id)
-        .filter(|r| r.version == entry.reviewed_version)
+        .filter(|r| r.version == version)
     {
         return Ok(record.clone());
     }
     mark("fetch");
-    let root = tools_path()?.join(id).join(entry.reviewed_version);
+    let root = tools_path()?.join(id).join(&version);
     if root.exists() {
         return Err(CatalogError::Install(format!(
             "managed version directory already exists: {}",
@@ -657,7 +783,7 @@ pub fn install(id: &str) -> Result<InstallRecord, CatalogError> {
         None
     };
     let uv_executable = if entry.recipe.method == InstallMethod::Uv {
-        let result = install_uv_locked(entry, &root);
+        let result = install_uv_locked(entry, &root, &version);
         match result {
             Ok((path, lock_digest)) => {
                 artifact_integrity = Some(lock_digest);
@@ -672,7 +798,7 @@ pub fn install(id: &str) -> Result<InstallRecord, CatalogError> {
         None
     };
     let git_commit = if entry.recipe.method == InstallMethod::CargoGit {
-        match approved_git_commit(entry) {
+        match approved_git_commit(entry, &version) {
             Ok(commit) => {
                 artifact_integrity = Some(format!("git-commit:{commit}"));
                 Some(commit)
@@ -693,7 +819,7 @@ pub fn install(id: &str) -> Result<InstallRecord, CatalogError> {
                 "--userconfig=/dev/null",
                 "--registry=https://registry.npmjs.org",
                 "view",
-                &format!("{}@{}", entry.recipe.package, entry.reviewed_version),
+                &format!("{}@{}", entry.recipe.package, version),
                 "dist.integrity",
                 "--json",
             ])
@@ -742,10 +868,7 @@ pub fn install(id: &str) -> Result<InstallRecord, CatalogError> {
                     "--prefix",
                 ])
                 .arg(&root)
-                .arg(format!(
-                    "{}@{}",
-                    entry.recipe.package, entry.reviewed_version
-                )),
+                .arg(format!("{}@{}", entry.recipe.package, version)),
         ),
         InstallMethod::Uv => Ok(()),
         InstallMethod::CargoGit => run_install(
@@ -849,7 +972,7 @@ pub fn install(id: &str) -> Result<InstallRecord, CatalogError> {
     };
     let record = InstallRecord {
         id: id.into(),
-        version: entry.reviewed_version.into(),
+        version: version.clone(),
         source: entry.source.into(),
         license: entry.license.into(),
         method: entry.recipe.method,
@@ -862,7 +985,7 @@ pub fn install(id: &str) -> Result<InstallRecord, CatalogError> {
     state.history.push(UpdateRecord {
         id: id.into(),
         from: old,
-        to: entry.reviewed_version.into(),
+        to: version.clone(),
         outcome: "healthy".into(),
     });
     if let Err(e) = save_state(&state) {
@@ -1187,11 +1310,16 @@ pub fn plan(id: &str, action: &str, project: &Path) -> Result<Plan, CatalogError
                     items.push(item("package", "fetch", format!("{verb}แพ็กเกจ Homebrew"), Some(entry.recipe.package.into())));
                 }
             } else {
-                let root = tools_path()?.join(id).join(entry.reviewed_version);
+                // The version is resolved when the action runs, so the
+                // preview needs no network and names the folder above it.
+                let root = match entry.recipe.method {
+                    InstallMethod::Bundled => tools_path()?.join(id).join(BUNDLED_SKILL_VERSION),
+                    _ => tools_path()?.join(id),
+                };
                 let (title, detail) = match entry.recipe.method {
                     InstallMethod::Bundled => ("สร้างไฟล์ skill".to_string(), display_path(&root)),
                     method => (
-                        format!("ติดตั้ง {} {} ผ่าน {}", entry.recipe.package, entry.reviewed_version, runner(method)),
+                        format!("{verb} {} รุ่นล่าสุดจากต้นทางผ่าน {}", entry.recipe.package, runner(method)),
                         format!("{} · แยกจากระบบ ไม่แตะ global", display_path(&root)),
                     ),
                 };
@@ -1520,5 +1648,34 @@ mod tests {
         assert!(is_browser(id));
         // Browsing as the user is the provider's own extension, not ours.
         assert!(get("playwright").is_none() && get("playwright-own-chrome").is_none());
+    }
+}
+
+#[cfg(test)]
+mod latest_tests {
+    use super::*;
+
+    #[test]
+    fn newer_compares_release_numbers_not_text() {
+        assert!(newer("2.1.0", "1.7.0"));
+        assert!(newer("1.10.0", "1.9.3"));
+        assert!(!newer("2.1.0", "2.1.0"));
+        assert!(!newer("2.0.0", "v2.1.0"));
+    }
+
+    #[test]
+    fn a_registry_version_cannot_carry_anything_else() {
+        assert_eq!(clean_version("\"2.1.0\"\n").unwrap(), "2.1.0");
+        assert_eq!(clean_version("v1.11.0").unwrap(), "1.11.0");
+        assert!(clean_version("1.0; rm -rf /").is_err());
+        assert!(clean_version("latest").is_err());
+        assert!(clean_version("").is_err());
+    }
+
+    #[test]
+    fn nothing_in_the_catalog_is_pinned() {
+        let serena = get("serena").unwrap();
+        assert_eq!(serena.license, "GPL-3.0-or-later");
+        assert_eq!(latest_version(get("chorus-review").unwrap()).unwrap(), BUNDLED_SKILL_VERSION);
     }
 }
